@@ -394,6 +394,14 @@ export function RightPanel({
             <label className="toggle-row">
               <input
                 type="checkbox"
+                checked={singleFilters.showWrecks}
+                onChange={(e) => onChangeSingleFilters({ showWrecks: e.target.checked })}
+              />
+              <span>Трупы техники (подбитые)</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
                 checked={singleFilters.showZones}
                 onChange={(e) => onChangeSingleFilters({ showZones: e.target.checked })}
               />

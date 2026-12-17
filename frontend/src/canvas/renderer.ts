@@ -33,6 +33,7 @@ import {
 import {
   drawVehicleIconCanvas,
   getVehicleClassLabelRu,
+  getWreckColor,
   isAirVehicleClass,
   normalizeVehicleClass,
 } from './vehicleIcons';
@@ -322,37 +323,31 @@ function drawTacticalBackdrop(
   const hasAirImg = Boolean(airMapImage && airMapImage.complete && airMapImage.naturalWidth > 0);
   let drewPrimaryImage = false;
 
-  if (mapScale === 'air') {
-    if (hasAirImg && airMapImage) {
-      const imgBounds = mapMeta?.air_bounds ? sanitizeBounds(mapMeta.air_bounds) : airBounds;
-      const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], activeBounds, vp);
-      const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], activeBounds, vp);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(airMapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
-      ctx.fillStyle = 'rgba(7, 11, 18, 0.26)';
-      ctx.fillRect(vp.mapLeft, vp.mapTop, vp.mapWidth, vp.mapHeight);
-      drewPrimaryImage = true;
-    } else if (hasTankImg && tankMapImage) {
-      // Fallback: still draw the tank map image accurately placed inside the air map bounds
-      const imgBounds = mapMeta?.bounds ? sanitizeBounds(mapMeta.bounds) : tankBounds;
-      const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], activeBounds, vp);
-      const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], activeBounds, vp);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(tankMapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
-      ctx.fillStyle = 'rgba(7, 11, 18, 0.24)';
-      ctx.fillRect(ix0, iy0, ix1 - ix0, iy1 - iy0);
-    }
-  } else if (hasTankImg && tankMapImage) {
-    // Project minimap image into its exact world-meter bounds so cropped 8111/uploaded maps align with tracks
-    const imgBounds = mapMeta?.bounds ? sanitizeBounds(mapMeta.bounds) : tankBounds;
-    const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], activeBounds, vp);
-    const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], activeBounds, vp);
+  // Dual-layer map rendering (always active in both Tank and Aviation scales!):
+  // Layer 1 (bottom): Aviation map projected onto exact air_bounds (fills outer world seamlessly).
+  if (hasAirImg && airMapImage) {
+    const aBounds = mapMeta?.air_bounds ? sanitizeBounds(mapMeta.air_bounds) : airBounds;
+    const [ax0, ay0] = worldToScreen(aBounds.map_min[0], aBounds.map_max[1], activeBounds, vp);
+    const [ax1, ay1] = worldToScreen(aBounds.map_max[0], aBounds.map_min[1], activeBounds, vp);
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(tankMapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
-    // Subtle tactical dark scrim so trajectories & vision cones stay legible
-    ctx.fillStyle = 'rgba(7, 11, 18, 0.26)';
-    ctx.fillRect(vp.mapLeft, vp.mapTop, vp.mapWidth, vp.mapHeight);
+    ctx.drawImage(airMapImage, ax0, ay0, ax1 - ax0, ay1 - ay0);
     drewPrimaryImage = true;
+  }
+
+  // Layer 2 (top): High-resolution Tank minimap projected directly over tank_bounds on top of Layer 1!
+  if (hasTankImg && tankMapImage) {
+    const tBounds = mapMeta?.bounds ? sanitizeBounds(mapMeta.bounds) : tankBounds;
+    const [tx0, ty0] = worldToScreen(tBounds.map_min[0], tBounds.map_max[1], activeBounds, vp);
+    const [tx1, ty1] = worldToScreen(tBounds.map_max[0], tBounds.map_min[1], activeBounds, vp);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(tankMapImage, tx0, ty0, tx1 - tx0, ty1 - ty0);
+    drewPrimaryImage = true;
+  }
+
+  if (drewPrimaryImage) {
+    // Subtle uniform dark tactical scrim across viewport so tracks, icons, and vision cones stay crisp
+    ctx.fillStyle = mapScale === 'air' ? 'rgba(7, 11, 18, 0.24)' : 'rgba(7, 11, 18, 0.25)';
+    ctx.fillRect(0, 0, vp.width, vp.height);
   }
 
   if (!drewPrimaryImage) {
@@ -1101,24 +1096,15 @@ function drawPlayerMarker(
 ): void {
   ctx.save();
 
+  const vc = normalizeVehicleClass(vehicleClassRaw);
   if (!alive) {
-    // Dimmed eliminated marker
-    ctx.strokeStyle = color;
-    ctx.globalAlpha = 0.55;
-    ctx.lineWidth = 1.8;
-    const s = 4.8;
-    ctx.beginPath();
-    ctx.moveTo(sx - s, sy - s);
-    ctx.lineTo(sx + s, sy + s);
-    ctx.moveTo(sx + s, sy - s);
-    ctx.lineTo(sx - s, sy + s);
-    ctx.stroke();
+    // Darkened vehicle wreck icon at death position
+    drawVehicleIconCanvas(ctx, sx, sy, vc, color, hullYaw, false, true);
     ctx.restore();
     return;
   }
 
-  const vc = normalizeVehicleClass(vehicleClassRaw);
-  drawVehicleIconCanvas(ctx, sx, sy, vc, color, hullYaw, isTarget);
+  drawVehicleIconCanvas(ctx, sx, sy, vc, color, hullYaw, isTarget, false);
 
   if (showLabel && label) {
     ctx.font = isTarget
@@ -1352,6 +1338,69 @@ function renderSingleBattle(
     }
   }
 
+  // Pass 3b: Destroyed Vehicle Wrecks (Трупы техники) — darkened vehicle icons at exact death locations
+  if (filters.showWrecks && battle.events && battle.events.length > 0) {
+    for (const ev of battle.events) {
+      if (ev.t > currentTime) continue;
+      if (ev.type !== 'kill' && ev.type !== 'death') continue;
+      if (ev.x === 0 && ev.z === 0) continue;
+
+      const victimUid = ev.target_uid || (ev.type === 'death' ? ev.actor_uid : '');
+      const victimPlayer = victimUid ? playersByUid.get(victimUid) : undefined;
+      const isVictimTarget = Boolean(victimUid && victimUid === targetUid);
+      const isVictimAlly = victimPlayer ? victimPlayer.team === targetTeam : false;
+
+      if (!isVictimTarget) {
+        if (filters.onlyTarget) continue;
+        if (victimPlayer) {
+          if (isVictimAlly && !filters.showAllies) continue;
+          if (!isVictimAlly && !filters.showEnemies) continue;
+          if (filters.hiddenPlayerUids[victimPlayer.uid]) continue;
+        }
+      }
+
+      // Determine exact vehicle class & heading at the moment of destruction
+      let wreckVcRaw: string | undefined = victimPlayer?.vehicle_class;
+      let wreckYaw: number | null = null;
+      if (victimUid && battle.tracks[victimUid]?.length) {
+        const atDeath = sampleTrackAtTime(battle.tracks[victimUid], Math.max(0, ev.t - 0.5));
+        if (atDeath) {
+          wreckVcRaw =
+            atDeath.vehicleClass ||
+            victimPlayer?.vehicle_classes?.[atDeath.vehicleIdx] ||
+            wreckVcRaw;
+          wreckYaw = atDeath.hullYaw;
+        }
+      }
+
+      const wreckVc = normalizeVehicleClass(wreckVcRaw);
+      const wreckColor = getWreckColor(isVictimTarget, isVictimAlly);
+      const [sx, sy] = worldToScreen(ev.x, ev.z, activeBounds, vp);
+
+      drawVehicleIconCanvas(ctx, sx, sy, wreckVc, wreckColor, wreckYaw, isVictimTarget, true);
+
+      const victimLabel = ev.target_name || victimPlayer?.name || 'Неизвестный';
+      const lines = [
+        `Класс: ${getVehicleClassLabelRu(wreckVc)}`,
+        ev.actor_name ? `Уничтожил: ${ev.actor_name}` : '',
+        ev.weapon ? `Оружие: ${ev.weapon}` : '',
+        `Время гибели: ${formatTime(ev.t)}`,
+        `X ${Math.round(ev.x)} м, Z ${Math.round(ev.z)} м`,
+      ].filter(Boolean);
+
+      hitTargets.push({
+        kind: 'event',
+        screenX: sx,
+        screenY: sy,
+        radius: 9,
+        title: `Подбит: ${victimLabel}`,
+        lines,
+        accentColor: isVictimTarget ? COLOR_TARGET : isVictimAlly ? COLOR_ALLY : COLOR_ENEMY,
+        jumpTime: ev.t,
+      });
+    }
+  }
+
   // Pass 4: Authentic War Thunder Vehicle Markers
   for (const player of orderedPlayers) {
     const isTarget = player.uid === targetUid;
@@ -1367,6 +1416,7 @@ function renderSingleBattle(
     if (!pts || pts.length === 0) continue;
     const sampled = sampleTrackAtTime(pts, currentTime);
     if (!sampled) continue;
+    if (!sampled.alive && !filters.showWrecks) continue;
 
     const rawClass =
       sampled.vehicleClass ||
@@ -1376,8 +1426,15 @@ function renderSingleBattle(
     const vc = normalizeVehicleClass(rawClass);
 
     const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
-    const color = isTarget ? COLOR_TARGET : isAlly ? COLOR_ALLY : COLOR_ENEMY;
-    const showLabel = isTarget || camera.zoom >= 1.55 || (mapScale === 'air' && isAirVehicleClass(vc));
+    const color = !sampled.alive
+      ? getWreckColor(isTarget, isAlly)
+      : isTarget
+        ? COLOR_TARGET
+        : isAlly
+          ? COLOR_ALLY
+          : COLOR_ENEMY;
+    const showLabel =
+      sampled.alive && (isTarget || camera.zoom >= 1.55 || (mapScale === 'air' && isAirVehicleClass(vc)));
 
     drawPlayerMarker(
       ctx,

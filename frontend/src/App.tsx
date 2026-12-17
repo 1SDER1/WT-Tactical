@@ -41,6 +41,7 @@ const DEFAULT_SINGLE_FILTERS: SingleBattleFilters = {
   showEnemies: true,
   showLookCones: true,
   showEvents: true,
+  showWrecks: true,
   showZones: true,
   showBarriers: true,
   showAirBases: true,

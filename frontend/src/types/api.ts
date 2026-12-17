@@ -273,6 +273,7 @@ export interface SingleBattleFilters {
   showEnemies: boolean;
   showLookCones: boolean;
   showEvents: boolean;
+  showWrecks: boolean;
   showZones: boolean;
   showBarriers: boolean;
   showAirBases: boolean;

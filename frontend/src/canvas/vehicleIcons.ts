@@ -40,7 +40,7 @@ export function getVehicleClassLabelRu(vc: VehicleClass): string {
     case 'light_tank':
       return 'Лёгкий танк';
     case 'medium_tank':
-      return 'Средний танк';
+      return 'Средний танк / ОБТ';
     case 'heavy_tank':
       return 'Тяжёлый танк';
     case 'spg':
@@ -60,13 +60,22 @@ export function getVehicleClassLabelRu(vc: VehicleClass): string {
   }
 }
 
+export function getWreckColor(isTarget: boolean, isAlly: boolean): string {
+  if (isTarget) return '#784c0e';
+  if (isAlly) return '#1e4263';
+  return '#691c22';
+}
+
 /**
- * Draws an authentic War Thunder tactical map icon for the given vehicle class.
+ * Draws authentic War Thunder in-game tactical vehicle class icons:
+ *  - light_tank  : sleek flat horizontal bar (━)
+ *  - medium_tank : horizontal bar with two track blocks underneath on both sides ([‾‾‾])
+ *  - heavy_tank  : bold horizontal bar + two bottom track blocks + central turret block on top
+ *  - spg (TD)    : low hull base with angled casemate/barrel pointing up-right
+ *  - spaa        : low hull base with two tall parallel vertical AA barrels pointing straight up
+ *  - fighter / attacker / bomber / helicopter : crisp WT air silhouettes rotated to hullYaw
  *
- * Axes & Yaw convention:
- *  - hullYaw = 0 -> North (-Y on screen), clockwise positive (+pi/2 -> East +X).
- *  - Air units rotate their silhouette to hullYaw.
- *  - Ground units stay upright for instant class readability and draw a crisp heading tick.
+ * When `isWreck` is true, renders a darkened, muted silhouette for destroyed vehicles.
  */
 export function drawVehicleIconCanvas(
   ctx: CanvasRenderingContext2D,
@@ -75,43 +84,42 @@ export function drawVehicleIconCanvas(
   vehicleClass: VehicleClass,
   color: string,
   hullYaw: number | null,
-  isTarget: boolean
+  isTarget: boolean,
+  isWreck = false
 ): void {
   ctx.save();
 
-  // Target player unmistakable bright gold halo ring
-  if (isTarget) {
+  if (isWreck) {
+    ctx.globalAlpha = 0.78;
+  }
+
+  // Target player unmistakable bright gold halo ring (only when alive)
+  if (isTarget && !isWreck) {
     ctx.save();
     ctx.beginPath();
-    ctx.arc(sx, sy, 13, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+    ctx.arc(sx, sy, 13.5, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.20)';
     ctx.fill();
     ctx.lineWidth = 1.8;
     ctx.strokeStyle = '#f59e0b';
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.arc(sx, sy, 15.5, 0, Math.PI * 2);
-    ctx.lineWidth = 0.9;
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.45)';
     ctx.stroke();
     ctx.restore();
   }
 
   const isAir = isAirVehicleClass(vehicleClass);
-  const scale = isTarget ? 1.18 : 1.0;
+  const scale = isWreck ? 0.92 : isTarget ? 1.18 : 1.0;
 
   // Ground / ship heading tick pointing along exact screen unit vector (sin(yaw), -cos(yaw))
-  if (!isAir && hullYaw != null) {
+  if (!isAir && !isWreck && hullYaw != null) {
     const dx = Math.sin(hullYaw);
     const dy = -Math.cos(hullYaw);
-    const tickLen = isTarget ? 14 : 11;
+    const tickLen = isTarget ? 13.5 : 10.5;
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(sx, sy);
     ctx.lineTo(sx + dx * tickLen, sy + dy * tickLen);
-    ctx.strokeStyle = '#090d14';
-    ctx.lineWidth = isTarget ? 3.8 : 3.2;
+    ctx.strokeStyle = '#070b11';
+    ctx.lineWidth = isTarget ? 3.6 : 3.0;
     ctx.lineCap = 'round';
     ctx.stroke();
 
@@ -119,7 +127,7 @@ export function drawVehicleIconCanvas(
     ctx.moveTo(sx, sy);
     ctx.lineTo(sx + dx * tickLen, sy + dy * tickLen);
     ctx.strokeStyle = isTarget ? '#fef08a' : '#f8fafc';
-    ctx.lineWidth = isTarget ? 2.0 : 1.5;
+    ctx.lineWidth = isTarget ? 1.8 : 1.4;
     ctx.lineCap = 'round';
     ctx.stroke();
     ctx.restore();
@@ -133,54 +141,70 @@ export function drawVehicleIconCanvas(
   }
 
   ctx.fillStyle = color;
-  ctx.strokeStyle = '#090d14';
-  ctx.lineWidth = 2.2;
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
+  ctx.strokeStyle = isWreck ? '#04060a' : '#080c12';
+  ctx.lineWidth = isWreck ? 1.8 : 2.1;
+  ctx.lineJoin = 'miter';
+  ctx.lineCap = 'butt';
 
   switch (vehicleClass) {
     case 'light_tank': {
-      // Classic WT light tank: sleek thin horizontal bar
+      // Official WT Light Tank: flat single horizontal bar (low-profile hull)
       ctx.beginPath();
-      ctx.rect(-7, -2.2, 14, 4.4);
+      ctx.rect(-7.5, -2.0, 15, 4.0);
       ctx.stroke();
       ctx.fill();
       break;
     }
 
     case 'medium_tank': {
-      // Classic WT medium tank: main horizontal bar + single thinner top bar
+      // Official WT Medium Tank / MBT: horizontal hull bar with track blocks underneath both ends ([‾‾‾])
       ctx.beginPath();
-      ctx.rect(-7, -0.3, 14, 3.8);
-      ctx.rect(-4.6, -4.1, 9.2, 2.3);
+      ctx.moveTo(-7.5, -2.6);
+      ctx.lineTo(7.5, -2.6);
+      ctx.lineTo(7.5, 3.6);
+      ctx.lineTo(3.8, 3.6);
+      ctx.lineTo(3.8, 1.0);
+      ctx.lineTo(-3.8, 1.0);
+      ctx.lineTo(-3.8, 3.6);
+      ctx.lineTo(-7.5, 3.6);
+      ctx.closePath();
       ctx.stroke();
       ctx.fill();
       break;
     }
 
     case 'heavy_tank': {
-      // Classic WT heavy tank: bold double-bar / heavy cross-reinforced horizontal bar
+      // Official WT Heavy Tank: thick horizontal hull + side tracks below + central turret block on top
       ctx.beginPath();
-      ctx.rect(-7.4, -2.2, 14.8, 4.4);
-      ctx.rect(-2.3, -5.6, 4.6, 11.2);
+      ctx.moveTo(-3.2, -5.6);
+      ctx.lineTo(3.2, -5.6);
+      ctx.lineTo(3.2, -2.2);
+      ctx.lineTo(8.0, -2.2);
+      ctx.lineTo(8.0, 4.2);
+      ctx.lineTo(3.8, 4.2);
+      ctx.lineTo(3.8, 1.4);
+      ctx.lineTo(-3.8, 1.4);
+      ctx.lineTo(-3.8, 4.2);
+      ctx.lineTo(-8.0, 4.2);
+      ctx.lineTo(-8.0, -2.2);
+      ctx.lineTo(-3.2, -2.2);
+      ctx.closePath();
       ctx.stroke();
-      ctx.fill();
-      // Crisp horizontal reinforcement bar across center
-      ctx.beginPath();
-      ctx.rect(-7.4, -2.2, 14.8, 4.4);
       ctx.fill();
       break;
     }
 
     case 'spg': {
-      // Classic WT SPG / Tank Destroyer: bold hollow upward chevron (^)
+      // Official WT Tank Destroyer / SPG: flat low hull base + single angled casemate/barrel pointing up-right
       ctx.beginPath();
-      ctx.moveTo(-7.2, 4.6);
-      ctx.lineTo(0, -5.4);
-      ctx.lineTo(7.2, 4.6);
-      ctx.lineTo(4.0, 4.6);
-      ctx.lineTo(0, -1.1);
-      ctx.lineTo(-4.0, 4.6);
+      ctx.moveTo(-7.6, 3.4);
+      ctx.lineTo(-7.6, 0.4);
+      ctx.lineTo(-1.2, 0.4);
+      ctx.lineTo(5.6, -5.8);
+      ctx.lineTo(7.4, -3.9);
+      ctx.lineTo(2.4, 0.4);
+      ctx.lineTo(7.6, 0.4);
+      ctx.lineTo(7.6, 3.4);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -188,35 +212,45 @@ export function drawVehicleIconCanvas(
     }
 
     case 'spaa': {
-      // Classic WT SPAA: twin vertical parallel bars with base bar
+      // Official WT SPAA: low hull base + twin parallel vertical AA gun barrels pointing straight up
       ctx.beginPath();
-      ctx.rect(-5.4, -5.6, 2.8, 10.6);
-      ctx.rect(2.6, -5.6, 2.8, 10.6);
-      ctx.rect(-6.4, 2.8, 12.8, 2.6);
+      ctx.moveTo(-7.4, 4.0);
+      ctx.lineTo(-7.4, 1.0);
+      ctx.lineTo(-4.2, 1.0);
+      ctx.lineTo(-4.2, -5.8);
+      ctx.lineTo(-1.4, -5.8);
+      ctx.lineTo(-1.4, 1.0);
+      ctx.lineTo(1.4, 1.0);
+      ctx.lineTo(1.4, -5.8);
+      ctx.lineTo(4.2, -5.8);
+      ctx.lineTo(4.2, 1.0);
+      ctx.lineTo(7.4, 1.0);
+      ctx.lineTo(7.4, 4.0);
+      ctx.closePath();
       ctx.stroke();
       ctx.fill();
       break;
     }
 
     case 'fighter': {
-      // Sleek WT fighter jet/plane silhouette (nose pointing -Y = North)
+      // Official WT Fighter: sharp swept-wing arrow silhouette
       ctx.beginPath();
-      ctx.moveTo(0, -9.2); // sharp nose
-      ctx.lineTo(1.7, -3.2);
-      ctx.lineTo(8.4, 1.4); // starboard swept wing
-      ctx.lineTo(8.4, 3.3);
-      ctx.lineTo(1.8, 1.8);
-      ctx.lineTo(1.4, 6.2);
-      ctx.lineTo(4.0, 8.2); // tailplane right
-      ctx.lineTo(4.0, 9.4);
+      ctx.moveTo(0, -9.5);
+      ctx.lineTo(1.6, -3.0);
+      ctx.lineTo(8.5, 1.6);
+      ctx.lineTo(8.5, 3.4);
+      ctx.lineTo(1.6, 1.6);
+      ctx.lineTo(1.2, 6.4);
+      ctx.lineTo(3.8, 8.2);
+      ctx.lineTo(3.8, 9.5);
       ctx.lineTo(0, 8.2);
-      ctx.lineTo(-4.0, 9.4); // tailplane left
-      ctx.lineTo(-4.0, 8.2);
-      ctx.lineTo(-1.4, 6.2);
-      ctx.lineTo(-1.8, 1.8);
-      ctx.lineTo(-8.4, 3.3);
-      ctx.lineTo(-8.4, 1.4); // port swept wing
-      ctx.lineTo(-1.7, -3.2);
+      ctx.lineTo(-3.8, 9.5);
+      ctx.lineTo(-3.8, 8.2);
+      ctx.lineTo(-1.2, 6.4);
+      ctx.lineTo(-1.6, 1.6);
+      ctx.lineTo(-8.5, 3.4);
+      ctx.lineTo(-8.5, 1.6);
+      ctx.lineTo(-1.6, -3.0);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -224,24 +258,24 @@ export function drawVehicleIconCanvas(
     }
 
     case 'attacker': {
-      // Broader strike aircraft silhouette with heavy wings
+      // Official WT Strike Aircraft: wide straight-winged assault plane
       ctx.beginPath();
       ctx.moveTo(0, -9.2);
-      ctx.lineTo(2.1, -3.8);
-      ctx.lineTo(9.4, -0.8);
-      ctx.lineTo(9.4, 2.5);
-      ctx.lineTo(2.4, 2.0);
-      ctx.lineTo(1.8, 6.2);
+      ctx.lineTo(2.0, -3.4);
+      ctx.lineTo(9.4, -1.2);
+      ctx.lineTo(9.4, 2.0);
+      ctx.lineTo(2.2, 1.8);
+      ctx.lineTo(1.6, 6.4);
       ctx.lineTo(4.8, 7.8);
       ctx.lineTo(4.8, 9.4);
-      ctx.lineTo(0, 8.4);
+      ctx.lineTo(0, 8.2);
       ctx.lineTo(-4.8, 9.4);
       ctx.lineTo(-4.8, 7.8);
-      ctx.lineTo(-1.8, 6.2);
-      ctx.lineTo(-2.4, 2.0);
-      ctx.lineTo(-9.4, 2.5);
-      ctx.lineTo(-9.4, -0.8);
-      ctx.lineTo(-2.1, -3.8);
+      ctx.lineTo(-1.6, 6.4);
+      ctx.lineTo(-2.2, 1.8);
+      ctx.lineTo(-9.4, 2.0);
+      ctx.lineTo(-9.4, -1.2);
+      ctx.lineTo(-2.0, -3.4);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -249,33 +283,32 @@ export function drawVehicleIconCanvas(
     }
 
     case 'bomber': {
-      // Heavy multi-engine bomber silhouette with wide wings & engine pods
+      // Official WT Bomber: broad multi-engine wing span with nacelles
       ctx.beginPath();
-      ctx.moveTo(0, -9.8);
-      ctx.lineTo(2.0, -4.6);
-      // Right wing + engine nacelles
-      ctx.lineTo(3.8, -4.4);
-      ctx.lineTo(3.8, -5.8);
-      ctx.lineTo(5.4, -5.8);
-      ctx.lineTo(5.4, -3.8);
-      ctx.lineTo(11.2, -1.8);
-      ctx.lineTo(11.2, 1.4);
-      ctx.lineTo(2.1, 1.8);
-      ctx.lineTo(1.8, 6.8);
-      ctx.lineTo(5.6, 8.2);
-      ctx.lineTo(5.6, 9.8);
+      ctx.moveTo(0, -9.5);
+      ctx.lineTo(2.0, -4.4);
+      ctx.lineTo(4.0, -4.0);
+      ctx.lineTo(4.0, -5.8);
+      ctx.lineTo(5.6, -5.8);
+      ctx.lineTo(5.6, -3.6);
+      ctx.lineTo(10.5, -1.6);
+      ctx.lineTo(10.5, 1.6);
+      ctx.lineTo(2.0, 2.0);
+      ctx.lineTo(1.6, 6.8);
+      ctx.lineTo(5.8, 8.4);
+      ctx.lineTo(5.8, 9.8);
       ctx.lineTo(0, 8.8);
-      ctx.lineTo(-5.6, 9.8);
-      ctx.lineTo(-5.6, 8.2);
-      ctx.lineTo(-1.8, 6.8);
-      ctx.lineTo(-2.1, 1.8);
-      ctx.lineTo(-11.2, 1.4);
-      ctx.lineTo(-11.2, -1.8);
-      ctx.lineTo(-5.4, -3.8);
-      ctx.lineTo(-5.4, -5.8);
-      ctx.lineTo(-3.8, -5.8);
-      ctx.lineTo(-3.8, -4.4);
-      ctx.lineTo(-2.0, -4.6);
+      ctx.lineTo(-5.8, 9.8);
+      ctx.lineTo(-5.8, 8.4);
+      ctx.lineTo(-1.6, 6.8);
+      ctx.lineTo(-2.0, 2.0);
+      ctx.lineTo(-10.5, 1.6);
+      ctx.lineTo(-10.5, -1.6);
+      ctx.lineTo(-5.6, -3.6);
+      ctx.lineTo(-5.6, -5.8);
+      ctx.lineTo(-4.0, -5.8);
+      ctx.lineTo(-4.0, -4.0);
+      ctx.lineTo(-2.0, -4.4);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -283,49 +316,50 @@ export function drawVehicleIconCanvas(
     }
 
     case 'helicopter': {
-      // Helicopter body + tail boom + crisp X rotor blades
+      // Official WT Helicopter: narrow fuselage + tail + crisp rotor blades in team color
+      ctx.save();
       ctx.beginPath();
-      ctx.ellipse(0, -1.5, 2.8, 4.6, 0, 0, Math.PI * 2);
+      ctx.moveTo(-7.2, -7.8);
+      ctx.lineTo(7.2, 5.2);
+      ctx.moveTo(7.2, -7.8);
+      ctx.lineTo(-7.2, 5.2);
+      ctx.strokeStyle = isWreck ? '#04060a' : '#080c12';
+      ctx.lineWidth = 3.4;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.7;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(0, -6.2);
+      ctx.lineTo(2.4, -2.0);
+      ctx.lineTo(1.8, 2.5);
+      ctx.lineTo(1.0, 8.4);
+      ctx.lineTo(3.4, 8.4);
+      ctx.lineTo(3.4, 9.6);
+      ctx.lineTo(-3.4, 9.6);
+      ctx.lineTo(-3.4, 8.4);
+      ctx.lineTo(-1.0, 8.4);
+      ctx.lineTo(-1.8, 2.5);
+      ctx.lineTo(-2.4, -2.0);
+      ctx.closePath();
+      ctx.strokeStyle = isWreck ? '#04060a' : '#080c12';
+      ctx.lineWidth = 1.8;
       ctx.stroke();
       ctx.fill();
-
-      // Tail boom & horizontal stabilizer
-      ctx.beginPath();
-      ctx.moveTo(0, 2.5);
-      ctx.lineTo(0, 8.8);
-      ctx.moveTo(-3.2, 7.6);
-      ctx.lineTo(3.2, 7.6);
-      ctx.lineWidth = 3.2;
-      ctx.strokeStyle = '#090d14';
-      ctx.stroke();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = color;
-      ctx.stroke();
-
-      // X rotor blades
-      ctx.beginPath();
-      ctx.moveTo(-7.2, -8.2);
-      ctx.lineTo(7.2, 5.2);
-      ctx.moveTo(7.2, -8.2);
-      ctx.lineTo(-7.2, 5.2);
-      ctx.lineWidth = 3.2;
-      ctx.strokeStyle = '#090d14';
-      ctx.stroke();
-      ctx.lineWidth = 1.6;
-      ctx.strokeStyle = isTarget ? '#fef08a' : '#f8fafc';
-      ctx.stroke();
+      ctx.restore();
       break;
     }
 
     case 'ship': {
-      // Sharp naval hull diamond silhouette
       ctx.beginPath();
-      ctx.moveTo(0, -8.4);
-      ctx.lineTo(4.2, -1.2);
+      ctx.moveTo(0, -8.8);
+      ctx.lineTo(4.2, -1.4);
       ctx.lineTo(3.2, 7.4);
-      ctx.lineTo(0, 8.6);
+      ctx.lineTo(0, 8.8);
       ctx.lineTo(-3.2, 7.4);
-      ctx.lineTo(-4.2, -1.2);
+      ctx.lineTo(-4.2, -1.4);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
