@@ -309,16 +309,15 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
     };
   }
 
-  // Detect respawn jump (> 280m for ground, scaled generously for fast aircraft)
+  // Detect respawn jump (> 110m for ground, scaled generously for fast aircraft)
   const dx = b.x - a.x;
   const dz = b.z - a.z;
   const isAir =
     a.vc === 'fighter' ||
     a.vc === 'attacker' ||
     a.vc === 'bomber' ||
-    a.vc === 'helicopter' ||
-    a.y > 80;
-  const maxStepDist = isAir ? Math.max(600, dt * 450) : 280;
+    a.vc === 'helicopter';
+  const maxStepDist = isAir ? Math.max(600, dt * 450) : 110;
   if (dx * dx + dz * dz > maxStepDist * maxStepDist) {
     return {
       x: a.x,

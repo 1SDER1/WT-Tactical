@@ -1000,10 +1000,9 @@ function drawTrackTrail(
         pt.vc === 'fighter' ||
         pt.vc === 'attacker' ||
         pt.vc === 'bomber' ||
-        pt.vc === 'helicopter' ||
-        pt.y > 80;
-      const maxDist = isAir ? Math.max(600, dt * 450) : 280;
-      if (dx * dx + dz * dz > maxDist * maxDist || pt.t - prevT > 40 || pt.v !== prevV) {
+        pt.vc === 'helicopter';
+      const maxDist = isAir ? Math.max(600, dt * 450) : 110;
+      if (dx * dx + dz * dz > maxDist * maxDist || pt.t - prevT > 16 || pt.v !== prevV) {
         penDown = false;
       }
     }
@@ -1020,11 +1019,18 @@ function drawTrackTrail(
     prevV = pt.v;
   }
 
-  // Connect cleanly to exact interpolated current position
+  // Connect cleanly to exact interpolated current position (never across respawn teleports!)
   if (penDown) {
+    const lastPt = points[lastIndex];
+    const lastIsAir =
+      lastPt.vc === 'fighter' ||
+      lastPt.vc === 'attacker' ||
+      lastPt.vc === 'bomber' ||
+      lastPt.vc === 'helicopter';
+    const maxEndDist = lastIsAir ? 600 : 110;
     const dx = sampledX - prevX;
     const dz = sampledZ - prevZ;
-    if (dx * dx + dz * dz <= 600 * 600) {
+    if (dx * dx + dz * dz <= maxEndDist * maxEndDist) {
       const [ex, ey] = worldToScreen(sampledX, sampledZ, bounds, vp);
       ctx.lineTo(ex, ey);
     }

@@ -55,7 +55,7 @@ interface TacticalMapCanvasProps {
   loading?: boolean;
 }
 
-const MIN_ZOOM = 0.25;
+const MIN_ZOOM = 0.04;
 const MAX_ZOOM = 24;
 
 export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMapCanvasProps>(

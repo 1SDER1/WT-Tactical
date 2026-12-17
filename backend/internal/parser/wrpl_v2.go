@@ -333,7 +333,16 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			}
 		}
 
-		for eidIdx, ent := range ecsp.Mgr.Entities {
+		// Sort entity indices deterministically so later-created real units never get
+		// randomly clobbered by Go map iteration order.
+		eidKeys := make([]uint32, 0, len(ecsp.Mgr.Entities))
+		for eidIdx := range ecsp.Mgr.Entities {
+			eidKeys = append(eidKeys, eidIdx)
+		}
+		sort.Slice(eidKeys, func(i, j int) bool { return eidKeys[i] < eidKeys[j] })
+
+		for _, eidIdx := range eidKeys {
+			ent := ecsp.Mgr.Entities[eidIdx]
 			if ent == nil {
 				continue
 			}
@@ -344,6 +353,10 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			u16 := uint16(uVal)
 			clsName, _ := packetecs2.GetObjectData[string](&ent.Data, "unit__className")
 			clsName = cleanVehicleID(clsName)
+			// Skip War Thunder's invisible placeholder entity ("dummy_plane") completely!
+			if clsName == "dummy_plane" {
+				continue
+			}
 
 			var pUID string
 			if pidVal, hasPID := packetecs2.GetObjectData[int32](&ent.Data, "unit__playerId"); hasPID && pidVal >= 0 {
@@ -368,13 +381,24 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 				entityIndex: eidIdx,
 				unitUID:     u16,
 			}
-			unitUIDToOwner[u16] = own
+			// Never overwrite a named unit with an empty-className stub on the same UID
+			if prev := unitUIDToOwner[u16]; prev == nil || prev.vehicleName == "" || clsName != "" {
+				unitUIDToOwner[u16] = own
+			}
 			eidIdxToOwner[eidIdx] = own
+		}
+	}
 
-			if clsName != "" && clsName != "dummy_plane" {
-				if ps := playersByUID[pUID]; ps != nil && !containsStr(ps.Vehicles, clsName) {
-					ps.Vehicles = append(ps.Vehicles, clsName)
-				}
+	// Build unit death timestamps (ms) from TextKillReport so destroyed corpses stop
+	// emitting live trajectory samples after death (eliminating corpse<->respawn zigzags!).
+	unitKilledAtMs := map[uint16]uint32{}
+	if killParser != nil {
+		for _, ke := range killParser.Kills {
+			if ke.VictimUid == 0x7FF {
+				continue
+			}
+			if prev, exists := unitKilledAtMs[ke.VictimUid]; !exists || ke.CurrentTime < prev {
+				unitKilledAtMs[ke.VictimUid] = ke.CurrentTime
 			}
 		}
 	}
@@ -410,27 +434,136 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		})
 	}
 
-	// 6. Assemble per-player trajectories from GMSync (ground) + FMSync (air)!
-	tracks := map[string][]model.TrackPoint{}
-	appendSamples := func(sampleMap map[uint16][]UnitSample) {
+	// 6. Assemble per-player trajectories cleanly per spawned unit (no corpse<->respawn overlap,
+	//    and strict GMSync=ground vs FMSync=air vehicle class consistency!).
+	type unitLife struct {
+		unitUID     uint16
+		isAir       bool
+		vehicleName string
+		firstMs     uint32
+		killedAtMs  uint32
+		wasKilled   bool
+		samples     []UnitSample
+	}
+	playerLives := map[string][]*unitLife{}
+	collectLives := func(sampleMap map[uint16][]UnitSample, isAir bool) {
 		for u16, list := range sampleMap {
+			if len(list) == 0 {
+				continue
+			}
 			own := unitUIDToOwner[u16]
 			if own == nil {
 				continue
 			}
-			ps := playersByUID[own.playerUID]
-			vIdx := uint8(0)
-			if ps != nil && own.vehicleName != "" {
+			// Clip samples after unit destruction so dead wrecks never overlap later respawns
+			killMs, wasKilled := unitKilledAtMs[u16]
+			filtered := make([]UnitSample, 0, len(list))
+			for _, s := range list {
+				if wasKilled && s.TimeMs > killMs+400 {
+					break
+				}
+				filtered = append(filtered, s)
+			}
+			if len(filtered) == 0 {
+				continue
+			}
+			sort.Slice(filtered, func(i, j int) bool { return filtered[i].TimeMs < filtered[j].TimeMs })
+			playerLives[own.playerUID] = append(playerLives[own.playerUID], &unitLife{
+				unitUID:     u16,
+				isAir:       isAir,
+				vehicleName: own.vehicleName,
+				firstMs:     filtered[0].TimeMs,
+				killedAtMs:  killMs,
+				wasKilled:   wasKilled,
+				samples:     filtered,
+			})
+		}
+	}
+	collectLives(gmParser.Samples, false)
+	collectLives(fmParser.Samples, true)
+
+	isAirClass := func(vc string) bool {
+		return vc == "fighter" || vc == "attacker" || vc == "bomber" || vc == "helicopter"
+	}
+
+	resolveLifeClass := func(vehName string, isAir bool, ps *model.PlayerSummary) string {
+		if vehName != "" && vehName != "dummy_plane" {
+			vc := ClassifyVehicle(vehName)
+			if isAir == isAirClass(vc) {
+				return vc
+			}
+		}
+		if ps != nil {
+			for _, v := range ps.Vehicles {
+				vc := ClassifyVehicle(v)
+				if isAir == isAirClass(vc) {
+					return vc
+				}
+			}
+		}
+		if isAir {
+			return "fighter"
+		}
+		return "medium_tank"
+	}
+
+	tracks := map[string][]model.TrackPoint{}
+	for pUID, lives := range playerLives {
+		sort.Slice(lives, func(i, j int) bool {
+			if lives[i].firstMs != lives[j].firstMs {
+				return lives[i].firstMs < lives[j].firstMs
+			}
+			return lives[i].unitUID < lives[j].unitUID
+		})
+
+		ps := playersByUID[pUID]
+		// Reorder ps.Vehicles so actually-spawned vehicles come FIRST in spawn order
+		// (never letting an unspawned hangar plane from rez `crafts` steal index 0!).
+		if ps != nil {
+			ordered := make([]string, 0, len(ps.Vehicles)+len(lives))
+			for _, lf := range lives {
+				if lf.vehicleName != "" && lf.vehicleName != "dummy_plane" && !containsStr(ordered, lf.vehicleName) {
+					ordered = append(ordered, lf.vehicleName)
+				}
+			}
+			for _, v := range ps.Vehicles {
+				if v != "" && v != "dummy_plane" && !containsStr(ordered, v) {
+					ordered = append(ordered, v)
+				}
+			}
+			ps.Vehicles = ordered
+		}
+
+		var pts []model.TrackPoint
+		for li, lf := range lives {
+			// Also clip earlier life right before the next respawn starts (handles J-out/crash)
+			var nextStartMs uint32
+			hasNext := li+1 < len(lives)
+			if hasNext {
+				nextStartMs = lives[li+1].firstMs
+			}
+
+			vc := resolveLifeClass(lf.vehicleName, lf.isAir, ps)
+			// Distinct vehicle index per spawned life so frontend ALWAYS breaks trail lines on respawn!
+			vIdx := uint8(li)
+			if ps != nil && lf.vehicleName != "" {
 				for i, v := range ps.Vehicles {
-					if v == own.vehicleName {
+					if v == lf.vehicleName {
 						vIdx = uint8(i)
 						break
 					}
 				}
 			}
-			vc := ClassifyVehicle(own.vehicleName)
-			pts := tracks[own.playerUID]
-			for _, s := range list {
+			// If same vehicle type respawned (backup), still encode distinct life index via high bit or sequential slot
+			if li > 0 && len(pts) > 0 && pts[len(pts)-1].VehicleIdx == vIdx {
+				vIdx = uint8((li) % 250)
+			}
+
+			lifeStart := len(pts)
+			for _, s := range lf.samples {
+				if hasNext && nextStartMs > 200 && s.TimeMs >= nextStartMs-100 {
+					break
+				}
 				tSec := float32(s.TimeMs) / 1000.0
 				var hullPtr *float32
 				if s.HasHull && !math.IsNaN(float64(s.HullYaw)) {
@@ -448,20 +581,22 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 					VehicleClass: vc,
 				})
 			}
-			tracks[own.playerUID] = pts
+			if len(pts) > lifeStart && (lf.wasKilled || hasNext) {
+				pts[len(pts)-1].Alive = false
+			}
+		}
+		if len(pts) >= 2 {
+			tracks[pUID] = pts
 		}
 	}
-	appendSamples(gmParser.Samples)
-	appendSamples(fmParser.Samples)
 
-	// Sort each player's track chronologically, derive fallback hull_yaw if missing, and attach nearest look_yaw!
+	// Attach nearest look_yaw & derive fallback hull_yaw (preserving per-life chronological order!)
 	hasLookAngles := false
 	for pUID, pts := range tracks {
-		sort.Slice(pts, func(i, j int) bool { return pts[i].T < pts[j].T })
-		// Deduplicate near-identical timestamps
+		// Deduplicate near-identical timestamps ONLY within the same life (same VehicleIdx)
 		dedup := pts[:0]
 		for _, pt := range pts {
-			if len(dedup) > 0 && pt.T-dedup[len(dedup)-1].T < 0.25 {
+			if len(dedup) > 0 && dedup[len(dedup)-1].VehicleIdx == pt.VehicleIdx && pt.T-dedup[len(dedup)-1].T < 0.25 {
 				continue
 			}
 			dedup = append(dedup, pt)
@@ -469,7 +604,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		looks := playerLooks[pUID]
 		lIdx := 0
 		for i := range dedup {
-			if dedup[i].HullYaw == nil && i > 0 {
+			if dedup[i].HullYaw == nil && i > 0 && dedup[i].VehicleIdx == dedup[i-1].VehicleIdx {
 				dx := float64(dedup[i].X - dedup[i-1].X)
 				dz := float64(dedup[i].Z - dedup[i-1].Z)
 				if dx*dx+dz*dz > 2.0 {
