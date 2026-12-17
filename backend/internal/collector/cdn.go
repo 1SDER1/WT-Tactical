@@ -179,32 +179,22 @@ func (c *CDNClient) DownloadReplay(ctx context.Context, rawInput, cacheRoot stri
 }
 
 func (c *CDNClient) probeChunk(ctx context.Context, url string) (bool, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	// Use GET with a tiny Range instead of HEAD: wt-game-replays.warthunder.com
+	// redirects (302) to signed storage URLs where HEAD requests fail with 404/403.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return false, 0, err
 	}
+	req.Header.Set("Range", "bytes=0-3")
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
 		return false, 0, err
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16))
 
-	if resp.StatusCode == http.StatusOK {
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
 		return true, resp.StatusCode, nil
-	}
-	if resp.StatusCode == http.StatusMethodNotAllowed {
-		// Some servers disallow HEAD; fall back to a Range GET of 1 byte.
-		greq, gerr := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if gerr != nil {
-			return false, 0, gerr
-		}
-		greq.Header.Set("Range", "bytes=0-3")
-		gresp, gerr := c.HTTPClient.Do(greq)
-		if gerr != nil {
-			return false, 0, gerr
-		}
-		defer gresp.Body.Close()
-		return gresp.StatusCode == http.StatusOK || gresp.StatusCode == http.StatusPartialContent, gresp.StatusCode, nil
 	}
 	return false, resp.StatusCode, nil
 }

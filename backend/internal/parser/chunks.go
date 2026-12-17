@@ -85,6 +85,13 @@ func ParseMultiPart(inputs []NamedChunk, source string) (*model.BattleRecord, er
 		return nil, errors.New("no .wrpl files provided")
 	}
 
+	// Prefer full Layer-2 wrpl-inspector + zstd/zlib decoding for real War Thunder replays.
+	if rec, err := tryParseWithWrplV2(inputs, source); err != nil {
+		return nil, err
+	} else if rec != nil {
+		return rec, nil
+	}
+
 	chunks := make([]*ParsedChunk, 0, len(inputs))
 	for _, in := range inputs {
 		c, err := ParseChunk(in.Data, in.Name)
