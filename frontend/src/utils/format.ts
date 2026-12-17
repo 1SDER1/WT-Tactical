@@ -8,7 +8,9 @@ export function formatTime(sec: number): string {
 
 export function formatDate(unixSec: number): string {
   if (!unixSec) return '—';
-  const d = new Date(unixSec * 1000);
+  const ms = unixSec > 1e12 ? unixSec : unixSec * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleString('ru-RU', {
     day: '2-digit',
     month: '2-digit',
@@ -16,6 +18,27 @@ export function formatDate(unixSec: number): string {
     hour: '2-digit',
     minute: '2-digit',
   });
+}
+
+export function formatFlexibleDate(value: number | string | undefined): string {
+  if (value == null || value === '') return '—';
+  if (typeof value === 'number') return formatDate(value);
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return value;
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit',
+    month: '2-digit',
+    year: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 Б';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} КБ`;
+  return `${bytes} Б`;
 }
 
 export function formatBattleType(bt: string): string {
@@ -32,6 +55,37 @@ export function formatBattleTypeLong(bt: string): string {
   if (lower.includes('arcad')) return 'Аркадный (АБ)';
   if (lower.includes('sim')) return 'Симуляторный (СБ)';
   return bt || 'Неизвестно';
+}
+
+export function inferMissionMode(mode?: string, missionFile?: string): string {
+  const m = (mode || '').trim().toLowerCase();
+  if (m === 'dom' || m === 'conq' || m === 'bttl' || m === 'bto') return m;
+  const f = (missionFile || '').toLowerCase();
+  if (/_dom(\d+)?(\.|$)/.test(f)) return 'dom';
+  if (/_conq(\d+)?(\.|$)/.test(f)) return 'conq';
+  if (/_bttl(\d+)?(\.|$)/.test(f)) return 'bttl';
+  if (/_bto(\d+)?(\.|$)/.test(f)) return 'bto';
+  return m;
+}
+
+export function formatMissionMode(mode?: string, missionFile?: string): string {
+  const key = inferMissionMode(mode, missionFile);
+  switch (key) {
+    case 'dom':
+      return 'Превосходство (3 точки)';
+    case 'conq':
+      return 'Захват (1 точка)';
+    case 'bttl':
+      return 'Сражение (2 точки)';
+    case 'bto':
+      return 'Прорыв';
+    default:
+      return '';
+  }
+}
+
+export function extractServerSessionId(sessionId: string): string {
+  return (sessionId || '').replace(/_local$/i, '').trim();
 }
 
 const KNOWN_MAPS: Record<string, string> = {
@@ -61,12 +115,34 @@ const KNOWN_MAPS: Record<string, string> = {
   avg_sun_city: 'Солнечный город',
   avg_seversk_13: 'Северск-13',
   avg_abandoned_factory: 'Заброшенный завод',
+  avg_syria: 'Ближний Восток',
+  avg_middle_east: 'Ближний Восток',
+  avg_cargo_port: 'Грузовой порт',
+  avg_port_novorossiysk: 'Порт Новороссийск',
+  avg_arctic: 'Арктика',
+  avg_iberian_castle: 'Иберийская крепость',
+  avg_holland: 'Северная Голландия',
+  avg_flanders: 'Фландрия',
+  avg_red_desert: 'Красная пустыня',
+  avg_aral_sea: 'Аральское море',
+  avg_spaceport: 'Космодром',
+  avg_golden_quarry: 'Золотой карьер',
+  avg_hurtgen: 'Хюртгенский лес',
+  avg_el_alamein: 'Эль-Аламейн',
+  avg_frozen_pass: 'Ледяной перевал',
+  avg_ash_river: 'Пепельная река',
+  avg_jungle: 'Джунгли',
 };
 
 export function formatMapLabel(levelId: string): string {
   if (!levelId) return 'Неизвестная карта';
   const ru = KNOWN_MAPS[levelId];
   return ru ? `${ru} (${levelId})` : levelId;
+}
+
+export function formatMapNameShort(levelId: string): string {
+  if (!levelId) return 'Неизвестная карта';
+  return KNOWN_MAPS[levelId] || levelId;
 }
 
 export function formatVehicleName(raw: string): string {
@@ -79,7 +155,7 @@ export function formatVehicleName(raw: string): string {
 
 export function shortSessionId(sessionId: string): string {
   if (!sessionId) return '';
-  if (sessionId.length <= 10) return sessionId;
+  if (sessionId.length <= 12) return sessionId;
   return `${sessionId.slice(0, 4)}…${sessionId.slice(-6)}`;
 }
 

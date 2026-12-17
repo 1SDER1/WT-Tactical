@@ -10,15 +10,22 @@ type BattleRecord struct {
 	SessionID        string                  `json:"session_id"`
 	Source           string                  `json:"source"` // "server_cdn" | "server_local" | "client_local" | "demo"
 	IsServerReplay   bool                    `json:"is_server_replay"`
-	LevelID          string                  `json:"level_id"`     // e.g. "avg_poland"
-	MissionFile      string                  `json:"mission_file"` // e.g. "gamedata/missions/cta/tanks/poland/poland_dom.blk"
-	BattleType       string                  `json:"battle_type"`  // "arcade" | "realistic" | "simulator" | raw
+	LevelID          string                  `json:"level_id"`     // e.g. "avg_poland", "avg_syria"
+	MissionFile      string                  `json:"mission_file"` // e.g. "gamedata/missions/cta/tanks/middle_east/middle_east_dom.blk"
+	MissionMode      string                  `json:"mission_mode,omitempty"` // "dom" | "conq" | "bttl" | "bto" | "other"
+	BattleType       string                  `json:"battle_type"`  // "arcade" | "realistic" | "simulator"
 	Environment      string                  `json:"environment,omitempty"`
 	Visibility       string                  `json:"visibility,omitempty"`
 	StartTime        int64                   `json:"start_time"` // Unix seconds
 	DurationSec      float64                 `json:"duration_sec"`
 	Bounds           MapBounds               `json:"bounds"`
+	AirBounds        *MapBounds              `json:"air_bounds,omitempty"`
 	Zones            []MapZone               `json:"zones,omitempty"`
+	BattleAreas      [][][2]float64          `json:"battle_areas,omitempty"`  // Playable area polygons in world meters (outside = death barrier)
+	ExcludeAreas     [][][2]float64          `json:"exclude_areas,omitempty"` // Excluded forbidden barrier polygons inside the map
+	Airfields        []Airfield              `json:"airfields,omitempty"`
+	Helipads         []Helipad               `json:"helipads,omitempty"`
+	ZoneStates       []ZoneStateChange       `json:"zone_states,omitempty"` // Dynamic capture ownership timeline (0=neutral white, 1=blue, 2=red)
 	Players          []PlayerSummary         `json:"players"`
 	Tracks           map[string][]TrackPoint `json:"tracks"` // keyed by player uid
 	Events           []BattleEvent           `json:"events"`
@@ -33,6 +40,7 @@ type BattleMeta struct {
 	IsServerReplay   bool             `json:"is_server_replay"`
 	LevelID          string           `json:"level_id"`
 	MissionFile      string           `json:"mission_file"`
+	MissionMode      string           `json:"mission_mode,omitempty"`
 	BattleType       string           `json:"battle_type"`
 	StartTime        int64            `json:"start_time"`
 	DurationSec      float64          `json:"duration_sec"`
@@ -48,35 +56,64 @@ type MapBounds struct {
 }
 
 type MapZone struct {
-	ID     string  `json:"id"`               // e.g. "A", "B", "C", "t1_spawn_1"
+	ID     string  `json:"id"`               // e.g. "A", "B", "C", "T1-1"
 	Kind   string  `json:"kind"`             // "capture" | "spawn_t1" | "spawn_t2"
 	X      float64 `json:"x"`                // World meters East
 	Z      float64 `json:"z"`                // World meters North
 	Radius float64 `json:"radius,omitempty"` // World meters
-	Team   int     `json:"team,omitempty"`   // 0 neutral, 1 team1, 2 team2
+	Team   int     `json:"team,omitempty"`   // 0 neutral (white), 1 team1 (blue), 2 team2 (red)
+}
+
+type Airfield struct {
+	ID       string  `json:"id"`
+	Team     int     `json:"team"` // 1 or 2
+	X        float64 `json:"x"`
+	Z        float64 `json:"z"`
+	Yaw      float64 `json:"yaw"`    // Runway heading radians (0 = +Z North, +pi/2 = +X East)
+	Length   float64 `json:"length"` // Runway length in meters
+	RankTier string  `json:"rank_tier,omitempty"`
+}
+
+type Helipad struct {
+	ID   string  `json:"id"`
+	Team int     `json:"team"` // 1 or 2
+	X    float64 `json:"x"`
+	Z    float64 `json:"z"`
+	Far  bool    `json:"far,omitempty"`
+}
+
+// ZoneStateChange records a timestamped ownership/capture-progress update for a capture point.
+type ZoneStateChange struct {
+	T        float32 `json:"t"`
+	ZoneID   string  `json:"zone_id"`  // "A" | "B" | "C"
+	Team     int     `json:"team"`     // 0 = neutral white, 1 = team1 blue, 2 = team2 red
+	Progress int     `json:"progress"` // [-100..+100]
 }
 
 type PlayerSummary struct {
-	UID      string   `json:"uid"`
-	Name     string   `json:"name"`
-	Team     int      `json:"team"` // 1 or 2
-	SquadID  int      `json:"squad_id,omitempty"`
-	Vehicles []string `json:"vehicles"`
-	Kills    int      `json:"kills"`
-	Deaths   int      `json:"deaths"`
-	Assists  int      `json:"assists"`
-	Captures int      `json:"captures"`
+	UID            string   `json:"uid"`
+	Name           string   `json:"name"`
+	Team           int      `json:"team"` // 1 or 2
+	SquadID        int      `json:"squad_id,omitempty"`
+	Vehicles       []string `json:"vehicles"`
+	VehicleClass   string   `json:"vehicle_class,omitempty"`   // primary class: light_tank|medium_tank|heavy_tank|spg|spaa|fighter|attacker|bomber|helicopter|ship
+	VehicleClasses []string `json:"vehicle_classes,omitempty"` // per-vehicle classes matching Vehicles slice
+	Kills          int      `json:"kills"`
+	Deaths         int      `json:"deaths"`
+	Assists        int      `json:"assists"`
+	Captures       int      `json:"captures"`
 }
 
 type TrackPoint struct {
-	T          float32  `json:"t"`                  // Seconds from battle start
-	X          float32  `json:"x"`                  // World meters East (+X)
-	Y          float32  `json:"y"`                  // Altitude meters (+Y)
-	Z          float32  `json:"z"`                  // World meters North (+Z)
-	HullYaw    *float32 `json:"hull_yaw,omitempty"` // Radians, 0 = North (+Z), clockwise
-	LookYaw    *float32 `json:"look_yaw,omitempty"` // Radians, turret/camera aim azimuth
-	Alive      bool     `json:"alive"`
-	VehicleIdx uint8    `json:"v"`
+	T            float32  `json:"t"`                      // Seconds from battle start
+	X            float32  `json:"x"`                      // World meters East (+X)
+	Y            float32  `json:"y"`                      // Altitude meters (+Y)
+	Z            float32  `json:"z"`                      // World meters North (+Z)
+	HullYaw      *float32 `json:"hull_yaw,omitempty"`     // Radians, 0 = North (+Z), clockwise
+	LookYaw      *float32 `json:"look_yaw,omitempty"`     // Radians, turret/camera aim azimuth
+	Alive        bool     `json:"alive"`
+	VehicleIdx   uint8    `json:"v"`
+	VehicleClass string   `json:"vc,omitempty"` // Optional class override (e.g. when player spawns aircraft/heli!)
 }
 
 type BattleEvent struct {
@@ -93,15 +130,15 @@ type BattleEvent struct {
 }
 
 type TelemetryQuality struct {
-	HasPositions   bool     `json:"has_positions"`
-	HasLookAngles  bool     `json:"has_look_angles"`
-	HasEvents      bool     `json:"has_events"`
-	ChunksCount    int      `json:"chunks_count"`
-	MissingChunks  []int    `json:"missing_chunks,omitempty"`
-	ParserEngine   string   `json:"parser_engine"` // "native_v1" | "wrpl_inspector" | "demo"
-	ParserNotes    []string `json:"parser_notes,omitempty"`
-	ReplayVersion  uint32   `json:"replay_version,omitempty"`
-	PacketCount    int      `json:"packet_count,omitempty"`
+	HasPositions  bool     `json:"has_positions"`
+	HasLookAngles bool     `json:"has_look_angles"`
+	HasEvents     bool     `json:"has_events"`
+	ChunksCount   int      `json:"chunks_count"`
+	MissingChunks []int    `json:"missing_chunks,omitempty"`
+	ParserEngine  string   `json:"parser_engine"` // "native_v1" | "wrpl_v3_full" | "demo"
+	ParserNotes   []string `json:"parser_notes,omitempty"`
+	ReplayVersion uint32   `json:"replay_version,omitempty"`
+	PacketCount   int      `json:"packet_count,omitempty"`
 }
 
 // ToMeta creates a lightweight catalog entry from a full BattleRecord.
@@ -116,6 +153,7 @@ func (b *BattleRecord) ToMeta() BattleMeta {
 		IsServerReplay:   b.IsServerReplay,
 		LevelID:          b.LevelID,
 		MissionFile:      b.MissionFile,
+		MissionMode:      b.MissionMode,
 		BattleType:       b.BattleType,
 		StartTime:        b.StartTime,
 		DurationSec:      b.DurationSec,

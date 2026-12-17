@@ -6,6 +6,7 @@ import {
   getMapImageUrl,
   getMapMeta,
   harvestMap,
+  importByUrl,
   listBattles,
 } from './api/client';
 import { TacticalMapCanvas, TacticalMapHandle } from './canvas/TacticalMapCanvas';
@@ -19,11 +20,13 @@ import type {
   AppMode,
   BattleMeta,
   BattleRecord,
-  MapBounds,
+  MapMetaResponse,
+  MapScale,
   OverlayFilters,
   OverlayResponse,
   SingleBattleFilters,
 } from './types/api';
+import { extractServerSessionId } from './utils/format';
 
 interface ToastMessage {
   id: number;
@@ -39,6 +42,8 @@ const DEFAULT_SINGLE_FILTERS: SingleBattleFilters = {
   showLookCones: true,
   showEvents: true,
   showZones: true,
+  showBarriers: true,
+  showAirBases: true,
   trailMode: 'full',
   hiddenPlayerUids: {},
 };
@@ -52,6 +57,8 @@ const DEFAULT_OVERLAY_FILTERS: OverlayFilters = {
   tMaxMin: 15,
   showEvents: true,
   showZones: true,
+  showBarriers: true,
+  showAirBases: true,
   hiddenSessionIds: {},
 };
 
@@ -75,6 +82,7 @@ function findMostCommonPlayer(battles: BattleMeta[]): string {
 
 export function App() {
   const [mode, setMode] = useState<AppMode>('single');
+  const [mapScale, setMapScale] = useState<MapScale>('tank');
   const [battles, setBattles] = useState<BattleMeta[]>([]);
   const [loadingList, setLoadingList] = useState(true);
 
@@ -99,12 +107,14 @@ export function App() {
   const [overlayData, setOverlayData] = useState<OverlayResponse | null>(null);
   const [loadingOverlay, setLoadingOverlay] = useState(false);
 
-  // Modals & map assets
+  // Modals & map assets (tank + air scale)
   const [importOpen, setImportOpen] = useState(false);
   const [mapUploadOpen, setMapUploadOpen] = useState(false);
   const [harvestingMap, setHarvestingMap] = useState(false);
-  const [mapImage, setMapImage] = useState<HTMLImageElement | null>(null);
-  const [mapImageBounds, setMapImageBounds] = useState<MapBounds | null>(null);
+  const [downloadingServerId, setDownloadingServerId] = useState<string | null>(null);
+  const [mapMeta, setMapMeta] = useState<MapMetaResponse | null>(null);
+  const [tankMapImage, setTankMapImage] = useState<HTMLImageElement | null>(null);
+  const [airMapImage, setAirMapImage] = useState<HTMLImageElement | null>(null);
   const [mapImageBust, setMapImageBust] = useState(0);
 
   // Toast notification
@@ -125,37 +135,41 @@ export function App() {
     }, 4800);
   }, []);
 
-  const refreshBattles = useCallback(async (autoSelectId?: string) => {
-    setLoadingList(true);
-    try {
-      const list = await listBattles();
-      setBattles(list);
-      if (autoSelectId) {
-        setSelectedSessionId(autoSelectId);
-      } else if (list.length > 0) {
-        setSelectedSessionId((prev) =>
-          prev && list.some((b) => b.session_id === prev) ? prev : list[0].session_id
+  const refreshBattles = useCallback(
+    async (autoSelectId?: string) => {
+      setLoadingList(true);
+      try {
+        const list = await listBattles();
+        setBattles(list);
+        if (autoSelectId) {
+          setSelectedSessionId(autoSelectId);
+        } else if (list.length > 0) {
+          setSelectedSessionId((prev) =>
+            prev && list.some((b) => b.session_id === prev) ? prev : list[0].session_id
+          );
+        } else {
+          setSelectedSessionId(null);
+          setActiveBattle(null);
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Не удалось загрузить список боёв',
+          'error'
         );
-      } else {
-        setSelectedSessionId(null);
-        setActiveBattle(null);
+      } finally {
+        setLoadingList(false);
       }
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Не удалось загрузить список боёв',
-        'error'
-      );
-    } finally {
-      setLoadingList(false);
-    }
-  }, [showToast]);
+    },
+    [showToast]
+  );
 
   useEffect(() => {
     void refreshBattles();
   }, [refreshBattles]);
 
-  // Load full BattleRecord when selectedSessionId changes
+  // Load full BattleRecord when selectedSessionId changes (and reset mapScale to 'tank')
   useEffect(() => {
+    setMapScale('tank');
     if (!selectedSessionId) {
       setActiveBattle(null);
       return;
@@ -168,7 +182,6 @@ export function App() {
       .then((rec) => {
         if (cancelled) return;
         setActiveBattle(rec);
-        // Pick default target player (prefer u_target or first player)
         const defaultTarget =
           rec.players.find((p) => p.uid === 'u_target')?.uid ?? rec.players[0]?.uid ?? '';
         setSingleFilters((prev) => ({
@@ -176,7 +189,6 @@ export function App() {
           targetPlayerUid: defaultTarget,
           hiddenPlayerUids: {},
         }));
-        // Start timeline at a meaningful moment (0s or end if short) so tracks are visible immediately
         const startT = rec.telemetry_quality.has_positions
           ? Math.min(rec.duration_sec * 0.45, Math.max(0, rec.duration_sec))
           : 0;
@@ -205,7 +217,6 @@ export function App() {
 
       setIsPlaying(false);
       if (overlaySelectedIds.length === 0 && battles.length > 0) {
-        // Prefer current battle's map, otherwise map with the most battles
         const counts = new Map<string, BattleMeta[]>();
         for (const b of battles) {
           const arr = counts.get(b.level_id) ?? [];
@@ -291,52 +302,66 @@ export function App() {
       ? overlayLevelId || overlayData?.level_id || null
       : activeBattle?.level_id || null;
 
+  const activeMissionFile =
+    mode === 'single' ? activeBattle?.mission_file || undefined : undefined;
+
   const activeBounds =
     mode === 'overlay' ? overlayData?.bounds ?? null : activeBattle?.bounds ?? null;
 
-  // Load cached minimap image & world-meter bounds for activeLevelId if available
+  // Load map metadata + BOTH tankmap (ground scale) and map (aviation scale) WebP images
   useEffect(() => {
     if (!activeLevelId) {
-      setMapImage(null);
-      setMapImageBounds(null);
+      setMapMeta(null);
+      setTankMapImage(null);
+      setAirMapImage(null);
       return;
     }
     let cancelled = false;
+    const bust = mapImageBust || Date.now();
 
-    getMapMeta(activeLevelId)
+    getMapMeta(activeLevelId, activeMissionFile)
       .then((meta) => {
         if (cancelled) return;
-        if (!meta.has_image) {
-          setMapImage(null);
-          setMapImageBounds(null);
-          return;
+        setMapMeta(meta);
+
+        if (meta.has_image) {
+          const tImg = new Image();
+          tImg.onload = () => {
+            if (!cancelled) setTankMapImage(tImg);
+          };
+          tImg.onerror = () => {
+            if (!cancelled) setTankMapImage(null);
+          };
+          tImg.src = getMapImageUrl(activeLevelId, 'tankmap', bust);
+        } else {
+          setTankMapImage(null);
         }
-        const img = new Image();
-        img.onload = () => {
-          if (!cancelled) {
-            setMapImage(img);
-            setMapImageBounds(meta.bounds ?? null);
-          }
-        };
-        img.onerror = () => {
-          if (!cancelled) {
-            setMapImage(null);
-            setMapImageBounds(null);
-          }
-        };
-        img.src = getMapImageUrl(activeLevelId, mapImageBust || Date.now());
+
+        if (meta.has_air_image) {
+          const aImg = new Image();
+          aImg.onload = () => {
+            if (!cancelled) setAirMapImage(aImg);
+          };
+          aImg.onerror = () => {
+            if (!cancelled) setAirMapImage(null);
+          };
+          aImg.src = getMapImageUrl(activeLevelId, 'map', bust);
+        } else {
+          setAirMapImage(null);
+        }
       })
       .catch(() => {
         if (!cancelled) {
-          setMapImage(null);
-          setMapImageBounds(null);
+          setMapMeta(null);
+          setTankMapImage(null);
+          setAirMapImage(null);
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [activeLevelId, mapImageBust]);
+  }, [activeLevelId, activeMissionFile, mapImageBust]);
 
   // Keep TimelineBar synced with canvas currentTime when returning from overlay -> single mode
   useEffect(() => {
@@ -362,7 +387,10 @@ export function App() {
       if (e.code === 'Space' && mode === 'single' && activeBattle) {
         e.preventDefault();
         setIsPlaying((prev) => !prev);
-      } else if ((e.key === 'r' || e.key === 'R' || e.key === 'к' || e.key === 'К') && !e.ctrlKey) {
+      } else if (
+        (e.key === 'r' || e.key === 'R' || e.key === 'к' || e.key === 'К') &&
+        !e.ctrlKey
+      ) {
         mapCanvasRef.current?.resetView();
       }
     };
@@ -373,7 +401,6 @@ export function App() {
   const handleToggleOverlayBattle = useCallback(
     (battle: BattleMeta) => {
       if (overlaySelectedIds.length > 0 && overlayLevelId && battle.level_id !== overlayLevelId) {
-        // Switching to a different map: start fresh selection on that map
         setOverlayLevelId(battle.level_id);
         setOverlaySelectedIds([battle.session_id]);
         setOverlayFilters((prev) => ({
@@ -430,6 +457,34 @@ export function App() {
       }
     },
     [refreshBattles, selectedSessionId, showToast]
+  );
+
+  const handleDownloadServerReplay = useCallback(
+    async (localSessionId: string) => {
+      const serverSid = extractServerSessionId(localSessionId);
+      if (!serverSid) return;
+      setDownloadingServerId(localSessionId);
+      try {
+        const res = await importByUrl(serverSid);
+        const dl = res.download;
+        const msg = dl
+          ? `Серверный реплей ${dl.session_hex} загружен (частей: ${dl.chunk_paths?.length ?? dl.downloaded}${dl.from_cache ? ', из кеша' : ''}).`
+          : `Серверный реплей ${res.battle.session_id} загружен.`;
+        showToast(msg, 'success');
+        setMode('single');
+        await refreshBattles(res.battle.session_id);
+      } catch (err) {
+        showToast(
+          err instanceof Error
+            ? err.message
+            : 'Не удалось скачать серверный реплей с CDN',
+          'error'
+        );
+      } finally {
+        setDownloadingServerId(null);
+      }
+    },
+    [refreshBattles, showToast]
   );
 
   const handleHarvestMap = useCallback(async () => {
@@ -542,24 +597,31 @@ export function App() {
             setOverlayData(null);
           }}
           onDeleteBattle={(id) => void handleDeleteBattle(id)}
+          onDownloadServerReplay={(id) => void handleDownloadServerReplay(id)}
+          downloadingServerId={downloadingServerId}
         />
 
         <section className="center-stage">
           <TacticalMapCanvas
             ref={mapCanvasRef}
             mode={mode}
+            mapScale={mapScale}
+            onMapScaleChange={setMapScale}
             battle={activeBattle}
             overlay={overlayData}
             singleFilters={singleFilters}
             overlayFilters={overlayFilters}
-            mapImage={mapImage}
-            mapImageBounds={mapImageBounds}
+            tankMapImage={tankMapImage}
+            airMapImage={airMapImage}
+            mapMeta={mapMeta}
             isPlaying={isPlaying}
             playbackSpeed={playbackSpeed}
             initialTime={initialTime}
             onFrameTime={handleFrameTime}
             onPlaybackEnded={handlePlaybackEnded}
             onJumpToTime={handleJumpToTime}
+            onDownloadServerReplay={(id) => void handleDownloadServerReplay(id)}
+            downloadingServerId={downloadingServerId}
             loading={mode === 'single' ? loadingBattle : loadingOverlay}
           />
 

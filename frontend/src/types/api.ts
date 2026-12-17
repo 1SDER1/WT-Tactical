@@ -1,3 +1,17 @@
+export type VehicleClass =
+  | 'light_tank'
+  | 'medium_tank'
+  | 'heavy_tank'
+  | 'spg'
+  | 'spaa'
+  | 'fighter'
+  | 'attacker'
+  | 'bomber'
+  | 'helicopter'
+  | 'ship';
+
+export type MapScale = 'tank' | 'air';
+
 export interface MapBounds {
   map_min: [number, number]; // [x_min, z_min] SW in Dagor world meters
   map_max: [number, number]; // [x_max, z_max] NE in Dagor world meters
@@ -10,7 +24,32 @@ export interface MapZone {
   x: number;
   z: number;
   radius?: number;
-  team?: number;
+  team?: number; // 0 = neutral white, 1 = team1 blue, 2 = team2 red
+}
+
+export interface Airfield {
+  id: string;
+  team: number; // 1 or 2
+  x: number;
+  z: number;
+  yaw: number; // Radians, 0 = North (+Z), +pi/2 = East (+X)
+  length: number; // World meters
+  rank_tier?: string;
+}
+
+export interface Helipad {
+  id: string;
+  team: number; // 1 or 2
+  x: number;
+  z: number;
+  far?: boolean;
+}
+
+export interface ZoneStateChange {
+  t: number;
+  zone_id: string;
+  team: number; // 0 = white neutral, 1 = team1 blue, 2 = team2 red
+  progress: number;
 }
 
 export interface PlayerSummary {
@@ -19,6 +58,8 @@ export interface PlayerSummary {
   team: number; // 1 or 2
   squad_id?: number;
   vehicles: string[];
+  vehicle_class?: VehicleClass | string;
+  vehicle_classes?: (VehicleClass | string)[];
   kills: number;
   deaths: number;
   assists: number;
@@ -34,6 +75,7 @@ export interface TrackPoint {
   look_yaw?: number | null;
   alive: boolean;
   v: number;
+  vc?: VehicleClass | string;
 }
 
 export interface BattleEvent {
@@ -67,13 +109,20 @@ export interface BattleRecord {
   is_server_replay: boolean;
   level_id: string;
   mission_file: string;
+  mission_mode?: string; // "dom" | "conq" | "bttl" | "bto" | "other"
   battle_type: string;
   environment?: string;
   visibility?: string;
   start_time: number;
   duration_sec: number;
   bounds: MapBounds;
+  air_bounds?: MapBounds;
   zones?: MapZone[];
+  battle_areas?: number[][][];
+  exclude_areas?: number[][][];
+  airfields?: Airfield[];
+  helipads?: Helipad[];
+  zone_states?: ZoneStateChange[];
   players: PlayerSummary[];
   tracks: Record<string, TrackPoint[]>;
   events: BattleEvent[];
@@ -86,6 +135,7 @@ export interface BattleMeta {
   is_server_replay: boolean;
   level_id: string;
   mission_file: string;
+  mission_mode?: string;
   battle_type: string;
   start_time: number;
   duration_sec: number;
@@ -114,6 +164,29 @@ export interface ImportFilesResponse {
 
 export interface ImportDemoResponse {
   battles: BattleMeta[];
+}
+
+export interface LocalReplayInfo {
+  filename: string;
+  path: string;
+  size_bytes: number;
+  modified_at: number | string;
+  session_id: string;
+  level_id: string;
+  mission_file: string;
+  mission_mode?: string;
+  battle_type: string;
+  is_server: boolean;
+}
+
+export interface LocalReplaysResponse {
+  dir: string;
+  replays: LocalReplayInfo[];
+  error?: string;
+}
+
+export interface ImportLocalResponse {
+  battle: BattleMeta;
 }
 
 export interface OverlayRequest {
@@ -162,7 +235,12 @@ export interface OverlayResponse {
   level_id: string;
   battle_count: number;
   bounds: MapBounds;
+  air_bounds?: MapBounds;
   zones?: MapZone[];
+  battle_areas?: number[][][];
+  exclude_areas?: number[][][];
+  airfields?: Airfield[];
+  helipads?: Helipad[];
   player_tracks: OverlayPlayerTrack[];
   events: OverlayEvent[];
   heatmap: OverlayHeatmap;
@@ -171,8 +249,16 @@ export interface OverlayResponse {
 export interface MapMetaResponse {
   level_id: string;
   bounds: MapBounds;
+  air_bounds?: MapBounds;
   zones?: MapZone[];
+  battle_areas?: number[][][];
+  exclude_areas?: number[][][];
+  airfields?: Airfield[];
+  helipads?: Helipad[];
+  mission_mode?: string;
+  available_missions?: string[];
   has_image: boolean;
+  has_air_image?: boolean;
   source: string;
 }
 
@@ -188,6 +274,8 @@ export interface SingleBattleFilters {
   showLookCones: boolean;
   showEvents: boolean;
   showZones: boolean;
+  showBarriers: boolean;
+  showAirBases: boolean;
   trailMode: TrailMode;
   hiddenPlayerUids: Record<string, boolean>;
 }
@@ -201,5 +289,7 @@ export interface OverlayFilters {
   tMaxMin: number; // minutes
   showEvents: boolean;
   showZones: boolean;
+  showBarriers: boolean;
+  showAirBases: boolean;
   hiddenSessionIds: Record<string, boolean>;
 }

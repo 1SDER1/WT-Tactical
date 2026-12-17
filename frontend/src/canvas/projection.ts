@@ -1,4 +1,4 @@
-import type { MapBounds, TrackPoint } from '../types/api';
+import type { Airfield, BattleRecord, Helipad, MapBounds, MapMetaResponse, MapScale, OverlayResponse, TrackPoint } from '../types/api';
 
 export interface CameraState {
   zoom: number;
@@ -23,15 +23,19 @@ export const DEFAULT_BOUNDS: MapBounds = {
   grid_steps: [512, 512],
 };
 
+export function isValidBounds(bounds?: MapBounds | null): bounds is MapBounds {
+  if (!bounds || !bounds.map_min || !bounds.map_max) return false;
+  const spanX = bounds.map_max[0] - bounds.map_min[0];
+  const spanZ = bounds.map_max[1] - bounds.map_min[1];
+  return Number.isFinite(spanX) && Number.isFinite(spanZ) && spanX > 1 && spanZ > 1;
+}
+
 export function sanitizeBounds(bounds?: MapBounds | null): MapBounds {
-  if (!bounds || !bounds.map_min || !bounds.map_max) {
+  if (!isValidBounds(bounds)) {
     return DEFAULT_BOUNDS;
   }
   const spanX = bounds.map_max[0] - bounds.map_min[0];
   const spanZ = bounds.map_max[1] - bounds.map_min[1];
-  if (!Number.isFinite(spanX) || !Number.isFinite(spanZ) || spanX <= 1 || spanZ <= 1) {
-    return DEFAULT_BOUNDS;
-  }
   const stepX = bounds.grid_steps?.[0] > 0 ? bounds.grid_steps[0] : spanX / 8;
   const stepZ = bounds.grid_steps?.[1] > 0 ? bounds.grid_steps[1] : spanZ / 8;
   return {
@@ -39,6 +43,121 @@ export function sanitizeBounds(bounds?: MapBounds | null): MapBounds {
     map_max: [bounds.map_max[0], bounds.map_max[1]],
     grid_steps: [stepX, stepZ],
   };
+}
+
+/**
+ * Computes aviation-scale world bounds:
+ * 1. Prefer explicit air_bounds from BattleRecord / OverlayResponse / MapMetaResponse
+ * 2. Otherwise auto-compute a square bounding box covering tank bounds, airfields,
+ *    helipads, and all track points with 15% padding.
+ */
+export function computeAirBounds(params: {
+  tankBounds: MapBounds;
+  explicitAirBounds?: MapBounds | null;
+  airfields?: Airfield[];
+  helipads?: Helipad[];
+  tracks?: Record<string, TrackPoint[]>;
+}): MapBounds {
+  if (isValidBounds(params.explicitAirBounds)) {
+    return sanitizeBounds(params.explicitAirBounds);
+  }
+
+  let minX = params.tankBounds.map_min[0];
+  let minZ = params.tankBounds.map_min[1];
+  let maxX = params.tankBounds.map_max[0];
+  let maxZ = params.tankBounds.map_max[1];
+
+  const expand = (x: number, z: number) => {
+    if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  };
+
+  if (params.airfields) {
+    for (const af of params.airfields) {
+      const pad = Math.max(600, af.length * 0.6);
+      expand(af.x - pad, af.z - pad);
+      expand(af.x + pad, af.z + pad);
+    }
+  }
+  if (params.helipads) {
+    for (const hp of params.helipads) {
+      expand(hp.x - 400, hp.z - 400);
+      expand(hp.x + 400, hp.z + 400);
+    }
+  }
+  if (params.tracks) {
+    for (const pts of Object.values(params.tracks)) {
+      // Stride sample for performance on large replays
+      const step = Math.max(1, Math.floor(pts.length / 400));
+      for (let i = 0; i < pts.length; i += step) {
+        const pt = pts[i];
+        // Ignore obviously corrupt astronomical outlier coords (> 80km)
+        if (Math.abs(pt.x) < 80000 && Math.abs(pt.z) < 80000) {
+          expand(pt.x, pt.z);
+        }
+      }
+    }
+  }
+
+  const cx = (minX + maxX) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const tankSpan = Math.max(
+    params.tankBounds.map_max[0] - params.tankBounds.map_min[0],
+    params.tankBounds.map_max[1] - params.tankBounds.map_min[1]
+  );
+  const rawSpan = Math.max(maxX - minX, maxZ - minZ, tankSpan * 3.5, 12000);
+  const paddedHalf = (rawSpan * 1.15) * 0.5;
+  const fullSpan = paddedHalf * 2;
+  const step = fullSpan / 8;
+
+  return {
+    map_min: [cx - paddedHalf, cz - paddedHalf],
+    map_max: [cx + paddedHalf, cz + paddedHalf],
+    grid_steps: [step, step],
+  };
+}
+
+export function resolveCanvasBounds(params: {
+  mode: 'single' | 'overlay';
+  mapScale: MapScale;
+  battle: BattleRecord | null;
+  overlay: OverlayResponse | null;
+  mapMeta?: MapMetaResponse | null;
+}): { activeBounds: MapBounds; tankBounds: MapBounds; airBounds: MapBounds } {
+  const rawTank =
+    params.mode === 'overlay'
+      ? params.overlay?.bounds ?? params.mapMeta?.bounds
+      : params.battle?.bounds ?? params.mapMeta?.bounds;
+  const tankBounds = sanitizeBounds(rawTank);
+
+  const explicitAir =
+    params.mode === 'overlay'
+      ? params.overlay?.air_bounds ?? params.mapMeta?.air_bounds
+      : params.battle?.air_bounds ?? params.mapMeta?.air_bounds;
+
+  const airfields =
+    params.mode === 'overlay'
+      ? params.overlay?.airfields ?? params.mapMeta?.airfields
+      : params.battle?.airfields ?? params.mapMeta?.airfields;
+
+  const helipads =
+    params.mode === 'overlay'
+      ? params.overlay?.helipads ?? params.mapMeta?.helipads
+      : params.battle?.helipads ?? params.mapMeta?.helipads;
+
+  const airBounds = computeAirBounds({
+    tankBounds,
+    explicitAirBounds: explicitAir,
+    airfields,
+    helipads,
+    tracks: params.mode === 'single' ? params.battle?.tracks : undefined,
+  });
+
+  const activeBounds = params.mapScale === 'air' ? airBounds : tankBounds;
+  return { activeBounds, tankBounds, airBounds };
 }
 
 export function computeViewportRect(
@@ -132,6 +251,7 @@ export interface SampledTrackState {
   lookYaw: number | null;
   alive: boolean;
   vehicleIdx: number;
+  vehicleClass?: string;
   lastIndex: number; // highest point index with pt.t <= t
 }
 
@@ -154,6 +274,7 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
       lookYaw: last.look_yaw ?? null,
       alive: last.alive && t <= last.t + 15,
       vehicleIdx: last.v,
+      vehicleClass: last.vc,
       lastIndex: n - 1,
     };
   }
@@ -173,8 +294,8 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
   const a = points[lo];
   const b = points[lo + 1];
   const dt = b.t - a.t;
-  if (dt <= 0.0001 || dt > 40) {
-    // Huge time gap (e.g., respawn / missing chunk): do not interpolate across teleports
+  if (dt <= 0.0001 || dt > 40 || a.v !== b.v) {
+    // Huge time gap or vehicle switch: do not interpolate across teleports
     return {
       x: a.x,
       y: a.y,
@@ -183,14 +304,22 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
       lookYaw: a.look_yaw ?? null,
       alive: a.alive,
       vehicleIdx: a.v,
+      vehicleClass: a.vc,
       lastIndex: lo,
     };
   }
 
-  // Detect respawn jump (> 250m between adjacent samples)
+  // Detect respawn jump (> 280m for ground, scaled generously for fast aircraft)
   const dx = b.x - a.x;
   const dz = b.z - a.z;
-  if (dx * dx + dz * dz > 250 * 250) {
+  const isAir =
+    a.vc === 'fighter' ||
+    a.vc === 'attacker' ||
+    a.vc === 'bomber' ||
+    a.vc === 'helicopter' ||
+    a.y > 80;
+  const maxStepDist = isAir ? Math.max(600, dt * 450) : 280;
+  if (dx * dx + dz * dz > maxStepDist * maxStepDist) {
     return {
       x: a.x,
       y: a.y,
@@ -199,6 +328,7 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
       lookYaw: a.look_yaw ?? null,
       alive: a.alive,
       vehicleIdx: a.v,
+      vehicleClass: a.vc,
       lastIndex: lo,
     };
   }
@@ -221,13 +351,17 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
     lookYaw,
     alive: a.alive,
     vehicleIdx: a.v,
+    vehicleClass: a.vc,
     lastIndex: lo,
   };
 }
 
-export function chooseScaleBarMeters(metersPerPixel: number, targetPx = 110): { meters: number; pixels: number; label: string } {
+export function chooseScaleBarMeters(
+  metersPerPixel: number,
+  targetPx = 110
+): { meters: number; pixels: number; label: string } {
   const rawMeters = metersPerPixel * targetPx;
-  const steps = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000];
+  const steps = [10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 25000, 50000];
   let best = steps[steps.length - 1];
   for (const s of steps) {
     if (s >= rawMeters * 0.65) {

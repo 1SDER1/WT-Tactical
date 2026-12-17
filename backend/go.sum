@@ -1,4 +1,6 @@
 github.com/klauspost/compress v1.18.3 h1:9PJRvfbmTabkOX8moIpXPbMMbYN60bWImDDU7L+/6zw=
 github.com/klauspost/compress v1.18.3/go.mod h1:R0h/fSBs8DE4ENlcrlib3PsXS61voFxhIs2DeRhCvJ4=
-github.com/maxsupermanhd/wrpl-inspector/v2 v2.0.22 h1:OSKuxhHLUv4ED/ojy74+9nttMV+YIv28VxbkdyH8LAY=
-github.com/maxsupermanhd/wrpl-inspector/v2 v2.0.22/go.mod h1:qVYcYuf3c0UpMzs8gu8Wk9ZhwWyqxBHKAnsIr7p4Y+A=
+github.com/maxsupermanhd/wrpl-inspector/v3 v3.0.1 h1:zfn+6jcl69Dau83w8lQluquRmb3K5jjrrPzxfov1ptg=
+github.com/maxsupermanhd/wrpl-inspector/v3 v3.0.1/go.mod h1:xAkEYEU4Sw9itlfd5GJ7+MzTZSDgf/WOK/yMH4OQ/D4=
+github.com/pierrec/lz4/v4 v4.1.35 h1:gb6cKNrUwWd1R9W3Vo5o+ahQ61JgPMQmNJQqPkmrW7I=
+github.com/pierrec/lz4/v4 v4.1.35/go.mod h1:R7aiqKav9M7+k1JW19D7y7rcavDvw9Te/YTdFJyNXBs=

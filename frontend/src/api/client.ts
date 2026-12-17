@@ -3,8 +3,10 @@ import type {
   BattleRecord,
   ImportDemoResponse,
   ImportFilesResponse,
+  ImportLocalResponse,
   ImportUrlResponse,
   ListBattlesResponse,
+  LocalReplaysResponse,
   MapMetaResponse,
   OverlayRequest,
   OverlayResponse,
@@ -87,6 +89,23 @@ export async function importDemo(playerName: string): Promise<ImportDemoResponse
   return parseJsonOrThrow<ImportDemoResponse>(res);
 }
 
+export async function listLocalReplays(dir: string): Promise<LocalReplaysResponse> {
+  const q = new URLSearchParams();
+  if (dir.trim()) q.set('dir', dir.trim());
+  const qs = q.toString();
+  const res = await fetch(`/api/local-replays${qs ? `?${qs}` : ''}`);
+  return parseJsonOrThrow<LocalReplaysResponse>(res);
+}
+
+export async function importLocalReplay(path: string): Promise<ImportLocalResponse> {
+  const res = await fetch('/api/import/local', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  return parseJsonOrThrow<ImportLocalResponse>(res);
+}
+
 export async function fetchOverlay(req: OverlayRequest): Promise<OverlayResponse> {
   const res = await fetch('/api/overlay', {
     method: 'POST',
@@ -96,14 +115,25 @@ export async function fetchOverlay(req: OverlayRequest): Promise<OverlayResponse
   return parseJsonOrThrow<OverlayResponse>(res);
 }
 
-export async function getMapMeta(levelId: string): Promise<MapMetaResponse> {
-  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/meta`);
+export async function getMapMeta(levelId: string, missionFile?: string): Promise<MapMetaResponse> {
+  const q = new URLSearchParams();
+  if (missionFile) q.set('mission_file', missionFile);
+  const qs = q.toString();
+  const res = await fetch(
+    `/api/maps/${encodeURIComponent(levelId)}/meta${qs ? `?${qs}` : ''}`
+  );
   return parseJsonOrThrow<MapMetaResponse>(res);
 }
 
-export function getMapImageUrl(levelId: string, cacheBust?: number): string {
-  const base = `/api/maps/${encodeURIComponent(levelId)}/image`;
-  return cacheBust ? `${base}?v=${cacheBust}` : base;
+export function getMapImageUrl(
+  levelId: string,
+  kind: 'tankmap' | 'map' = 'tankmap',
+  cacheBust?: number
+): string {
+  const q = new URLSearchParams();
+  q.set('kind', kind);
+  if (cacheBust) q.set('v', String(cacheBust));
+  return `/api/maps/${encodeURIComponent(levelId)}/image?${q.toString()}`;
 }
 
 export async function harvestMap(levelId: string): Promise<MapMetaResponse> {

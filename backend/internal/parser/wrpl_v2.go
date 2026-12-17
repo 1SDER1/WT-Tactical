@@ -3,6 +3,7 @@ package parser
 import (
 	"bytes"
 	"compress/zlib"
+	_ "embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,16 +13,34 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/maxsupermanhd/wrpl-inspector/v2/wrpl"
-	"github.com/maxsupermanhd/wrpl-inspector/v2/wrpl/packet"
-	packetkill "github.com/maxsupermanhd/wrpl-inspector/v2/wrpl/packet/parser/kill"
-	packetmovement "github.com/maxsupermanhd/wrpl-inspector/v2/wrpl/packet/parser/movement"
-	packetslot "github.com/maxsupermanhd/wrpl-inspector/v2/wrpl/packet/parser/slot"
+	"github.com/maxsupermanhd/wrpl-inspector/v3/wrpl"
+	"github.com/maxsupermanhd/wrpl-inspector/v3/wrpl/packet"
+	packetecs2 "github.com/maxsupermanhd/wrpl-inspector/v3/wrpl/packet/parser/ecs2"
+	packetkill "github.com/maxsupermanhd/wrpl-inspector/v3/wrpl/packet/parser/kill"
+	packetmovement "github.com/maxsupermanhd/wrpl-inspector/v3/wrpl/packet/parser/movement"
+	packetslot "github.com/maxsupermanhd/wrpl-inspector/v3/wrpl/packet/parser/slot"
 
 	"wt-replay-analyzer/internal/model"
 )
+
+//go:embed ecshashes.json
+var embeddedECSHashesJSON []byte
+
+var (
+	ecsHashesOnce sync.Once
+	ecsHashesMap  *packetecs2.ComponentHashMaps
+	ecsHashesErr  error
+)
+
+func getECSHashMaps() (*packetecs2.ComponentHashMaps, error) {
+	ecsHashesOnce.Do(func() {
+		ecsHashesMap, ecsHashesErr = packetecs2.ReadComponentHashMaps(bytes.NewReader(embeddedECSHashesJSON))
+	})
+	return ecsHashesMap, ecsHashesErr
+}
 
 const wrplV2HeaderSize = 1234 // 0x4D2 exact size of wrpl.WRPLHeader
 
@@ -37,11 +56,12 @@ type decodedV2Chunk struct {
 	Note       string
 }
 
-// tryParseWithWrplV2 attempts full Layer-2 decoding using wrpl-inspector/v2/wrpl
-// + Zstandard/zlib auto-detection. Returns (nil, nil) if the input does not match
-// the 1234-byte real War Thunder header layout (e.g. legacy/synthetic fixtures).
+// tryParseWithWrplV2 decodes real War Thunder replays (both multi-part server replays
+// and single-file local client replays) using wrpl-inspector/v3 + pure-Go GMSync/FMSync/CaptureZone.
+// Returns (nil, nil) if the input does not match the 1234-byte real WT header layout
+// (allowing legacy/synthetic unit-test fixtures to fall back to native_v1).
 func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord, error) {
-	chunks := make([]*decodedV2Chunk, 0, len(inputs))
+	rawChunks := make([]*decodedV2Chunk, 0, len(inputs))
 	for _, in := range inputs {
 		if len(in.Data) < wrplV2HeaderSize {
 			return nil, nil
@@ -54,8 +74,6 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			return nil, fmt.Errorf("%s: %w", in.Name, ErrBadMagic)
 		}
 
-		// Verify whether payload after 1234+SettingsBLKSize starts with zstd or zlib
-		// (or has a valid FAT/FAT_ZSTD BLK at offset 1234). If not, let native_v1 handle it.
 		payloadStart := wrplV2HeaderSize + int(hdr.SettingsBLKSize)
 		if payloadStart > len(in.Data) {
 			return nil, nil
@@ -78,7 +96,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			return nil, nil
 		}
 
-		chunks = append(chunks, &decodedV2Chunk{
+		rawChunks = append(rawChunks, &decodedV2Chunk{
 			Header:     hdr,
 			SourceName: in.Name,
 			Settings:   settings,
@@ -89,43 +107,48 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		})
 	}
 
-	if len(chunks) == 0 {
+	if len(rawChunks) == 0 {
 		return nil, nil
 	}
 
-	// Sort by ReplayPartNumber, then filename.
-	sort.Slice(chunks, func(i, j int) bool {
-		if chunks[i].Header.ReplayPartNumber != chunks[j].Header.ReplayPartNumber {
-			return chunks[i].Header.ReplayPartNumber < chunks[j].Header.ReplayPartNumber
+	sort.Slice(rawChunks, func(i, j int) bool {
+		if rawChunks[i].Header.ReplayPartNumber != rawChunks[j].Header.ReplayPartNumber {
+			return rawChunks[i].Header.ReplayPartNumber < rawChunks[j].Header.ReplayPartNumber
 		}
-		return chunks[i].SourceName < chunks[j].SourceName
+		return rawChunks[i].SourceName < rawChunks[j].SourceName
 	})
 
-	first := chunks[0]
+	first := rawChunks[0]
 	expectedSession := first.Header.SessionID
-	seenParts := make(map[int]bool, len(chunks))
-	maxPart := 0
-	var combinedStream bytes.Buffer
-	var settingsBlob, rezBlob []byte
-	var notes []string
-	var minStartTime, maxStartTime uint32
+	isServer := first.Header.IsServer() || len(rawChunks) > 1 || source == "server_cdn" || source == "server_local"
 
+	var notes []string
+	var settingsBlob, rezBlob []byte
+	var minStartTime, maxStartTime uint32
 	var missing []int
-	seenSet := make(map[int]bool, len(chunks))
-	for _, c := range chunks {
-		if len(chunks) > 1 {
+
+	// Validate SessionID across all chunks and build ordered packet-stream chunk list.
+	// CRITICAL for WT server replays: part 0 + ODD parts (1, 3, 5, ...) carry the continuous
+	// packet stream; even parts >= 2 (2, 4, 6, ...) are seek snapshots and MUST be skipped
+	// when stitching packets (otherwise DeltaComp & ECS state duplicate/corrupt!).
+	seenAll := make(map[int]bool, len(rawChunks))
+	maxPart := 0
+	streamChunks := make([]*decodedV2Chunk, 0, len(rawChunks))
+	skippedSnapshots := 0
+
+	for _, c := range rawChunks {
+		if len(rawChunks) > 1 {
 			if expectedSession == 0 || c.Header.SessionID == 0 || c.Header.SessionID != expectedSession {
 				return nil, fmt.Errorf("session ID mismatch or missing in %s: got %016x, expected non-zero %016x",
 					c.SourceName, c.Header.SessionID, expectedSession)
 			}
 		}
 		p := int(c.Header.ReplayPartNumber)
-		if seenSet[p] {
+		if seenAll[p] {
 			notes = append(notes, fmt.Sprintf("%s: duplicate ReplayPartNumber %d skipped", c.SourceName, p))
 			continue
 		}
-		seenSet[p] = true
-		seenParts[p] = true
+		seenAll[p] = true
 		if p > maxPart {
 			maxPart = p
 		}
@@ -140,170 +163,417 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		if len(c.Settings) > 0 && len(settingsBlob) == 0 {
 			settingsBlob = c.Settings
 		}
-		if len(c.Results) > 0 {
-			rezBlob = c.Results
-		}
-		if len(c.Stream) > 0 {
-			combinedStream.Write(c.Stream)
-		}
 		if c.Note != "" {
 			notes = append(notes, fmt.Sprintf("%s: %s", c.SourceName, c.Note))
 		}
+
+		// Server multi-part stream filtering: keep 0 and odd parts; skip even seek snapshots >= 2.
+		if isServer && len(rawChunks) > 1 && p >= 2 && p%2 == 0 {
+			skippedSnapshots++
+			continue
+		}
+		if len(c.Results) > 0 {
+			rezBlob = c.Results
+		}
+		streamChunks = append(streamChunks, c)
 	}
-	if len(chunks) > 1 || maxPart > 0 {
-		for idx := 0; idx <= maxPart; idx++ {
-			if !seenParts[idx] {
+
+	if isServer && len(rawChunks) > 1 {
+		if !seenAll[0] {
+			missing = append(missing, 0)
+		}
+		for idx := 1; idx <= maxPart; idx += 2 {
+			if !seenAll[idx] {
 				missing = append(missing, idx)
 			}
 		}
 	}
 
-	isServer := first.Header.IsServer() || len(chunks) > 1 || source == "server_cdn" || source == "server_local"
 	levelStr := readCString(first.Header.Raw_Level[:])
 	missionStr := readCString(first.Header.Raw_LevelSettings[:])
 	battleTypeStr := readCString(first.Header.Raw_BattleType[:])
 	envStr := readCString(first.Header.Raw_Environment[:])
 	visStr := readCString(first.Header.Raw_Visibility[:])
 	levelID := normalizeLevelID(levelStr)
+	missionMode := inferMissionMode(missionStr, battleTypeStr)
 
-	// Parse m_set and rez BLKs using wrpl.ParseBlk!
-	playersMap := map[string]*model.PlayerSummary{}
+	// 1. Parse m_set & rez BLKs using wrpl.ParseBlk
+	playersByUID := map[string]*model.PlayerSummary{}
 	if len(rezBlob) > 0 {
 		if rezMap, err := wrpl.ParseBlk(rezBlob); err == nil {
-			extractPlayersFromRez(rezMap, playersMap)
+			extractPlayersFromRez(rezMap, playersByUID)
 		} else {
 			notes = append(notes, fmt.Sprintf("rez BLK parse warning: %v", err))
 		}
 	}
-	if len(settingsBlob) > 0 {
-		if msetMap, err := wrpl.ParseBlk(settingsBlob); err == nil {
-			if dt := findDifficultyString(msetMap); dt != "" {
-				battleTypeStr = dt
-			}
-		}
+
+	// 2. Initialize wrpl-inspector/v3 + custom pure-Go telemetry parsers
+	ecsMaps, err := getECSHashMaps()
+	var ecsp *packetecs2.PacketECSParser
+	if err == nil && ecsMaps != nil {
+		ecsp = packetecs2.NewPacketECSParser(*ecsMaps)
+		ecsp.ConstructionFlagsByte = first.Header.Version >= 101404
+	} else if err != nil {
+		notes = append(notes, fmt.Sprintf("ECS hash map init warning: %v", err))
 	}
 
-	// Decode decompressed packet stream via wrpl-inspector packet parsers!
-	slotParser := &packetslot.PacketSlotParser{}
-	moveParser := &packetmovement.PacketMovementParser{}
-	killParser := &packetkill.PacketKillParser{}
+	sltp := &packetslot.PacketSlotParser{}
+	camParser := NewCameraAnglesVarintParser()
+	prp := packetmovement.NewPositionRetainerParser()
+	var killParser *packetkill.PacketKillParser
+	if ecsp != nil {
+		killParser = &packetkill.PacketKillParser{KeepKills: true, ECS: &ecsp.Mgr, PathsGround: prp}
+	}
+	gmParser := NewGMSyncParser()
+	fmParser := NewFMSyncParser()
+	reflZoneParser := NewReflectionZoneParser()
+
+	matcherList := []packet.PacketParser{sltp, prp}
+	if ecsp != nil {
+		matcherList = append(matcherList, ecsp)
+	}
+	if killParser != nil {
+		matcherList = append(matcherList, killParser)
+	}
+	pm := packet.NewParserMatcher(matcherList)
 
 	packetCount := 0
-	moveCount := 0
-	killCount := 0
-	driftedKillCount := 0
 	var maxPktTimeMs uint32
-	eidTracks := map[uint64][]model.TrackPoint{}
-	var events []model.BattleEvent
-
-	if combinedStream.Len() > 0 {
-		psr := packet.NewPacketStreamReader(bytes.NewReader(combinedStream.Bytes()))
+	for _, sc := range streamChunks {
+		if len(sc.Stream) == 0 {
+			continue
+		}
+		psr := packet.NewPacketStreamReader(bytes.NewReader(sc.Stream))
 		var pk packet.Packet
 		for {
-			isEOF, err := psr.ReadPacket(&pk)
-			if isEOF || err != nil {
-				if err != nil {
-					notes = append(notes, fmt.Sprintf("packet stream ended after %d packets: %v", packetCount, err))
-				}
+			isEOF, perr := psr.ReadPacket(&pk)
+			if isEOF {
+				break
+			}
+			if perr != nil {
+				notes = append(notes, fmt.Sprintf("%s packet stream ended at pkt %d: %v", sc.SourceName, packetCount, perr))
 				break
 			}
 			packetCount++
 			if pk.CurrentTime > maxPktTimeMs && pk.CurrentTime < 4*3600*1000 {
 				maxPktTimeMs = pk.CurrentTime
 			}
-			if pk.PacketType == 4 && len(pk.PacketPayload) >= 4 {
-				// Slot / player metadata packets
-				if matchesConditions(pk.PacketPayload, slotParser.ParsesMatching()[4]) {
-					_, _ = slotParser.Parse(&pk)
-				}
-				// Full-precision movement packets
-				if matchesConditions(pk.PacketPayload, moveParser.ParsesMatching()[4]) {
-					if res, perr := moveParser.Parse(&pk); perr == nil && res != nil {
-						if mv, ok := res.(*packetmovement.EntityMovement); ok && isFiniteCoord(mv.X, mv.Y, mv.Z) {
-							moveCount++
-							tSec := float32(mv.Time) / 1000.0
-							pts := eidTracks[mv.EID]
-							// Downsample per EID to ~1 Hz to keep JSON compact and canvas silky smooth
-							if len(pts) == 0 || tSec-pts[len(pts)-1].T >= 0.9 {
-								var hullPtr *float32
-								if len(pts) > 0 {
-									prev := pts[len(pts)-1]
-									dx := float64(float32(mv.X) - prev.X)
-									dz := float64(float32(mv.Z) - prev.Z)
-									if dx*dx+dz*dz > 1.0 {
-										yaw := float32(math.Atan2(dx, dz))
-										hullPtr = &yaw
-									}
-								}
-								eidTracks[mv.EID] = append(pts, model.TrackPoint{
-									T:       tSec,
-									X:       float32(mv.X),
-									Y:       float32(mv.Y),
-									Z:       float32(mv.Z),
-									HullYaw: hullPtr,
-									Alive:   true,
-								})
-							}
-						}
-					}
-				}
-				// Kill packets (validate fixed marker bytes & non-empty vehicle to avoid patch-drift fabrication)
-				if matchesConditions(pk.PacketPayload, killParser.ParsesMatching()[4]) {
-					if hasValidKillSignature(pk.PacketPayload) {
-						if res, perr := killParser.Parse(&pk); perr == nil && res != nil {
-							if ke, ok := res.(*packetkill.KillEntry); ok && isPrintableASCII(ke.KillerVehicle) {
-								killCount++
-								actorName := fmt.Sprintf("slot_%d", ke.KillerID)
-								actorUID := strconv.Itoa(int(ke.KillerID))
-								if p := slotParser.Players[ke.KillerID]; p != nil && p.Name != "" {
-									actorName = p.Name
-									if p.UserID != 0 {
-										actorUID = strconv.FormatUint(uint64(p.UserID), 10)
-									}
-								}
-								events = append(events, model.BattleEvent{
-									T:         float32(pk.CurrentTime) / 1000.0,
-									Type:      "kill",
-									ActorUID:  actorUID,
-									ActorName: actorName,
-									Weapon:    ke.KillerVehicle,
-								})
-							} else {
-								driftedKillCount++
-							}
-						}
-					} else {
-						driftedKillCount++
-					}
-				}
-			}
+			_ = pm.MatchIgnoreData(&pk)
+			camParser.ParsePacket(&pk)
+			gmParser.ParsePacket(&pk)
+			fmParser.ParsePacket(&pk)
+			reflZoneParser.ParsePacket(&pk)
+			pk.Seq++
 		}
 	}
 
-	// Merge slot-discovered players with rez players.
-	for slotIdx, sp := range slotParser.Players {
-		if sp == nil || sp.Name == "" {
+	// 3. Merge MPlayer slot roster (pid -> account_id / name / team) with rez BLK players
+	pidToPlayerUID := map[int]string{}
+	for pid, sp := range sltp.Players {
+		if sp == nil {
 			continue
 		}
-		uid := strconv.FormatUint(uint64(sp.UserID), 10)
-		if sp.UserID == 0 {
-			uid = fmt.Sprintf("slot_%d", slotIdx)
+		name := strings.TrimSpace(sp.RealNick)
+		if name == "" {
+			name = strings.TrimSpace(sp.Uid.Name)
 		}
-		if existing, ok := playersMap[uid]; ok {
-			if existing.Name == "" {
-				existing.Name = sp.Name
+		if name == "" && sp.Uid.Player_id == 0 {
+			continue
+		}
+		uidStr := strconv.FormatUint(sp.Uid.Player_id, 10)
+		if sp.Uid.Player_id == 0 {
+			uidStr = fmt.Sprintf("slot_%d", pid)
+		}
+		pidToPlayerUID[pid] = uidStr
+
+		existing := playersByUID[uidStr]
+		if existing == nil {
+			// Try matching by name if rez used name key
+			for _, p := range playersByUID {
+				if strings.EqualFold(p.Name, name) {
+					existing = p
+					pidToPlayerUID[pid] = p.UID
+					break
+				}
 			}
+		}
+		if existing == nil {
+			existing = &model.PlayerSummary{
+				UID:  uidStr,
+				Name: name,
+				Team: int(sp.Team),
+			}
+			playersByUID[uidStr] = existing
 		} else {
-			playersMap[uid] = &model.PlayerSummary{
-				UID:  uid,
-				Name: sp.Name,
-				Team: 1 + (slotIdx % 2),
+			if name != "" && existing.Name == "" {
+				existing.Name = name
+			}
+			if sp.Team == 1 || sp.Team == 2 {
+				existing.Team = int(sp.Team)
 			}
 		}
 	}
 
-	players := make([]model.PlayerSummary, 0, len(playersMap))
-	for _, p := range playersMap {
+	// 4. Build Unit UID (11-bit) & ECS EntityIndex -> Player UID + Vehicle ClassName mappings!
+	type unitOwnership struct {
+		playerUID   string
+		vehicleName string
+		entityIndex uint32
+		unitUID     uint16
+	}
+	unitUIDToOwner := map[uint16]*unitOwnership{}
+	eidIdxToOwner := map[uint32]*unitOwnership{}
+
+	if ecsp != nil {
+		// Also invert PlayerOwnedRef (pid -> []eid) as secondary link
+		eidIdxToPID := map[uint32]int{}
+		for pid, refs := range reflZoneParser.PlayerOwnedRef {
+			for _, rawEID := range refs {
+				eidIdxToPID[rawEID&0x3fffff] = int(pid)
+			}
+		}
+
+		for eidIdx, ent := range ecsp.Mgr.Entities {
+			if ent == nil {
+				continue
+			}
+			uVal, hasUID := packetecs2.GetObjectData[int32](&ent.Data, "uid")
+			if !hasUID || uVal < 0 || uVal >= 2048 {
+				continue
+			}
+			u16 := uint16(uVal)
+			clsName, _ := packetecs2.GetObjectData[string](&ent.Data, "unit__className")
+			clsName = cleanVehicleID(clsName)
+
+			var pUID string
+			if pidVal, hasPID := packetecs2.GetObjectData[int32](&ent.Data, "unit__playerId"); hasPID && pidVal >= 0 {
+				if mapped, ok := pidToPlayerUID[int(pidVal)]; ok {
+					pUID = mapped
+				}
+			}
+			if pUID == "" {
+				if pid, ok := eidIdxToPID[eidIdx]; ok {
+					if mapped, ok2 := pidToPlayerUID[pid]; ok2 {
+						pUID = mapped
+					}
+				}
+			}
+			if pUID == "" {
+				continue // skip AI units with no player owner
+			}
+
+			own := &unitOwnership{
+				playerUID:   pUID,
+				vehicleName: clsName,
+				entityIndex: eidIdx,
+				unitUID:     u16,
+			}
+			unitUIDToOwner[u16] = own
+			eidIdxToOwner[eidIdx] = own
+
+			if clsName != "" && clsName != "dummy_plane" {
+				if ps := playersByUID[pUID]; ps != nil && !containsStr(ps.Vehicles, clsName) {
+					ps.Vehicles = append(ps.Vehicles, clsName)
+				}
+			}
+		}
+	}
+
+	// 5. Index camera look angles by playerUID for nearest-timestamp merge!
+	type lookSample struct {
+		tSec float32
+		yaw  float32
+	}
+	playerLooks := map[string][]lookSample{}
+	for rawExtUID, camList := range camParser.ByExtUID {
+		// War Thunder MPI ext_uid packs ECS EntityId with 10-bit low generation/flags,
+		// so the ECS entity index is (rawExtUID >> 10) & 0x3fffff!
+		own := eidIdxToOwner[uint32(rawExtUID>>10)&0x3fffff]
+		if own == nil {
+			own = eidIdxToOwner[uint32(rawExtUID)&0x3fffff]
+		}
+		if own == nil {
+			alt := uint32(((rawExtUID & 0xff) << 22) | (rawExtUID >> 8))
+			own = eidIdxToOwner[alt&0x3fffff]
+		}
+		if own == nil {
+			continue
+		}
+		for _, c := range camList {
+			tSec := float32(c.TimeMs) / 1000.0
+			playerLooks[own.playerUID] = append(playerLooks[own.playerUID], lookSample{tSec: tSec, yaw: c.LookYaw})
+		}
+	}
+	for uid := range playerLooks {
+		sort.Slice(playerLooks[uid], func(i, j int) bool {
+			return playerLooks[uid][i].tSec < playerLooks[uid][j].tSec
+		})
+	}
+
+	// 6. Assemble per-player trajectories from GMSync (ground) + FMSync (air)!
+	tracks := map[string][]model.TrackPoint{}
+	appendSamples := func(sampleMap map[uint16][]UnitSample) {
+		for u16, list := range sampleMap {
+			own := unitUIDToOwner[u16]
+			if own == nil {
+				continue
+			}
+			ps := playersByUID[own.playerUID]
+			vIdx := uint8(0)
+			if ps != nil && own.vehicleName != "" {
+				for i, v := range ps.Vehicles {
+					if v == own.vehicleName {
+						vIdx = uint8(i)
+						break
+					}
+				}
+			}
+			vc := ClassifyVehicle(own.vehicleName)
+			pts := tracks[own.playerUID]
+			for _, s := range list {
+				tSec := float32(s.TimeMs) / 1000.0
+				var hullPtr *float32
+				if s.HasHull && !math.IsNaN(float64(s.HullYaw)) {
+					hy := s.HullYaw
+					hullPtr = &hy
+				}
+				pts = append(pts, model.TrackPoint{
+					T:            tSec,
+					X:            s.X,
+					Y:            s.Y,
+					Z:            s.Z,
+					HullYaw:      hullPtr,
+					Alive:        true,
+					VehicleIdx:   vIdx,
+					VehicleClass: vc,
+				})
+			}
+			tracks[own.playerUID] = pts
+		}
+	}
+	appendSamples(gmParser.Samples)
+	appendSamples(fmParser.Samples)
+
+	// Sort each player's track chronologically, derive fallback hull_yaw if missing, and attach nearest look_yaw!
+	hasLookAngles := false
+	for pUID, pts := range tracks {
+		sort.Slice(pts, func(i, j int) bool { return pts[i].T < pts[j].T })
+		// Deduplicate near-identical timestamps
+		dedup := pts[:0]
+		for _, pt := range pts {
+			if len(dedup) > 0 && pt.T-dedup[len(dedup)-1].T < 0.25 {
+				continue
+			}
+			dedup = append(dedup, pt)
+		}
+		looks := playerLooks[pUID]
+		lIdx := 0
+		for i := range dedup {
+			if dedup[i].HullYaw == nil && i > 0 {
+				dx := float64(dedup[i].X - dedup[i-1].X)
+				dz := float64(dedup[i].Z - dedup[i-1].Z)
+				if dx*dx+dz*dz > 2.0 {
+					y := float32(math.Atan2(dx, dz))
+					dedup[i].HullYaw = &y
+				}
+			}
+			if len(looks) > 0 {
+				for lIdx+1 < len(looks) && abs32(looks[lIdx+1].tSec-dedup[i].T) <= abs32(looks[lIdx].tSec-dedup[i].T) {
+					lIdx++
+				}
+				if abs32(looks[lIdx].tSec-dedup[i].T) <= 3.0 {
+					ly := looks[lIdx].yaw
+					dedup[i].LookYaw = &ly
+					hasLookAngles = true
+				}
+			}
+		}
+		if len(dedup) >= 2 {
+			tracks[pUID] = dedup
+		} else {
+			delete(tracks, pUID)
+		}
+	}
+
+	// 7. Assemble REAL kill & death events with exact world coordinates from tracks!
+	var events []model.BattleEvent
+	if killParser != nil {
+		for _, ke := range killParser.Kills {
+			tSec := float32(ke.CurrentTime) / 1000.0
+			var killerUID, killerName, victimUID, victimName string
+
+			if own := unitUIDToOwner[ke.KillerUid]; own != nil {
+				killerUID = own.playerUID
+			} else if mapped, ok := pidToPlayerUID[int(ke.KillerPid)]; ok {
+				killerUID = mapped
+			}
+			if own := unitUIDToOwner[ke.VictimUid]; own != nil {
+				victimUID = own.playerUID
+			}
+			if ps := playersByUID[killerUID]; ps != nil {
+				killerName = ps.Name
+			}
+			if ps := playersByUID[victimUID]; ps != nil {
+				victimName = ps.Name
+			}
+			if killerName == "" && victimName == "" {
+				continue
+			}
+
+			// Look up victim position at kill time (fallback killer position)
+			var ex, ez float32
+			hasCoord := false
+			if victimUID != "" {
+				if x, z, ok := sampleTrackPos(tracks[victimUID], tSec); ok {
+					ex, ez, hasCoord = x, z, true
+				}
+			}
+			if !hasCoord && killerUID != "" {
+				if x, z, ok := sampleTrackPos(tracks[killerUID], tSec); ok {
+					ex, ez = x, z
+				}
+			}
+
+			weapon := strings.TrimSpace(ke.PlayerWeapon)
+			if weapon == "" {
+				weapon = cleanVehicleID(ke.PlayerVehicle)
+			}
+
+			events = append(events, model.BattleEvent{
+				T:         tSec,
+				Type:      "kill",
+				ActorUID:  killerUID,
+				ActorName: killerName,
+				TargetUID: victimUID,
+				Target:    victimName,
+				X:         ex,
+				Z:         ez,
+				Weapon:    weapon,
+			})
+		}
+	}
+
+	// 8. Build dynamic capture zone ownership timeline from ReflectionZoneParser!
+	var zoneStates []model.ZoneStateChange
+	for _, zt := range reflZoneParser.StateTimeline {
+		zoneStates = append(zoneStates, model.ZoneStateChange{
+			T:        float32(zt.TimeMs) / 1000.0,
+			ZoneID:   zt.ZoneID,
+			Team:     zt.Team,
+			Progress: zt.Progress,
+		})
+	}
+
+	// Finalize players slice + vehicle classes
+	players := make([]model.PlayerSummary, 0, len(playersByUID))
+	for _, p := range playersByUID {
+		if len(p.Vehicles) > 0 {
+			p.VehicleClasses = make([]string, len(p.Vehicles))
+			for i, v := range p.Vehicles {
+				p.VehicleClasses[i] = ClassifyVehicle(v)
+			}
+			p.VehicleClass = p.VehicleClasses[0]
+		}
 		players = append(players, *p)
 	}
 	sort.Slice(players, func(i, j int) bool {
@@ -313,16 +583,6 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		return players[i].Kills > players[j].Kills
 	})
 
-	// Convert EID tracks into string-keyed tracks map (and create synthetic entity entries if unmapped to player UID).
-	tracks := make(map[string][]model.TrackPoint, len(eidTracks))
-	for eid, pts := range eidTracks {
-		if len(pts) < 2 {
-			continue
-		}
-		key := fmt.Sprintf("eid_%d", eid)
-		tracks[key] = pts
-	}
-
 	duration := float64(maxPktTimeMs) / 1000.0
 	if duration <= 0 && maxStartTime > minStartTime {
 		duration = float64(maxStartTime - minStartTime)
@@ -331,16 +591,12 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		duration = float64(first.Header.TimeLimit)
 	}
 
-	notes = append(notes, fmt.Sprintf("Decoded %d chunks (%s, %d KB inflated), %d packets, %d players, %d movement samples (%d entities), %d kill packets.",
-		len(chunks), chunks[0].CompType, combinedStream.Len()/1024, packetCount, len(players), moveCount, len(tracks), killCount))
+	notes = append(notes, fmt.Sprintf(
+		"Decoded %d stream parts (%d seek snapshots skipped, %s), %d packets, %d players, %d tracked players (%d GM + %d FM pts), %d kills, %d zone updates.",
+		len(streamChunks), skippedSnapshots, streamChunks[0].CompType, packetCount, len(players), len(tracks), gmParser.TotalPts, fmParser.TotalPts, len(events), len(zoneStates),
+	))
 	if !isServer {
-		notes = append(notes, "Client replay detected: unspotted enemy positions are culled by the game server.")
-	}
-	if driftedKillCount > 0 && killCount == 0 {
-		notes = append(notes, fmt.Sprintf("Suppressed %d unverified kill packet candidates (patch %d kill packet layout drifted; scoreboard K/D extracted from rez BLK).", driftedKillCount, first.Header.Version))
-	}
-	if len(tracks) == 0 {
-		notes = append(notes, "No legacy movement packet signatures matched this War Thunder patch version (packet layout drifted; player roster & match metadata extracted from BLK/stream).")
+		notes = append(notes, "Локальный клиентский повтор: враги вне зоны засвета не передаются сервером (античит-фильтрация).")
 	}
 
 	return &model.BattleRecord{
@@ -349,27 +605,86 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		IsServerReplay: isServer,
 		LevelID:        levelID,
 		MissionFile:    missionStr,
+		MissionMode:    missionMode,
 		BattleType:     normalizeBattleType(first.Header.Difficulty, battleTypeStr),
 		Environment:    envStr,
 		Visibility:     visStr,
 		StartTime:      int64(minStartTime),
 		DurationSec:    duration,
 		Bounds:         DefaultMapBounds(levelID),
+		ZoneStates:     zoneStates,
 		Players:        players,
 		Tracks:         tracks,
 		Events:         events,
 		TelemetryQuality: model.TelemetryQuality{
 			HasPositions:  len(tracks) > 0,
-			HasLookAngles: false,
+			HasLookAngles: hasLookAngles,
 			HasEvents:     len(events) > 0,
-			ChunksCount:   len(chunks),
+			ChunksCount:   len(rawChunks),
 			MissingChunks: missing,
-			ParserEngine:  "wrpl_inspector_v2",
+			ParserEngine:  "wrpl_v3_full",
 			ParserNotes:   notes,
 			ReplayVersion: uint32(first.Header.Version),
 			PacketCount:   packetCount,
 		},
 	}, nil
+}
+
+func sampleTrackPos(pts []model.TrackPoint, t float32) (float32, float32, bool) {
+	if len(pts) == 0 {
+		return 0, 0, false
+	}
+	idx := sort.Search(len(pts), func(i int) bool { return pts[i].T >= t })
+	if idx == 0 {
+		return pts[0].X, pts[0].Z, true
+	}
+	if idx >= len(pts) {
+		last := pts[len(pts)-1]
+		return last.X, last.Z, true
+	}
+	a, b := pts[idx-1], pts[idx]
+	dt := b.T - a.T
+	if dt <= 0 || dt > 15 {
+		return a.X, a.Z, true
+	}
+	frac := (t - a.T) / dt
+	return a.X + (b.X-a.X)*frac, a.Z + (b.Z-a.Z)*frac, true
+}
+
+func abs32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func cleanVehicleID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if idx := strings.LastIndex(s, "/"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSuffix(s, ".blk")
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func inferMissionMode(missionFile, battleType string) string {
+	s := strings.ToLower(missionFile + " " + battleType)
+	switch {
+	case strings.Contains(s, "_dom") || strings.Contains(s, "domination"):
+		return "dom"
+	case strings.Contains(s, "_conq") || strings.Contains(s, "conquest"):
+		return "conq"
+	case strings.Contains(s, "_bttl") || strings.Contains(s, "battle"):
+		return "bttl"
+	case strings.Contains(s, "_bto") || strings.Contains(s, "break"):
+		return "bto"
+	default:
+		return "other"
+	}
 }
 
 func decompressPayload(payload []byte) ([]byte, string, string) {
@@ -409,45 +724,6 @@ func decompressPayload(payload []byte) ([]byte, string, string) {
 	return nil, "", ""
 }
 
-// hasValidKillSignature verifies the legacy wrpl-inspector kill packet marker bytes
-// (payload[5:8] == 00 FE 3F and payload[9:12] == 00 00 00) so patch-drifted packets
-// are never misattributed as bogus kill events.
-func hasValidKillSignature(payload []byte) bool {
-	if len(payload) < 14 {
-		return false
-	}
-	return payload[5] == 0x00 && payload[6] == 0xfe && payload[7] == 0x3f &&
-		payload[9] == 0x00 && payload[10] == 0x00 && payload[11] == 0x00
-}
-
-func isPrintableASCII(s string) bool {
-	if len(s) < 2 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] > 0x7e {
-			return false
-		}
-	}
-	return true
-}
-
-func matchesConditions(payload []byte, groups [][]packet.ParsingCondition) bool {
-	for _, conds := range groups {
-		ok := true
-		for _, c := range conds {
-			if c.Pos >= len(payload) || payload[c.Pos] != c.Val {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
-}
-
 func isFiniteCoord(x, y, z float64) bool {
 	if math.IsNaN(x) || math.IsNaN(y) || math.IsNaN(z) || math.IsInf(x, 0) || math.IsInf(y, 0) || math.IsInf(z, 0) {
 		return false
@@ -469,8 +745,10 @@ func normalizeLevelID(level string) string {
 	return strings.ToLower(base)
 }
 
+// normalizeBattleType decodes War Thunder's difficulty byte:
+// low 2 bits encode Arcade (0), Realistic (1), Simulator (2) (e.g. 0x75 & 0x03 == 1 -> realistic).
 func normalizeBattleType(diff byte, raw string) string {
-	switch diff & 0x0F {
+	switch diff & 0x03 {
 	case 0:
 		return "arcade"
 	case 1:
@@ -484,22 +762,11 @@ func normalizeBattleType(diff byte, raw string) string {
 	return "realistic"
 }
 
-func findDifficultyString(m map[string]any) string {
-	if v, ok := m["difficulty"].(string); ok && v != "" {
-		return strings.ToLower(v)
-	}
-	return ""
-}
-
-// extractPlayersFromRez walks the decoded War Thunder `rez` BLK map to pull
-// authoritative player rosters, teams, kills, deaths, assists, captures, and vehicles.
 func extractPlayersFromRez(rez map[string]any, out map[string]*model.PlayerSummary) {
-	// War Thunder rez BLK stores players under "player" (list or map) and stats under "uiScriptsData"/"playersInfo".
 	var walk func(v any)
 	walk = func(v any) {
 		switch node := v.(type) {
 		case map[string]any:
-			// Check if this map looks like a player entry (has name + userId/id/team/kills)
 			name := firstString(node, "name", "nick", "playerName")
 			uid := firstIDString(node, "userId", "uid", "id")
 			if name != "" && (uid != "" || hasAnyKey(node, "team", "kills", "groundKills", "deaths", "crafts")) {
@@ -534,8 +801,11 @@ func extractPlayersFromRez(rez map[string]any, out map[string]*model.PlayerSumma
 				}
 				if crafts, ok := node["crafts"].(map[string]any); ok {
 					for _, cv := range crafts {
-						if s, ok := cv.(string); ok && s != "" && !containsStr(p.Vehicles, s) {
-							p.Vehicles = append(p.Vehicles, s)
+						if s, ok := cv.(string); ok {
+							cs := cleanVehicleID(s)
+							if cs != "" && cs != "dummy_plane" && !containsStr(p.Vehicles, cs) {
+								p.Vehicles = append(p.Vehicles, cs)
+							}
 						}
 					}
 				}

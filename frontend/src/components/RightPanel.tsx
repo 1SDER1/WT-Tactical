@@ -15,6 +15,7 @@ import {
   getOverlayTrackColor,
   shortSessionId,
 } from '../utils/format';
+import { VehicleClassIcon } from './VehicleClassIcon';
 
 interface RightPanelProps {
   mode: AppMode;
@@ -193,7 +194,9 @@ export function RightPanel({
                   step={0.5}
                   value={overlayFilters.tMaxMin}
                   onChange={(e) =>
-                    onChangeOverlayFilters({ tMaxMin: Math.max(0.5, Number(e.target.value) || 15) })
+                    onChangeOverlayFilters({
+                      tMaxMin: Math.max(0.5, Number(e.target.value) || 15),
+                    })
                   }
                 />
               </label>
@@ -247,6 +250,22 @@ export function RightPanel({
                 onChange={(e) => onChangeOverlayFilters({ showZones: e.target.checked })}
               />
               <span>Зоны A/B/C и спауны</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showBarriers}
+                onChange={(e) => onChangeOverlayFilters({ showBarriers: e.target.checked })}
+              />
+              <span>Барьеры зоны боя</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showAirBases}
+                onChange={(e) => onChangeOverlayFilters({ showAirBases: e.target.checked })}
+              />
+              <span>Аэродромы и вертодромы</span>
             </label>
           </section>
 
@@ -380,6 +399,22 @@ export function RightPanel({
               />
               <span>Зоны A/B/C</span>
             </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={singleFilters.showBarriers}
+                onChange={(e) => onChangeSingleFilters({ showBarriers: e.target.checked })}
+              />
+              <span>Барьеры зоны боя</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={singleFilters.showAirBases}
+                onChange={(e) => onChangeSingleFilters({ showAirBases: e.target.checked })}
+              />
+              <span>Аэродромы и вертодромы</span>
+            </label>
 
             <div className="trail-mode-row">
               <span className="trail-label">Режим следа:</span>
@@ -439,6 +474,7 @@ export function RightPanel({
               {allies.map((p) => {
                 const isTarget = p.uid === singleFilters.targetPlayerUid;
                 const checked = !singleFilters.hiddenPlayerUids[p.uid];
+                const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
                 return (
                   <label
                     key={p.uid}
@@ -449,7 +485,11 @@ export function RightPanel({
                       checked={checked}
                       onChange={() => onTogglePlayerVisibility(p.uid)}
                     />
-                    <span className={`dot ${isTarget ? 'dot-target' : 'dot-ally'}`} />
+                    <VehicleClassIcon
+                      vehicleClass={primaryClass}
+                      color={isTarget ? '#f59e0b' : '#38bdf8'}
+                      size={16}
+                    />
                     <div className="player-info">
                       <div className="player-name-line">
                         <span className="player-name">{p.name}</span>
@@ -501,6 +541,7 @@ export function RightPanel({
             <div className="checklist">
               {enemies.map((p) => {
                 const checked = !singleFilters.hiddenPlayerUids[p.uid];
+                const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
                 return (
                   <label key={p.uid} className="player-row">
                     <input
@@ -508,7 +549,7 @@ export function RightPanel({
                       checked={checked}
                       onChange={() => onTogglePlayerVisibility(p.uid)}
                     />
-                    <span className="dot dot-enemy" />
+                    <VehicleClassIcon vehicleClass={primaryClass} color="#ef4444" size={16} />
                     <div className="player-info">
                       <div className="player-name-line">
                         <span className="player-name">{p.name}</span>

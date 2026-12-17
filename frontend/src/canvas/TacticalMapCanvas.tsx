@@ -2,13 +2,23 @@ import React, { useEffect, useImperativeHandle, useRef } from 'react';
 import type {
   AppMode,
   BattleRecord,
-  MapBounds,
+  MapMetaResponse,
+  MapScale,
   OverlayFilters,
   OverlayResponse,
   SingleBattleFilters,
 } from '../types/api';
-import { clamp, formatBattleTypeLong, formatDate, formatMapLabel, formatTime } from '../utils/format';
-import { CameraState, computeViewportRect, sanitizeBounds } from './projection';
+import {
+  clamp,
+  extractServerSessionId,
+  formatBattleTypeLong,
+  formatDate,
+  formatMapLabel,
+  formatMapNameShort,
+  formatMissionMode,
+  formatTime,
+} from '../utils/format';
+import { CameraState, computeViewportRect, resolveCanvasBounds } from './projection';
 import {
   HeatmapCanvasCache,
   HoverTarget,
@@ -25,37 +35,47 @@ export interface TacticalMapHandle {
 
 interface TacticalMapCanvasProps {
   mode: AppMode;
+  mapScale: MapScale;
+  onMapScaleChange: (scale: MapScale) => void;
   battle: BattleRecord | null;
   overlay: OverlayResponse | null;
   singleFilters: SingleBattleFilters;
   overlayFilters: OverlayFilters;
-  mapImage: HTMLImageElement | null;
-  mapImageBounds: MapBounds | null;
+  tankMapImage: HTMLImageElement | null;
+  airMapImage: HTMLImageElement | null;
+  mapMeta: MapMetaResponse | null;
   isPlaying: boolean;
   playbackSpeed: number;
   initialTime: number;
   onFrameTime: (t: number) => void;
   onPlaybackEnded: () => void;
   onJumpToTime: (t: number) => void;
+  onDownloadServerReplay?: (sessionId: string) => void;
+  downloadingServerId?: string | null;
   loading?: boolean;
 }
 
-const MIN_ZOOM = 0.5;
-const MAX_ZOOM = 16;
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 24;
 
 export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMapCanvasProps>(
   function TacticalMapCanvas(props, ref) {
     const {
       mode,
+      mapScale,
+      onMapScaleChange,
       battle,
       overlay,
       singleFilters,
       overlayFilters,
-      mapImage,
-      mapImageBounds,
+      tankMapImage,
+      airMapImage,
+      mapMeta,
       isPlaying,
       playbackSpeed,
       initialTime,
+      onDownloadServerReplay,
+      downloadingServerId,
       loading,
     } = props;
 
@@ -87,7 +107,11 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     const dirtyRef = useRef<boolean>(true);
     const sizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 800, h: 600, dpr: 1 });
     const lastHitTargetsRef = useRef<HoverTarget[]>([]);
-    const heatmapCacheRef = useRef<HeatmapCanvasCache>({ heatmapRef: null, layer: null, canvas: null });
+    const heatmapCacheRef = useRef<HeatmapCanvasCache>({
+      heatmapRef: null,
+      layer: null,
+      canvas: null,
+    });
     const lastFrameTsRef = useRef<number>(0);
 
     const markDirty = () => {
@@ -101,10 +125,15 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
 
       const { w, h } = sizeRef.current;
       const p = propsRef.current;
-      const rawBounds = p.mode === 'overlay' ? p.overlay?.bounds : p.battle?.bounds;
-      const bounds = sanitizeBounds(rawBounds);
+      const { activeBounds } = resolveCanvasBounds({
+        mode: p.mode,
+        mapScale: p.mapScale,
+        battle: p.battle,
+        overlay: p.overlay,
+        mapMeta: p.mapMeta,
+      });
 
-      const vpBefore = computeViewportRect(w, h, bounds, cam);
+      const vpBefore = computeViewportRect(w, h, activeBounds, cam);
       const u = (sx - vpBefore.mapLeft) / Math.max(1, vpBefore.mapWidth);
       const v = (sy - vpBefore.mapTop) / Math.max(1, vpBefore.mapHeight);
 
@@ -147,17 +176,29 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       markDirty();
     }, [battle?.session_id, initialTime]);
 
-    // Reset camera when map level changes
+    // Reset camera when map level, mode, or tank/air scale changes
     const activeLevelId = mode === 'overlay' ? overlay?.level_id : battle?.level_id;
     useEffect(() => {
       cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
       markDirty();
-    }, [activeLevelId, mode]);
+    }, [activeLevelId, mode, mapScale]);
 
     // Mark dirty whenever visual props change
     useEffect(() => {
       markDirty();
-    }, [mode, battle, overlay, singleFilters, overlayFilters, mapImage, mapImageBounds, isPlaying, playbackSpeed]);
+    }, [
+      mode,
+      mapScale,
+      battle,
+      overlay,
+      singleFilters,
+      overlayFilters,
+      tankMapImage,
+      airMapImage,
+      mapMeta,
+      isPlaying,
+      playbackSpeed,
+    ]);
 
     // ResizeObserver for sharp DPI rendering
     useEffect(() => {
@@ -321,14 +362,16 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
               const res = renderTacticalMap(ctx, w, h, {
                 mode: p.mode,
+                mapScale: p.mapScale,
                 battle: p.battle,
                 overlay: p.overlay,
                 singleFilters: p.singleFilters,
                 overlayFilters: p.overlayFilters,
                 currentTime: currentTimeRef.current,
                 camera: cameraRef.current,
-                mapImage: p.mapImage,
-                mapImageBounds: p.mapImageBounds,
+                tankMapImage: p.tankMapImage,
+                airMapImage: p.airMapImage,
+                mapMeta: p.mapMeta,
                 cursorScreen: cursorRef.current,
                 heatmapCache: heatmapCacheRef.current,
               });
@@ -353,15 +396,61 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       mode === 'single' &&
       battle != null &&
       battle.telemetry_quality.has_positions &&
-      !battle.is_server_replay;
+      !battle.is_server_replay &&
+      battle.source !== 'demo';
 
     const showEmptyState =
       !loading &&
       ((mode === 'single' && !battle) || (mode === 'overlay' && !overlay));
 
+    const missionModeLabel =
+      mode === 'single' && battle
+        ? formatMissionMode(battle.mission_mode || mapMeta?.mission_mode, battle.mission_file)
+        : '';
+
+    const activeMapTitle = activeLevelId ? formatMapNameShort(activeLevelId) : '';
+    const serverSid = battle ? extractServerSessionId(battle.session_id) : '';
+    const isDownloadingThisServer = Boolean(
+      battle && downloadingServerId && downloadingServerId === battle.session_id
+    );
+
     return (
       <div className="map-stage" ref={containerRef}>
         <canvas ref={canvasRef} className="tactical-canvas" />
+
+        {/* Top-left HUD: Tank Scale <-> Aviation Scale switcher + Mission Header Pill */}
+        <div className="map-hud-topleft">
+          <div className="map-scale-switch" role="group" aria-label="Масштаб карты">
+            <button
+              type="button"
+              className={`map-scale-btn ${mapScale === 'tank' ? 'active' : ''}`}
+              onClick={() => onMapScaleChange('tank')}
+              title="Танковый масштаб карты"
+            >
+              Танки
+            </button>
+            <button
+              type="button"
+              className={`map-scale-btn ${mapScale === 'air' ? 'active' : ''}`}
+              onClick={() => onMapScaleChange('air')}
+              title="Авиационный масштаб: аэродромы, вертодромы и полёты авиации"
+            >
+              Авиация
+            </button>
+          </div>
+
+          {activeMapTitle && (
+            <div className="map-header-pill" title={activeLevelId ? formatMapLabel(activeLevelId) : ''}>
+              <span className="map-header-name">{activeMapTitle}</span>
+              {missionModeLabel && (
+                <>
+                  <span className="map-header-sep">·</span>
+                  <span className="map-header-mode">{missionModeLabel}</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
 
         {/* Top-right floating zoom & reset controls */}
         <div className="map-floating-controls">
@@ -400,10 +489,23 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
           </button>
         </div>
 
-        {/* Client replay honest notice */}
-        {showClientWarning && (
+        {/* Client replay honest notice + 1-click Download Server Replay button */}
+        {showClientWarning && battle && (
           <div className="map-notice-pill map-notice-warn">
-            Клиентский реплей — враги вне зоны видимости игрока не записываются сервером
+            <span>
+              Локальный реплей — враги вне зоны видимости не записываются сервером
+            </span>
+            {onDownloadServerReplay && serverSid && (
+              <button
+                type="button"
+                className="btn-inline-server"
+                disabled={Boolean(downloadingServerId)}
+                onClick={() => onDownloadServerReplay(battle.session_id)}
+                title={`Скачать полный серверный реплей (${serverSid}) со всеми 32 игроками`}
+              >
+                {isDownloadingThisServer ? 'Загрузка…' : 'Скачать серверный'}
+              </button>
+            )}
           </div>
         )}
 
@@ -415,7 +517,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               <strong>Позиции юнитов не декодированы (has_positions = false)</strong>
             </div>
             <p className="telemetry-honest-desc">
-              Парсер честно сохранил разобранный заголовок, чанки и пакеты без подделки
+              Парсер честно сохранил разобранный заголовок, части и пакеты без подделки
               координат. Для полной визуализации траекторий используйте серверный реплей с
               поддерживаемой версией протокола или загрузите демо-бои.
             </p>
@@ -425,6 +527,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               </div>
               <div>
                 <span className="meta-k">Режим:</span> {formatBattleTypeLong(battle.battle_type)}
+                {missionModeLabel ? ` · ${missionModeLabel}` : ''}
               </div>
               <div>
                 <span className="meta-k">Дата:</span> {formatDate(battle.start_time)}
@@ -433,7 +536,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
                 <span className="meta-k">Длительность:</span> {formatTime(battle.duration_sec)}
               </div>
               <div>
-                <span className="meta-k">Чанков:</span> {battle.telemetry_quality.chunks_count}
+                <span className="meta-k">Частей:</span> {battle.telemetry_quality.chunks_count}
                 {battle.telemetry_quality.missing_chunks &&
                 battle.telemetry_quality.missing_chunks.length > 0
                   ? ` (пропущены: ${battle.telemetry_quality.missing_chunks.join(', ')})`
@@ -482,7 +585,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               </h3>
               <p>
                 {mode === 'single'
-                  ? 'Выберите реплей в библиотеке слева или нажмите «Импорт реплея», чтобы скачать серверный бой по URL/ID, загрузить .wrpl файлы или создать демо-бои.'
+                  ? 'Выберите реплей в библиотеке слева или нажмите «Импорт реплея», чтобы скачать серверный бой по URL/ID, загрузить локальные .wrpl файлы или создать демо-бои.'
                   : 'Отметьте чекбоксами несколько боёв на одной карте слева (например, avg_poland), чтобы построить тепловую карту врагов и сравнить свои маршруты.'}
               </p>
             </div>

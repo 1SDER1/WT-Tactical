@@ -1,9 +1,13 @@
 import type {
+  Airfield,
   AppMode,
   BattleEvent,
   BattleRecord,
   HeatmapLayer,
+  Helipad,
   MapBounds,
+  MapMetaResponse,
+  MapScale,
   MapZone,
   OverlayEvent,
   OverlayFilters,
@@ -20,14 +24,21 @@ import {
   chooseScaleBarMeters,
   computeViewportRect,
   metersToPixels,
+  resolveCanvasBounds,
   sampleTrackAtTime,
   sanitizeBounds,
   screenToWorld,
   worldToScreen,
 } from './projection';
+import {
+  drawVehicleIconCanvas,
+  getVehicleClassLabelRu,
+  isAirVehicleClass,
+  normalizeVehicleClass,
+} from './vehicleIcons';
 
 export interface HoverTarget {
-  kind: 'player' | 'event' | 'zone' | 'overlay_track';
+  kind: 'player' | 'event' | 'zone' | 'overlay_track' | 'airfield' | 'helipad';
   screenX: number;
   screenY: number;
   radius: number;
@@ -40,14 +51,16 @@ export interface HoverTarget {
 
 export interface RenderContextState {
   mode: AppMode;
+  mapScale: MapScale;
   battle: BattleRecord | null;
   overlay: OverlayResponse | null;
   singleFilters: SingleBattleFilters;
   overlayFilters: OverlayFilters;
   currentTime: number;
   camera: CameraState;
-  mapImage: HTMLImageElement | null;
-  mapImageBounds?: MapBounds | null;
+  tankMapImage: HTMLImageElement | null;
+  airMapImage: HTMLImageElement | null;
+  mapMeta?: MapMetaResponse | null;
   cursorScreen: { x: number; y: number } | null;
   heatmapCache: HeatmapCanvasCache;
 }
@@ -62,41 +75,123 @@ const COLOR_TARGET = '#f59e0b';
 const COLOR_ALLY = '#38bdf8';
 const COLOR_ENEMY = '#ef4444';
 const COLOR_CAPTURE = '#34d399';
+const COLOR_TEAM1 = '#38bdf8';
+const COLOR_TEAM2 = '#ef4444';
+const COLOR_NEUTRAL = '#ffffff';
+
+// Cached tiny diagonal red-stripe pattern tiles for mission death-zone barriers
+let barrierExteriorTile: HTMLCanvasElement | null = null;
+let barrierExcludeTile: HTMLCanvasElement | null = null;
+let cachedBarrierCtx: CanvasRenderingContext2D | null = null;
+let cachedExteriorPattern: CanvasPattern | null = null;
+let cachedExcludePattern: CanvasPattern | null = null;
+
+function createHatchTile(bgAlpha: number, stripeAlpha: number): HTMLCanvasElement {
+  const tile = document.createElement('canvas');
+  tile.width = 16;
+  tile.height = 16;
+  const tctx = tile.getContext('2d');
+  if (tctx) {
+    tctx.fillStyle = `rgba(239, 68, 68, ${bgAlpha})`;
+    tctx.fillRect(0, 0, 16, 16);
+    tctx.strokeStyle = `rgba(239, 68, 68, ${stripeAlpha})`;
+    tctx.lineWidth = 2;
+    tctx.beginPath();
+    tctx.moveTo(-4, 16);
+    tctx.lineTo(16, -4);
+    tctx.moveTo(0, 20);
+    tctx.lineTo(20, 0);
+    tctx.stroke();
+  }
+  return tile;
+}
+
+function getBarrierPatterns(ctx: CanvasRenderingContext2D): {
+  exterior: CanvasPattern | null;
+  exclude: CanvasPattern | null;
+} {
+  if (!barrierExteriorTile) {
+    barrierExteriorTile = createHatchTile(0.14, 0.34);
+  }
+  if (!barrierExcludeTile) {
+    barrierExcludeTile = createHatchTile(0.22, 0.44);
+  }
+  if (cachedBarrierCtx !== ctx) {
+    cachedBarrierCtx = ctx;
+    cachedExteriorPattern = ctx.createPattern(barrierExteriorTile, 'repeat');
+    cachedExcludePattern = ctx.createPattern(barrierExcludeTile, 'repeat');
+  }
+  return { exterior: cachedExteriorPattern, exclude: cachedExcludePattern };
+}
 
 function sampleRamp(t: number, layer: HeatmapLayer): [number, number, number, number] {
-  // Non-linear gamma makes low/medium traffic corridors clearly visible
   const v = Math.pow(Math.max(0, Math.min(1, t)), 0.62);
   if (v <= 0.01) return [0, 0, 0, 0];
 
   if (layer === 'allies') {
     if (v < 0.45) {
       const f = v / 0.45;
-      return [Math.round(14 * (1 - f) + 56 * f), Math.round(116 * (1 - f) + 189 * f), Math.round(144 * (1 - f) + 248 * f), Math.round(45 + 145 * f)];
+      return [
+        Math.round(14 * (1 - f) + 56 * f),
+        Math.round(116 * (1 - f) + 189 * f),
+        Math.round(144 * (1 - f) + 248 * f),
+        Math.round(45 + 145 * f),
+      ];
     }
     const f = (v - 0.45) / 0.55;
-    return [Math.round(56 + (224 - 56) * f), Math.round(189 + (242 - 189) * f), Math.round(248 + (254 - 248) * f), Math.round(190 + 55 * f)];
+    return [
+      Math.round(56 + (224 - 56) * f),
+      Math.round(189 + (242 - 189) * f),
+      Math.round(248 + (254 - 248) * f),
+      Math.round(190 + 55 * f),
+    ];
   }
 
   if (layer === 'target') {
     if (v < 0.5) {
       const f = v / 0.5;
-      return [Math.round(180 + (245 - 180) * f), Math.round(83 + (158 - 83) * f), Math.round(9 + (11 - 9) * f), Math.round(55 + 145 * f)];
+      return [
+        Math.round(180 + (245 - 180) * f),
+        Math.round(83 + (158 - 83) * f),
+        Math.round(9 + (11 - 9) * f),
+        Math.round(55 + 145 * f),
+      ];
     }
     const f = (v - 0.5) / 0.5;
-    return [Math.round(245 + (254 - 245) * f), Math.round(158 + (240 - 158) * f), Math.round(11 + (138 - 11) * f), Math.round(200 + 50 * f)];
+    return [
+      Math.round(245 + (254 - 245) * f),
+      Math.round(158 + (240 - 158) * f),
+      Math.round(11 + (138 - 11) * f),
+      Math.round(200 + 50 * f),
+    ];
   }
 
   // Default: enemies (crimson -> coral red -> hot orange -> bright yellow)
   if (v < 0.35) {
     const f = v / 0.35;
-    return [Math.round(153 + (239 - 153) * f), Math.round(27 + (68 - 27) * f), Math.round(27 + (68 - 27) * f), Math.round(45 + 125 * f)];
+    return [
+      Math.round(153 + (239 - 153) * f),
+      Math.round(27 + (68 - 27) * f),
+      Math.round(27 + (68 - 27) * f),
+      Math.round(45 + 125 * f),
+    ];
   }
   if (v < 0.72) {
     const f = (v - 0.35) / 0.37;
-    return [Math.round(239 + (249 - 239) * f), Math.round(68 + (115 - 68) * f), Math.round(68 + (22 - 68) * f), Math.round(170 + 55 * f)];
+    return [
+      Math.round(239 + (249 - 239) * f),
+      Math.round(68 + (115 - 68) * f),
+      Math.round(68 + (22 - 68) * f),
+      Math.round(170 + 55 * f),
+    ];
   }
   const f = (v - 0.72) / 0.28;
-  return [Math.round(249 + (254 - 249) * f), Math.round(115 + (240 - 115) * f), Math.round(22 + (138 - 22) * f), Math.round(225 + 30 * f)];
+  return [
+    Math.round(249 + (254 - 249) * f),
+    Math.round(115 + (240 - 115) * f),
+    Math.round(22 + (138 - 22) * f),
+    Math.round(225 + 30 * f),
+  ];
 }
 
 function getOrBuildHeatmapCanvas(
@@ -191,10 +286,14 @@ function getOrBuildHeatmapCanvas(
 
 function drawTacticalBackdrop(
   ctx: CanvasRenderingContext2D,
-  bounds: MapBounds,
+  activeBounds: MapBounds,
+  tankBounds: MapBounds,
+  airBounds: MapBounds,
+  mapScale: MapScale,
   vp: ViewportRect,
-  mapImage: HTMLImageElement | null,
-  mapImageBounds?: MapBounds | null
+  tankMapImage: HTMLImageElement | null,
+  airMapImage: HTMLImageElement | null,
+  mapMeta?: MapMetaResponse | null
 ): void {
   // Full canvas deep slate background
   ctx.fillStyle = '#080c12';
@@ -219,18 +318,46 @@ function drawTacticalBackdrop(
   ctx.fillStyle = '#0d141f';
   ctx.fillRect(vp.mapLeft, vp.mapTop, vp.mapWidth, vp.mapHeight);
 
-  if (mapImage && mapImage.complete && mapImage.naturalWidth > 0) {
+  const hasTankImg = Boolean(tankMapImage && tankMapImage.complete && tankMapImage.naturalWidth > 0);
+  const hasAirImg = Boolean(airMapImage && airMapImage.complete && airMapImage.naturalWidth > 0);
+  let drewPrimaryImage = false;
+
+  if (mapScale === 'air') {
+    if (hasAirImg && airMapImage) {
+      const imgBounds = mapMeta?.air_bounds ? sanitizeBounds(mapMeta.air_bounds) : airBounds;
+      const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], activeBounds, vp);
+      const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], activeBounds, vp);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(airMapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
+      ctx.fillStyle = 'rgba(7, 11, 18, 0.26)';
+      ctx.fillRect(vp.mapLeft, vp.mapTop, vp.mapWidth, vp.mapHeight);
+      drewPrimaryImage = true;
+    } else if (hasTankImg && tankMapImage) {
+      // Fallback: still draw the tank map image accurately placed inside the air map bounds
+      const imgBounds = mapMeta?.bounds ? sanitizeBounds(mapMeta.bounds) : tankBounds;
+      const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], activeBounds, vp);
+      const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], activeBounds, vp);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(tankMapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
+      ctx.fillStyle = 'rgba(7, 11, 18, 0.24)';
+      ctx.fillRect(ix0, iy0, ix1 - ix0, iy1 - iy0);
+    }
+  } else if (hasTankImg && tankMapImage) {
     // Project minimap image into its exact world-meter bounds so cropped 8111/uploaded maps align with tracks
-    const imgBounds = mapImageBounds ? sanitizeBounds(mapImageBounds) : bounds;
-    const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], bounds, vp);
-    const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], bounds, vp);
+    const imgBounds = mapMeta?.bounds ? sanitizeBounds(mapMeta.bounds) : tankBounds;
+    const [ix0, iy0] = worldToScreen(imgBounds.map_min[0], imgBounds.map_max[1], activeBounds, vp);
+    const [ix1, iy1] = worldToScreen(imgBounds.map_max[0], imgBounds.map_min[1], activeBounds, vp);
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(mapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
+    ctx.drawImage(tankMapImage, ix0, iy0, ix1 - ix0, iy1 - iy0);
     // Subtle tactical dark scrim so trajectories & vision cones stay legible
-    ctx.fillStyle = 'rgba(7, 11, 18, 0.28)';
+    ctx.fillStyle = 'rgba(7, 11, 18, 0.26)';
     ctx.fillRect(vp.mapLeft, vp.mapTop, vp.mapWidth, vp.mapHeight);
-  } else {
-    // Crisp tactical procedural terrain styling (subtle topo elevation rings & crosshairs)
+    drewPrimaryImage = true;
+  }
+
+  if (!drewPrimaryImage) {
+    // Crisp tactical procedural terrain styling (subtle topo elevation rings)
+    ctx.save();
     ctx.beginPath();
     ctx.rect(vp.mapLeft, vp.mapTop, vp.mapWidth, vp.mapHeight);
     ctx.clip();
@@ -240,23 +367,24 @@ function drawTacticalBackdrop(
     ctx.strokeStyle = 'rgba(56, 189, 248, 0.045)';
     ctx.lineWidth = 1;
     for (let r = 1; r <= 6; r++) {
-      const rx = (vp.mapWidth * 0.085) * r;
-      const ry = (vp.mapHeight * 0.085) * r;
+      const rx = vp.mapWidth * 0.085 * r;
+      const ry = vp.mapHeight * 0.085 * r;
       ctx.beginPath();
       ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
       ctx.stroke();
     }
+    ctx.restore();
   }
 
   // Tactical grid lines & A1..H8 ruler
-  const spanX = bounds.map_max[0] - bounds.map_min[0];
-  const spanZ = bounds.map_max[1] - bounds.map_min[1];
-  let cols = Math.round(spanX / Math.max(1, bounds.grid_steps[0]));
-  let rows = Math.round(spanZ / Math.max(1, bounds.grid_steps[1]));
+  const spanX = activeBounds.map_max[0] - activeBounds.map_min[0];
+  const spanZ = activeBounds.map_max[1] - activeBounds.map_min[1];
+  let cols = Math.round(spanX / Math.max(1, activeBounds.grid_steps[0]));
+  let rows = Math.round(spanZ / Math.max(1, activeBounds.grid_steps[1]));
   if (!Number.isFinite(cols) || cols < 4 || cols > 16) cols = 8;
   if (!Number.isFinite(rows) || rows < 4 || rows > 16) rows = 8;
 
-  ctx.strokeStyle = mapImage ? 'rgba(148, 163, 184, 0.16)' : 'rgba(148, 163, 184, 0.14)';
+  ctx.strokeStyle = drewPrimaryImage ? 'rgba(148, 163, 184, 0.16)' : 'rgba(148, 163, 184, 0.14)';
   ctx.lineWidth = 1;
   ctx.beginPath();
   for (let c = 1; c < cols; c++) {
@@ -272,7 +400,7 @@ function drawTacticalBackdrop(
   ctx.stroke();
 
   // Origin axes (X=0, Z=0) slightly emphasized
-  const [ox, oy] = worldToScreen(0, 0, bounds, vp);
+  const [ox, oy] = worldToScreen(0, 0, activeBounds, vp);
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.22)';
   ctx.setLineDash([4, 4]);
   ctx.beginPath();
@@ -286,6 +414,41 @@ function drawTacticalBackdrop(
   }
   ctx.stroke();
   ctx.setLineDash([]);
+
+  // In Aviation scale, draw glowing dashed rectangle highlighting the Tank Battlefield area
+  if (mapScale === 'air') {
+    const [tx0, ty0] = worldToScreen(tankBounds.map_min[0], tankBounds.map_max[1], activeBounds, vp);
+    const [tx1, ty1] = worldToScreen(tankBounds.map_max[0], tankBounds.map_min[1], activeBounds, vp);
+    const tw = tx1 - tx0;
+    const th = ty1 - ty0;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.05)';
+    ctx.fillRect(tx0, ty0, tw, th);
+
+    ctx.shadowColor = 'rgba(245, 158, 11, 0.55)';
+    ctx.shadowBlur = 8;
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(tx0, ty0, tw, th);
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+
+    // Corner label
+    const label = 'Танковая зона';
+    ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+    const lw = ctx.measureText(label).width + 10;
+    const lx = tx0 + 2;
+    const ly = ty0 - 16;
+    ctx.fillStyle = 'rgba(11, 17, 27, 0.86)';
+    ctx.fillRect(lx, ly, lw, 14);
+    ctx.fillStyle = '#fde68a';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, lx + 5, ly + 7);
+    ctx.restore();
+  }
 
   // Outer tactical border
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
@@ -317,47 +480,431 @@ function drawTacticalBackdrop(
   ctx.restore();
 }
 
+function tracePolygon(
+  ctx: CanvasRenderingContext2D,
+  poly: number[][],
+  bounds: MapBounds,
+  vp: ViewportRect
+): boolean {
+  if (!poly || poly.length < 3) return false;
+  let started = false;
+  for (const pt of poly) {
+    if (!pt || pt.length < 2) continue;
+    const [sx, sy] = worldToScreen(pt[0], pt[1], bounds, vp);
+    if (!started) {
+      ctx.moveTo(sx, sy);
+      started = true;
+    } else {
+      ctx.lineTo(sx, sy);
+    }
+  }
+  if (started) ctx.closePath();
+  return started;
+}
+
+/**
+ * Draws mission death-zone barriers:
+ * - Exterior of `battle_areas` inside the tank map frame filled with red diagonal hatching
+ * - Interior of `exclude_areas` filled with red diagonal hatching + dashed red borders
+ */
+function drawMissionBarriers(
+  ctx: CanvasRenderingContext2D,
+  battleAreas: number[][][] | undefined,
+  excludeAreas: number[][][] | undefined,
+  activeBounds: MapBounds,
+  tankBounds: MapBounds,
+  vp: ViewportRect
+): void {
+  const hasBattle = Boolean(battleAreas && battleAreas.length > 0);
+  const hasExclude = Boolean(excludeAreas && excludeAreas.length > 0);
+  if (!hasBattle && !hasExclude) return;
+
+  const patterns = getBarrierPatterns(ctx);
+  const [tx0, ty0] = worldToScreen(tankBounds.map_min[0], tankBounds.map_max[1], activeBounds, vp);
+  const [tx1, ty1] = worldToScreen(tankBounds.map_max[0], tankBounds.map_min[1], activeBounds, vp);
+
+  ctx.save();
+
+  if (hasBattle && battleAreas) {
+    // Exterior death zone via evenodd winding inside the tank map rectangle
+    ctx.beginPath();
+    ctx.rect(tx0, ty0, tx1 - tx0, ty1 - ty0);
+    let tracedAny = false;
+    for (const poly of battleAreas) {
+      if (tracePolygon(ctx, poly, activeBounds, vp)) {
+        tracedAny = true;
+      }
+    }
+    if (tracedAny) {
+      ctx.fillStyle = patterns.exterior ?? 'rgba(239, 68, 68, 0.22)';
+      ctx.fill('evenodd');
+
+      // Crisp dashed tactical playable boundary outline
+      ctx.beginPath();
+      for (const poly of battleAreas) {
+        tracePolygon(ctx, poly, activeBounds, vp);
+      }
+      ctx.strokeStyle = 'rgba(248, 113, 113, 0.85)';
+      ctx.lineWidth = 1.7;
+      ctx.setLineDash([7, 5]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  if (hasExclude && excludeAreas) {
+    for (const poly of excludeAreas) {
+      ctx.beginPath();
+      if (!tracePolygon(ctx, poly, activeBounds, vp)) continue;
+      ctx.fillStyle = patterns.exclude ?? 'rgba(239, 68, 68, 0.28)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(239, 68, 68, 0.92)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws airfields (oriented runway strips) and helipads (circle-H tactical icons).
+ */
+function drawAirBases(
+  ctx: CanvasRenderingContext2D,
+  airfields: Airfield[] | undefined,
+  helipads: Helipad[] | undefined,
+  bounds: MapBounds,
+  vp: ViewportRect,
+  mapScale: MapScale,
+  hitTargets: HoverTarget[]
+): void {
+  const margin = 80;
+
+  if (airfields && airfields.length > 0) {
+    for (const af of airfields) {
+      const [sx, sy] = worldToScreen(af.x, af.z, bounds, vp);
+      if (sx < -margin || sx > vp.width + margin || sy < -margin || sy > vp.height + margin) {
+        continue;
+      }
+
+      const teamColor = af.team === 1 ? COLOR_TEAM1 : af.team === 2 ? COLOR_TEAM2 : '#cbd5e1';
+      const teamFill =
+        af.team === 1
+          ? 'rgba(12, 34, 56, 0.92)'
+          : af.team === 2
+            ? 'rgba(56, 15, 20, 0.92)'
+            : 'rgba(15, 23, 42, 0.92)';
+      const lenPx = Math.max(28, metersToPixels(af.length || 1200, bounds, vp));
+      const widthPx = Math.max(7, Math.min(14, lenPx * 0.16));
+      const halfL = lenPx * 0.5;
+      const halfW = widthPx * 0.5;
+
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(af.yaw || 0);
+
+      // Runway body
+      ctx.fillStyle = teamFill;
+      ctx.strokeStyle = teamColor;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.roundRect(-halfW, -halfL, widthPx, lenPx, 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Threshold stripes at both ends
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(-halfW + 1.8, -halfL + 3.2);
+      ctx.lineTo(halfW - 1.8, -halfL + 3.2);
+      ctx.moveTo(-halfW + 1.8, halfL - 3.2);
+      ctx.lineTo(halfW - 1.8, halfL - 3.2);
+      ctx.stroke();
+
+      // Dashed centerline
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.72)';
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([3.5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, -halfL + 5.5);
+      ctx.lineTo(0, halfL - 5.5);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Crisp label tag positioned ABOVE runway so nearby helipad labels below never overlap
+      const label = af.team === 1 ? 'ВПП К1' : af.team === 2 ? 'ВПП К2' : 'ВПП';
+      ctx.save();
+      ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      const lw = ctx.measureText(label).width + 8;
+      const lx = sx - lw / 2;
+      const ly = sy - Math.min(halfL, 18) - 21;
+      ctx.fillStyle = 'rgba(9, 14, 22, 0.88)';
+      ctx.strokeStyle = teamColor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, lw, 15, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = teamColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, sx, ly + 8);
+      ctx.restore();
+
+      const lines = [
+        `Команда ${af.team}${af.team === 1 ? ' (Синие)' : af.team === 2 ? ' (Красные)' : ''}`,
+        af.length ? `Длина ВПП: ${Math.round(af.length)} м` : '',
+        af.rank_tier ? `Ранг: ${af.rank_tier}` : '',
+        `X ${Math.round(af.x)} м, Z ${Math.round(af.z)} м`,
+      ].filter(Boolean);
+
+      hitTargets.push({
+        kind: 'airfield',
+        screenX: sx,
+        screenY: sy,
+        radius: Math.max(14, Math.min(26, halfL * 0.7)),
+        title: `Аэродром ${af.id || label}`,
+        lines,
+        accentColor: teamColor,
+      });
+    }
+  }
+
+  if (helipads && helipads.length > 0) {
+    for (const hp of helipads) {
+      const [sx, sy] = worldToScreen(hp.x, hp.z, bounds, vp);
+      if (sx < -margin || sx > vp.width + margin || sy < -margin || sy > vp.height + margin) {
+        continue;
+      }
+
+      const teamColor = hp.team === 1 ? COLOR_TEAM1 : hp.team === 2 ? COLOR_TEAM2 : '#cbd5e1';
+      const haloFill =
+        hp.team === 1
+          ? 'rgba(56, 189, 248, 0.16)'
+          : hp.team === 2
+            ? 'rgba(239, 68, 68, 0.16)'
+            : 'rgba(148, 163, 184, 0.14)';
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 12.5, 0, Math.PI * 2);
+      ctx.fillStyle = haloFill;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8.8, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(10, 16, 26, 0.94)';
+      ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = teamColor;
+      ctx.stroke();
+
+      ctx.font = '800 10.5px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillStyle = teamColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('H', sx, sy + 0.5);
+
+      if (mapScale === 'air') {
+        const tag = `Вертодром К${hp.team}`;
+        ctx.font = '600 9.5px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText(tag, sx, sy + 12);
+      }
+      ctx.restore();
+
+      hitTargets.push({
+        kind: 'helipad',
+        screenX: sx,
+        screenY: sy,
+        radius: 12,
+        title: `Вертодром К${hp.team}`,
+        lines: [
+          `Тип: ${hp.far ? 'Дальний' : 'Ближний'}`,
+          `Команда ${hp.team}${hp.team === 1 ? ' (Синие)' : hp.team === 2 ? ' (Красные)' : ''}`,
+          `X ${Math.round(hp.x)} м, Z ${Math.round(hp.z)} м`,
+        ],
+        accentColor: teamColor,
+      });
+    }
+  }
+}
+
+/**
+ * Computes active team ownership (0 = white neutral, 1 = team1 blue, 2 = team2 red)
+ * for every capture zone at timeline timestamp `t`.
+ */
+function computeZoneOwnershipAtTime(
+  battle: BattleRecord,
+  zones: MapZone[] | undefined,
+  t: number
+): Map<string, number> {
+  const ownership = new Map<string, number>();
+  const captureZones: MapZone[] = [];
+
+  if (zones) {
+    for (const z of zones) {
+      if (z.kind === 'capture') {
+        captureZones.push(z);
+        // Preserve initial team ownership (e.g., `bttl` 2-point battles start owned by Team 1 & Team 2)
+        ownership.set(z.id, z.team ?? 0);
+      }
+    }
+  }
+
+  // Primary source: dynamic battle.zone_states
+  const updatedByZoneStates = new Set<string>();
+  if (battle.zone_states && battle.zone_states.length > 0) {
+    const latestTime = new Map<string, number>();
+    for (const zs of battle.zone_states) {
+      if (zs.t > t) continue;
+      const prevT = latestTime.get(zs.zone_id);
+      if (prevT === undefined || zs.t >= prevT) {
+        latestTime.set(zs.zone_id, zs.t);
+        ownership.set(zs.zone_id, zs.team);
+        updatedByZoneStates.add(zs.zone_id);
+      }
+    }
+  }
+
+  // Fallback: capture events up to current time `t` for any zone not driven by zone_states
+  if (battle.events && battle.events.length > 0 && captureZones.length > 0) {
+    const playerTeamByUid = new Map<string, number>();
+    const playerTeamByName = new Map<string, number>();
+    for (const p of battle.players) {
+      playerTeamByUid.set(p.uid, p.team);
+      playerTeamByName.set(p.name.toLowerCase(), p.team);
+    }
+
+    const latestEventTime = new Map<string, number>();
+    for (const ev of battle.events) {
+      if (ev.t > t || ev.type !== 'capture') continue;
+
+      // Determine capturing team
+      let team = 0;
+      if (ev.actor_uid && playerTeamByUid.has(ev.actor_uid)) {
+        team = playerTeamByUid.get(ev.actor_uid) ?? 0;
+      } else if (ev.actor_name && playerTeamByName.has(ev.actor_name.toLowerCase())) {
+        team = playerTeamByName.get(ev.actor_name.toLowerCase()) ?? 0;
+      } else if (ev.text) {
+        if (/команда\s*1|team\s*1|сини/i.test(ev.text)) team = 1;
+        else if (/команда\s*2|team\s*2|красн/i.test(ev.text)) team = 2;
+      }
+      if (team === 0) continue;
+
+      // Match capture event to a capture zone by letter or nearest distance
+      let matchedZoneId: string | null = null;
+      if (ev.text) {
+        for (const z of captureZones) {
+          const esc = z.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const re = new RegExp(`(?:^|[^A-Za-zА-Яа-я0-9])${esc}(?:$|[^A-Za-zА-Яа-я0-9])`);
+          if (re.test(ev.text)) {
+            matchedZoneId = z.id;
+            break;
+          }
+        }
+      }
+      if (!matchedZoneId) {
+        let bestDistSq = 280 * 280;
+        for (const z of captureZones) {
+          const dx = ev.x - z.x;
+          const dz = ev.z - z.z;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            matchedZoneId = z.id;
+          }
+        }
+      }
+
+      if (matchedZoneId && !updatedByZoneStates.has(matchedZoneId)) {
+        const prevT = latestEventTime.get(matchedZoneId);
+        if (prevT === undefined || ev.t >= prevT) {
+          latestEventTime.set(matchedZoneId, ev.t);
+          ownership.set(matchedZoneId, team);
+        }
+      }
+    }
+  }
+
+  return ownership;
+}
+
 function drawZones(
   ctx: CanvasRenderingContext2D,
   zones: MapZone[] | undefined,
   bounds: MapBounds,
   vp: ViewportRect,
-  hitTargets: HoverTarget[]
+  hitTargets: HoverTarget[],
+  zoneOwnership?: Map<string, number>
 ): void {
   if (!zones || zones.length === 0) return;
 
   for (const zone of zones) {
     const [sx, sy] = worldToScreen(zone.x, zone.z, bounds, vp);
-    const radiusPx = Math.max(10, metersToPixels(zone.radius ?? 110, bounds, vp));
+    const radiusPx = Math.max(9, metersToPixels(zone.radius ?? 110, bounds, vp));
 
     if (zone.kind === 'capture') {
+      const ownerTeam = zoneOwnership?.get(zone.id) ?? zone.team ?? 0;
+
+      // Authentic War Thunder capture zone colors: 0 = White neutral, 1 = Blue, 2 = Red
+      let ringStroke = 'rgba(255, 255, 255, 0.85)';
+      let ringFill = 'rgba(255, 255, 255, 0.08)';
+      let badgeFill = 'rgba(12, 18, 28, 0.92)';
+      let badgeStroke = COLOR_NEUTRAL;
+      let letterColor = COLOR_NEUTRAL;
+      let ownerLabel = 'Нейтральная';
+
+      if (ownerTeam === 1) {
+        ringStroke = 'rgba(56, 189, 248, 0.92)';
+        ringFill = 'rgba(56, 189, 248, 0.16)';
+        badgeFill = 'rgba(10, 32, 54, 0.94)';
+        badgeStroke = COLOR_TEAM1;
+        letterColor = '#7dd3fc';
+        ownerLabel = 'Команда 1 (Синие)';
+      } else if (ownerTeam === 2) {
+        ringStroke = 'rgba(239, 68, 68, 0.92)';
+        ringFill = 'rgba(239, 68, 68, 0.16)';
+        badgeFill = 'rgba(56, 14, 20, 0.94)';
+        badgeStroke = COLOR_TEAM2;
+        letterColor = '#fca5a5';
+        ownerLabel = 'Команда 2 (Красные)';
+      }
+
       ctx.save();
       ctx.beginPath();
       ctx.arc(sx, sy, radiusPx, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(245, 158, 11, 0.11)';
+      ctx.fillStyle = ringFill;
       ctx.fill();
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.setLineDash([5, 4]);
-      ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+      ctx.strokeStyle = ringStroke;
       ctx.stroke();
       ctx.setLineDash([]);
 
       // Tactical diamond badge
-      const d = 11;
+      const d = 11.5;
       ctx.beginPath();
       ctx.moveTo(sx, sy - d);
       ctx.lineTo(sx + d, sy);
       ctx.lineTo(sx, sy + d);
       ctx.lineTo(sx - d, sy);
       ctx.closePath();
-      ctx.fillStyle = 'rgba(12, 18, 28, 0.92)';
+      ctx.fillStyle = badgeFill;
       ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = badgeStroke;
       ctx.stroke();
 
-      ctx.font = '700 11px ui-sans-serif, system-ui, sans-serif';
-      ctx.fillStyle = '#fef3c7';
+      ctx.font = '800 11px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillStyle = letterColor;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(zone.id, sx, sy + 0.5);
@@ -369,15 +916,18 @@ function drawZones(
         screenY: sy,
         radius: 14,
         title: `Точка захвата ${zone.id}`,
-        lines: [`Координаты: X ${Math.round(zone.x)} м, Z ${Math.round(zone.z)} м`],
-        accentColor: '#fbbf24',
+        lines: [
+          `Контроль: ${ownerLabel}`,
+          `Координаты: X ${Math.round(zone.x)} м, Z ${Math.round(zone.z)} м`,
+        ],
+        accentColor: badgeStroke,
       });
     } else if (zone.kind === 'spawn_t1' || zone.kind === 'spawn_t2') {
       const isT1 = zone.kind === 'spawn_t1' || zone.team === 1;
       const color = isT1 ? COLOR_ALLY : COLOR_ENEMY;
       ctx.save();
       ctx.beginPath();
-      ctx.arc(sx, sy, Math.min(radiusPx, 28), 0, Math.PI * 2);
+      ctx.arc(sx, sy, Math.min(radiusPx, 26), 0, Math.PI * 2);
       ctx.fillStyle = isT1 ? 'rgba(56, 189, 248, 0.12)' : 'rgba(239, 68, 68, 0.12)';
       ctx.fill();
       ctx.strokeStyle = isT1 ? 'rgba(56, 189, 248, 0.55)' : 'rgba(239, 68, 68, 0.55)';
@@ -419,7 +969,6 @@ function drawTrackTrail(
   if (lastIndex < 0 || points.length === 0) return;
 
   const minTime = tailSeconds != null ? t - tailSeconds : -Infinity;
-  // Find first point >= minTime
   let startIdx = 0;
   if (tailSeconds != null) {
     let lo = 0;
@@ -444,13 +993,22 @@ function drawTrackTrail(
   let prevX = 0;
   let prevZ = 0;
   let prevT = 0;
+  let prevV = -1;
 
   for (let i = startIdx; i <= lastIndex; i++) {
     const pt = points[i];
     if (penDown) {
+      const dt = Math.max(0.1, pt.t - prevT);
       const dx = pt.x - prevX;
       const dz = pt.z - prevZ;
-      if (dx * dx + dz * dz > 250 * 250 || pt.t - prevT > 40) {
+      const isAir =
+        pt.vc === 'fighter' ||
+        pt.vc === 'attacker' ||
+        pt.vc === 'bomber' ||
+        pt.vc === 'helicopter' ||
+        pt.y > 80;
+      const maxDist = isAir ? Math.max(600, dt * 450) : 280;
+      if (dx * dx + dz * dz > maxDist * maxDist || pt.t - prevT > 40 || pt.v !== prevV) {
         penDown = false;
       }
     }
@@ -464,13 +1022,14 @@ function drawTrackTrail(
     prevX = pt.x;
     prevZ = pt.z;
     prevT = pt.t;
+    prevV = pt.v;
   }
 
   // Connect cleanly to exact interpolated current position
   if (penDown) {
     const dx = sampledX - prevX;
     const dz = sampledZ - prevZ;
-    if (dx * dx + dz * dz <= 250 * 250) {
+    if (dx * dx + dz * dz <= 600 * 600) {
       const [ex, ey] = worldToScreen(sampledX, sampledZ, bounds, vp);
       ctx.lineTo(ex, ey);
     }
@@ -536,6 +1095,7 @@ function drawPlayerMarker(
   alive: boolean,
   color: string,
   isTarget: boolean,
+  vehicleClassRaw: string | undefined,
   label: string,
   showLabel: boolean
 ): void {
@@ -545,8 +1105,8 @@ function drawPlayerMarker(
     // Dimmed eliminated marker
     ctx.strokeStyle = color;
     ctx.globalAlpha = 0.55;
-    ctx.lineWidth = 1.6;
-    const s = 4.5;
+    ctx.lineWidth = 1.8;
+    const s = 4.8;
     ctx.beginPath();
     ctx.moveTo(sx - s, sy - s);
     ctx.lineTo(sx + s, sy + s);
@@ -557,49 +1117,17 @@ function drawPlayerMarker(
     return;
   }
 
-  // Target outer pulse ring
-  if (isTarget) {
-    ctx.beginPath();
-    ctx.arc(sx, sy, 11, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(245, 158, 11, 0.2)';
-    ctx.fill();
-    ctx.lineWidth = 1.4;
-    ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
-    ctx.stroke();
-  }
-
-  // Hull heading tick (using exact screen unit vector (sin(yaw), -cos(yaw)))
-  if (hullYaw != null) {
-    const dx = Math.sin(hullYaw);
-    const dy = -Math.cos(hullYaw);
-    const tickLen = isTarget ? 13 : 10;
-    ctx.beginPath();
-    ctx.moveTo(sx, sy);
-    ctx.lineTo(sx + dx * tickLen, sy + dy * tickLen);
-    ctx.strokeStyle = '#f8fafc';
-    ctx.lineWidth = isTarget ? 2.2 : 1.7;
-    ctx.lineCap = 'round';
-    ctx.stroke();
-  }
-
-  // Unit body
-  const r = isTarget ? 6 : 4.6;
-  ctx.beginPath();
-  ctx.arc(sx, sy, r, 0, Math.PI * 2);
-  ctx.fillStyle = color;
-  ctx.fill();
-  ctx.lineWidth = 1.5;
-  ctx.strokeStyle = '#090d14';
-  ctx.stroke();
+  const vc = normalizeVehicleClass(vehicleClassRaw);
+  drawVehicleIconCanvas(ctx, sx, sy, vc, color, hullYaw, isTarget);
 
   if (showLabel && label) {
     ctx.font = isTarget
       ? '700 11px ui-sans-serif, system-ui, sans-serif'
       : '500 10px ui-sans-serif, system-ui, sans-serif';
     const textW = ctx.measureText(label).width;
-    const lx = sx + 9;
+    const lx = sx + (isTarget ? 15 : 11);
     const ly = sy - 11;
-    ctx.fillStyle = 'rgba(8, 12, 18, 0.82)';
+    ctx.fillStyle = 'rgba(8, 12, 18, 0.84)';
     ctx.fillRect(lx - 3, ly - 7, textW + 6, 14);
     ctx.fillStyle = isTarget ? '#fde68a' : '#e2e8f0';
     ctx.textAlign = 'left';
@@ -631,7 +1159,6 @@ function drawEventIcon(
     ctx.strokeStyle = '#fbbf24';
     ctx.stroke();
 
-    // Crosshair lines
     const c = r + 2.5;
     ctx.beginPath();
     ctx.moveTo(sx - c, sy);
@@ -685,12 +1212,30 @@ function renderSingleBattle(
   filters: SingleBattleFilters,
   currentTime: number,
   camera: CameraState,
-  bounds: MapBounds,
+  activeBounds: MapBounds,
+  tankBounds: MapBounds,
+  mapScale: MapScale,
+  mapMeta: MapMetaResponse | null | undefined,
   vp: ViewportRect,
   hitTargets: HoverTarget[]
 ): void {
+  const battleAreas = battle.battle_areas?.length ? battle.battle_areas : mapMeta?.battle_areas;
+  const excludeAreas = battle.exclude_areas?.length ? battle.exclude_areas : mapMeta?.exclude_areas;
+  const zones = battle.zones?.length ? battle.zones : mapMeta?.zones;
+  const airfields = battle.airfields?.length ? battle.airfields : mapMeta?.airfields;
+  const helipads = battle.helipads?.length ? battle.helipads : mapMeta?.helipads;
+
+  if (filters.showBarriers) {
+    drawMissionBarriers(ctx, battleAreas, excludeAreas, activeBounds, tankBounds, vp);
+  }
+
+  if (filters.showAirBases) {
+    drawAirBases(ctx, airfields, helipads, activeBounds, vp, mapScale, hitTargets);
+  }
+
   if (filters.showZones) {
-    drawZones(ctx, battle.zones, bounds, vp, hitTargets);
+    const zoneOwnership = computeZoneOwnershipAtTime(battle, zones, currentTime);
+    drawZones(ctx, zones, activeBounds, vp, hitTargets, zoneOwnership);
   }
 
   const playersByUid = new Map<string, PlayerSummary>();
@@ -735,7 +1280,7 @@ function renderSingleBattle(
       sampled.x,
       sampled.z,
       sampled.lastIndex,
-      bounds,
+      activeBounds,
       vp,
       color,
       isTarget,
@@ -760,9 +1305,9 @@ function renderSingleBattle(
       const sampled = sampleTrackAtTime(pts, currentTime);
       if (!sampled || !sampled.alive || sampled.lookYaw == null) continue;
 
-      const [sx, sy] = worldToScreen(sampled.x, sampled.z, bounds, vp);
+      const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
       const color = isTarget ? COLOR_TARGET : isAlly ? COLOR_ALLY : COLOR_ENEMY;
-      drawLookCone(ctx, sx, sy, sampled.lookYaw, color, isTarget, bounds, vp);
+      drawLookCone(ctx, sx, sy, sampled.lookYaw, color, isTarget, activeBounds, vp);
     }
   }
 
@@ -771,7 +1316,7 @@ function renderSingleBattle(
     for (const ev of battle.events) {
       if (ev.t > currentTime) continue;
       if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') continue;
-      const [sx, sy] = worldToScreen(ev.x, ev.z, bounds, vp);
+      const [sx, sy] = worldToScreen(ev.x, ev.z, activeBounds, vp);
       const age = currentTime - ev.t;
       const isRecent = age <= 18;
       const alpha = isRecent ? 1 : 0.62;
@@ -800,13 +1345,14 @@ function renderSingleBattle(
         radius: 10,
         title,
         lines,
-        accentColor: ev.type === 'death' ? COLOR_ENEMY : ev.type === 'capture' ? COLOR_CAPTURE : '#fbbf24',
+        accentColor:
+          ev.type === 'death' ? COLOR_ENEMY : ev.type === 'capture' ? COLOR_CAPTURE : '#fbbf24',
         jumpTime: ev.t,
       });
     }
   }
 
-  // Pass 4: Player markers
+  // Pass 4: Authentic War Thunder Vehicle Markers
   for (const player of orderedPlayers) {
     const isTarget = player.uid === targetUid;
     const isAlly = !isTarget && player.team === targetTeam;
@@ -822,25 +1368,47 @@ function renderSingleBattle(
     const sampled = sampleTrackAtTime(pts, currentTime);
     if (!sampled) continue;
 
-    const [sx, sy] = worldToScreen(sampled.x, sampled.z, bounds, vp);
+    const rawClass =
+      sampled.vehicleClass ||
+      player.vehicle_classes?.[sampled.vehicleIdx] ||
+      player.vehicle_class ||
+      'medium_tank';
+    const vc = normalizeVehicleClass(rawClass);
+
+    const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
     const color = isTarget ? COLOR_TARGET : isAlly ? COLOR_ALLY : COLOR_ENEMY;
-    const showLabel = isTarget || camera.zoom >= 1.55;
-    drawPlayerMarker(ctx, sx, sy, sampled.hullYaw, sampled.alive, color, isTarget, player.name, showLabel);
+    const showLabel = isTarget || camera.zoom >= 1.55 || (mapScale === 'air' && isAirVehicleClass(vc));
+
+    drawPlayerMarker(
+      ctx,
+      sx,
+      sy,
+      sampled.hullYaw,
+      sampled.alive,
+      color,
+      isTarget,
+      vc,
+      player.name,
+      showLabel
+    );
 
     const veh = player.vehicles?.[sampled.vehicleIdx] || player.vehicles?.[0] || '';
     const roleLabel = isTarget ? 'Целевой игрок' : isAlly ? 'Союзник' : 'Противник';
     const lines = [
       `${roleLabel} · Команда ${player.team}`,
+      `Класс: ${getVehicleClassLabelRu(vc)}`,
       veh ? `Техника: ${formatVehicleName(veh)}` : '',
       `Киллы/Смерти: ${player.kills} / ${player.deaths}`,
-      `X ${Math.round(sampled.x)} м, Z ${Math.round(sampled.z)} м`,
+      isAirVehicleClass(vc)
+        ? `X ${Math.round(sampled.x)} м, Z ${Math.round(sampled.z)} м, H ${Math.round(sampled.y)} м`
+        : `X ${Math.round(sampled.x)} м, Z ${Math.round(sampled.z)} м`,
     ].filter(Boolean);
 
     hitTargets.push({
       kind: 'player',
       screenX: sx,
       screenY: sy,
-      radius: isTarget ? 12 : 9,
+      radius: isTarget ? 14 : 11,
       title: player.name,
       lines,
       accentColor: color,
@@ -864,7 +1432,7 @@ function drawOverlayDirectionArrows(
     const b = points[i];
     const dxw = b.x - a.x;
     const dzw = b.z - a.z;
-    if (dxw * dxw + dzw * dzw < 100 || dxw * dxw + dzw * dzw > 250 * 250) continue;
+    if (dxw * dxw + dzw * dzw < 100 || dxw * dxw + dzw * dzw > 280 * 280) continue;
     const [ax, ay] = worldToScreen(a.x, a.z, bounds, vp);
     const [bx, by] = worldToScreen(b.x, b.z, bounds, vp);
     const ang = Math.atan2(by - ay, bx - ax);
@@ -886,18 +1454,31 @@ function renderOverlayMode(
   ctx: CanvasRenderingContext2D,
   overlay: OverlayResponse,
   filters: OverlayFilters,
-  bounds: MapBounds,
+  activeBounds: MapBounds,
+  tankBounds: MapBounds,
+  mapScale: MapScale,
+  mapMeta: MapMetaResponse | null | undefined,
   vp: ViewportRect,
   heatmapCache: HeatmapCanvasCache,
   hitTargets: HoverTarget[]
 ): void {
+  const battleAreas = overlay.battle_areas?.length ? overlay.battle_areas : mapMeta?.battle_areas;
+  const excludeAreas = overlay.exclude_areas?.length ? overlay.exclude_areas : mapMeta?.exclude_areas;
+  const zones = overlay.zones?.length ? overlay.zones : mapMeta?.zones;
+  const airfields = overlay.airfields?.length ? overlay.airfields : mapMeta?.airfields;
+  const helipads = overlay.helipads?.length ? overlay.helipads : mapMeta?.helipads;
+
+  if (filters.showBarriers) {
+    drawMissionBarriers(ctx, battleAreas, excludeAreas, activeBounds, tankBounds, vp);
+  }
+
   // 1. Heatmap layer stretched in world-meter bounds
   if (filters.heatmapLayer !== 'off' && overlay.heatmap && filters.heatmapOpacity > 0.01) {
     const offCanvas = getOrBuildHeatmapCanvas(overlay.heatmap, filters.heatmapLayer, heatmapCache);
     if (offCanvas) {
       const hmBounds = sanitizeBounds(overlay.heatmap.bounds);
-      const [x0, y0] = worldToScreen(hmBounds.map_min[0], hmBounds.map_max[1], bounds, vp);
-      const [x1, y1] = worldToScreen(hmBounds.map_max[0], hmBounds.map_min[1], bounds, vp);
+      const [x0, y0] = worldToScreen(hmBounds.map_min[0], hmBounds.map_max[1], activeBounds, vp);
+      const [x1, y1] = worldToScreen(hmBounds.map_max[0], hmBounds.map_min[1], activeBounds, vp);
       ctx.save();
       ctx.globalAlpha = filters.heatmapOpacity;
       ctx.imageSmoothingEnabled = true;
@@ -906,9 +1487,13 @@ function renderOverlayMode(
     }
   }
 
+  if (filters.showAirBases) {
+    drawAirBases(ctx, airfields, helipads, activeBounds, vp, mapScale, hitTargets);
+  }
+
   // 2. Zones
   if (filters.showZones) {
-    drawZones(ctx, overlay.zones, bounds, vp, hitTargets);
+    drawZones(ctx, zones, activeBounds, vp, hitTargets);
   }
 
   // 3. Target player's trajectories across all selected battles
@@ -935,11 +1520,11 @@ function renderOverlayMode(
       if (penDown) {
         const dx = pt.x - prevX;
         const dz = pt.z - prevZ;
-        if (dx * dx + dz * dz > 250 * 250 || pt.t - prevT > 40) {
+        if (dx * dx + dz * dz > 280 * 280 || pt.t - prevT > 40) {
           penDown = false;
         }
       }
-      const [sx, sy] = worldToScreen(pt.x, pt.z, bounds, vp);
+      const [sx, sy] = worldToScreen(pt.x, pt.z, activeBounds, vp);
       if (!penDown) {
         ctx.moveTo(sx, sy);
         penDown = true;
@@ -953,11 +1538,11 @@ function renderOverlayMode(
     ctx.stroke();
     ctx.restore();
 
-    drawOverlayDirectionArrows(ctx, tr.points, bounds, vp, color);
+    drawOverlayDirectionArrows(ctx, tr.points, activeBounds, vp, color);
 
     // Start marker (ring)
     const first = tr.points[0];
-    const [fx, fy] = worldToScreen(first.x, first.z, bounds, vp);
+    const [fx, fy] = worldToScreen(first.x, first.z, activeBounds, vp);
     ctx.save();
     ctx.beginPath();
     ctx.arc(fx, fy, 5, 0, Math.PI * 2);
@@ -970,7 +1555,7 @@ function renderOverlayMode(
 
     // End marker (filled diamond)
     const last = tr.points[tr.points.length - 1];
-    const [lx, ly] = worldToScreen(last.x, last.z, bounds, vp);
+    const [lx, ly] = worldToScreen(last.x, last.z, activeBounds, vp);
     ctx.save();
     ctx.beginPath();
     ctx.moveTo(lx, ly - 6);
@@ -1005,7 +1590,7 @@ function renderOverlayMode(
     for (const ev of overlay.events) {
       if (filters.hiddenSessionIds[ev.session_id]) continue;
       if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') continue;
-      const [sx, sy] = worldToScreen(ev.x, ev.z, bounds, vp);
+      const [sx, sy] = worldToScreen(ev.x, ev.z, activeBounds, vp);
       drawEventIcon(ctx, sx, sy, ev.type, false, 0.9);
 
       const lines: string[] = [`Бой: ${shortSessionId(ev.session_id)} · ${formatTime(ev.t)}`];
@@ -1029,7 +1614,8 @@ function renderOverlayMode(
               ? 'Потеря техники'
               : 'Захват точки',
         lines,
-        accentColor: ev.type === 'death' ? COLOR_ENEMY : ev.type === 'capture' ? COLOR_CAPTURE : '#fbbf24',
+        accentColor:
+          ev.type === 'death' ? COLOR_ENEMY : ev.type === 'capture' ? COLOR_CAPTURE : '#fbbf24',
       });
     }
   }
@@ -1044,7 +1630,7 @@ function drawHudOverlay(
 ): void {
   ctx.save();
 
-  // Top-left tactical telemetry HUD chip (cursor world coords + zoom)
+  // Top-left tactical telemetry HUD chip (placed cleanly below the Tank/Air segmented toggle)
   let coordText = 'Курсор вне карты';
   if (cursorScreen) {
     const [wx, wz] = screenToWorld(cursorScreen.x, cursorScreen.y, bounds, vp);
@@ -1058,20 +1644,20 @@ function drawHudOverlay(
   const chipText = `${coordText}   |   Зум: ${zoomText}`;
   const chipW = Math.max(210, ctx.measureText(chipText).width + 20);
   const chipX = 14;
-  const chipY = 14;
+  const chipY = 52;
 
   ctx.fillStyle = 'rgba(9, 14, 22, 0.84)';
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.roundRect(chipX, chipY, chipW, 26, 6);
+  ctx.roundRect(chipX, chipY, chipW, 25, 6);
   ctx.fill();
   ctx.stroke();
 
   ctx.fillStyle = '#cbd5e1';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(chipText, chipX + 10, chipY + 13.5);
+  ctx.fillText(chipText, chipX + 10, chipY + 13);
 
   // Bottom-left metric scale bar + North indicator
   const spanX = Math.max(1, bounds.map_max[0] - bounds.map_min[0]);
@@ -1137,7 +1723,7 @@ function drawHoverTooltip(ctx: CanvasRenderingContext2D, target: HoverTarget, vp
   const padX = 10;
   const padY = 8;
   const lineH = 16;
-  const boxW = Math.min(280, maxW + padX * 2 + 8);
+  const boxW = Math.min(290, maxW + padX * 2 + 8);
   const boxH = padY * 2 + 18 + target.lines.length * lineH;
 
   let bx = target.screenX + 14;
@@ -1186,13 +1772,28 @@ export function renderTacticalMap(
   canvasHeight: number,
   state: RenderContextState
 ): { bounds: MapBounds; vp: ViewportRect; hitTargets: HoverTarget[] } {
-  const rawBounds =
-    state.mode === 'overlay' ? state.overlay?.bounds : state.battle?.bounds;
-  const bounds = sanitizeBounds(rawBounds);
-  const vp = computeViewportRect(canvasWidth, canvasHeight, bounds, state.camera);
+  const { activeBounds, tankBounds, airBounds } = resolveCanvasBounds({
+    mode: state.mode,
+    mapScale: state.mapScale,
+    battle: state.battle,
+    overlay: state.overlay,
+    mapMeta: state.mapMeta,
+  });
+
+  const vp = computeViewportRect(canvasWidth, canvasHeight, activeBounds, state.camera);
   const hitTargets: HoverTarget[] = [];
 
-  drawTacticalBackdrop(ctx, bounds, vp, state.mapImage, state.mapImageBounds);
+  drawTacticalBackdrop(
+    ctx,
+    activeBounds,
+    tankBounds,
+    airBounds,
+    state.mapScale,
+    vp,
+    state.tankMapImage,
+    state.airMapImage,
+    state.mapMeta
+  );
 
   if (state.mode === 'single' && state.battle) {
     renderSingleBattle(
@@ -1201,7 +1802,10 @@ export function renderTacticalMap(
       state.singleFilters,
       state.currentTime,
       state.camera,
-      bounds,
+      activeBounds,
+      tankBounds,
+      state.mapScale,
+      state.mapMeta,
       vp,
       hitTargets
     );
@@ -1210,7 +1814,10 @@ export function renderTacticalMap(
       ctx,
       state.overlay,
       state.overlayFilters,
-      bounds,
+      activeBounds,
+      tankBounds,
+      state.mapScale,
+      state.mapMeta,
       vp,
       state.heatmapCache,
       hitTargets
@@ -1219,26 +1826,15 @@ export function renderTacticalMap(
 
   // Hover detection & tooltip (pure canvas, zero React re-renders!)
   if (state.cursorScreen) {
-    let best: HoverTarget | null = null;
-    let bestDistSq = Infinity;
-    for (const ht of hitTargets) {
-      const dx = state.cursorScreen.x - ht.screenX;
-      const dy = state.cursorScreen.y - ht.screenY;
-      const d2 = dx * dx + dy * dy;
-      const maxR = ht.radius + 4;
-      if (d2 <= maxR * maxR && d2 < bestDistSq) {
-        bestDistSq = d2;
-        best = ht;
-      }
-    }
+    const best = findHoverTarget(state.cursorScreen.x, state.cursorScreen.y, hitTargets);
     if (best) {
       drawHoverTooltip(ctx, best, vp);
     }
   }
 
-  drawHudOverlay(ctx, bounds, vp, state.camera, state.cursorScreen);
+  drawHudOverlay(ctx, activeBounds, vp, state.camera, state.cursorScreen);
 
-  return { bounds, vp, hitTargets };
+  return { bounds: activeBounds, vp, hitTargets };
 }
 
 export function findHoverTarget(

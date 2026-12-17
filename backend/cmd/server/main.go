@@ -1,23 +1,31 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	"wt-replay-analyzer/internal/api"
 	"wt-replay-analyzer/internal/maps"
+	"wt-replay-analyzer/internal/model"
+	"wt-replay-analyzer/internal/parser"
 	"wt-replay-analyzer/internal/store"
 )
+
+var hex16Regex = regexp.MustCompile(`^[0-9a-fA-F]{16}$`)
 
 func main() {
 	addr := flag.String("addr", ":8090", "HTTP listen address")
 	dataDir := flag.String("data", "../data", "Local data directory for battles, raw chunks, and cached maps")
 	staticDir := flag.String("static", "../frontend/dist", "Static frontend build directory for SPA serving")
 	seedDemo := flag.Bool("seed-demo", true, "Seed realistic demo battles automatically when the battle store is empty")
+	importCached := flag.Bool("import-cached", true, "Auto-import or upgrade cached raw server replays in data/raw/<hex16>/")
 	flag.Parse()
 
 	absData, err := filepath.Abs(*dataDir)
@@ -25,20 +33,38 @@ func main() {
 		log.Fatalf("resolve data dir: %v", err)
 	}
 
+	// 1. Load vehicle class catalog (non-fatal if missing)
+	vehCatalogPath := filepath.Join(absData, "catalog", "vehicles_catalog.json")
+	if err := parser.LoadVehicleCatalog(vehCatalogPath); err != nil {
+		log.Printf("  vehicles   : catalog not loaded (%v); using heuristic classifier", err)
+	} else {
+		vehCount := countJSONObjectKeys(vehCatalogPath)
+		log.Printf("  vehicles   : loaded %d vehicles from %s", vehCount, vehCatalogPath)
+	}
+
+	// 2. Init battle store and map catalog manager
 	st, err := store.New(absData)
 	if err != nil {
 		log.Fatalf("init battle store: %v", err)
 	}
 
+	mapMgr, err := maps.New(absData)
+	if err != nil {
+		log.Fatalf("init map manager: %v", err)
+	}
+	lvlCount, misCount, idxCount := mapMgr.CatalogStats()
+	log.Printf("  catalogs   : %d levels, %d missions, %d map index entries", lvlCount, misCount, idxCount)
+
+	// 3. Auto-import / upgrade cached raw server replays under data/raw/<hex16>/
+	if *importCached {
+		importOrUpgradeCachedReplays(absData, st, mapMgr)
+	}
+
+	// 4. Seed demo battles only if store is still empty
 	if *seedDemo {
 		if err := st.EnsureSeedDemo("PlayerOne"); err != nil {
 			log.Fatalf("seed demo battles: %v", err)
 		}
-	}
-
-	mapMgr, err := maps.New(absData)
-	if err != nil {
-		log.Fatalf("init map manager: %v", err)
 	}
 
 	absStatic := ""
@@ -71,11 +97,67 @@ func main() {
 		healthURL = "http://localhost" + *addr + "/api/health"
 	}
 	log.Printf("War Thunder Replay Analyzer API v%s listening on %s", api.APIVersion, *addr)
-	log.Printf("  data dir   : %s (%d battles, %d cached maps)", absData, battleCount, mapCount)
+	log.Printf("  data dir   : %s (%d battles, %d maps)", absData, battleCount, mapCount)
 	log.Printf("  static dir : %s", staticStatus)
 	log.Printf("  health     : %s", healthURL)
 
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("http server error: %v", err)
 	}
+}
+
+func importOrUpgradeCachedReplays(absData string, st *store.Store, mapMgr *maps.Manager) {
+	rawRoot := filepath.Join(absData, "raw")
+	entries, err := os.ReadDir(rawRoot)
+	if err != nil {
+		return
+	}
+
+	existingByID := make(map[string]model.BattleMeta)
+	for _, meta := range st.List(store.ListFilter{}) {
+		existingByID[strings.ToLower(meta.SessionID)] = meta
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() || !hex16Regex.MatchString(e.Name()) {
+			continue
+		}
+		sid := strings.ToLower(e.Name())
+		existing, exists := existingByID[sid]
+		if exists && existing.TelemetryQuality.ParserEngine == "wrpl_v3_full" {
+			continue
+		}
+
+		replayDir := filepath.Join(rawRoot, e.Name())
+		rec, perr := parser.ParsePath(replayDir)
+		if perr != nil {
+			log.Printf("  cached raw : skip %s (%v)", sid, perr)
+			continue
+		}
+		rec.Source = "server_cdn"
+		rec.IsServerReplay = true
+		mapMgr.EnrichBattle(rec)
+
+		if serr := st.Save(rec); serr != nil {
+			log.Printf("  cached raw : save %s failed (%v)", sid, serr)
+			continue
+		}
+		action := "imported"
+		if exists {
+			action = "upgraded (" + existing.TelemetryQuality.ParserEngine + " -> " + rec.TelemetryQuality.ParserEngine + ")"
+		}
+		log.Printf("  cached raw : %s %s (%s, %d players, %d tracks)", action, rec.SessionID, rec.LevelID, len(rec.Players), len(rec.Tracks))
+	}
+}
+
+func countJSONObjectKeys(path string) int {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return 0
+	}
+	return len(m)
 }

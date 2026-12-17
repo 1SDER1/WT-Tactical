@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/maxsupermanhd/wrpl-inspector/v3/wrpl"
+
 	"wt-replay-analyzer/internal/collector"
 	"wt-replay-analyzer/internal/maps"
 	"wt-replay-analyzer/internal/model"
@@ -21,7 +25,12 @@ import (
 	"wt-replay-analyzer/internal/store"
 )
 
-const APIVersion = "0.1.0"
+const (
+	APIVersion             = "0.1.0"
+	DefaultLocalReplaysDir = `E:\WarThunder\Replays`
+	maxLocalReplaysListed  = 60
+	wrplV2HeaderBytes      = 1234
+)
 
 // Server exposes the War Thunder Replay Analyzer REST API and optional SPA static assets.
 type Server struct {
@@ -66,6 +75,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/import/url", s.handleImportURL)
 	mux.HandleFunc("POST /api/import/files", s.handleImportFiles)
 	mux.HandleFunc("POST /api/import/demo", s.handleImportDemo)
+	mux.HandleFunc("GET /api/local-replays", s.handleListLocalReplays)
+	mux.HandleFunc("POST /api/import/local", s.handleImportLocal)
 
 	mux.HandleFunc("POST /api/overlay", s.handleOverlay)
 
@@ -135,6 +146,9 @@ func (s *Server) handleGetBattle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.Maps != nil {
+		s.Maps.EnrichBattle(rec)
+	}
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -186,6 +200,9 @@ func (s *Server) handleImportURL(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.Source = "server_cdn"
 	rec.IsServerReplay = true
+	if s.Maps != nil {
+		s.Maps.EnrichBattle(rec)
+	}
 
 	if err := s.Store.Save(rec); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("save battle: %v", err))
@@ -248,6 +265,9 @@ func (s *Server) handleImportFiles(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("parse zip archive: %v", err))
 			return
 		}
+		if s.Maps != nil {
+			s.Maps.EnrichBattle(rec)
+		}
 		if err := s.Store.Save(rec); err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save battle: %v", err))
 			return
@@ -294,6 +314,9 @@ func (s *Server) handleImportFiles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("parse wrpl: %v", err))
 		return
 	}
+	if s.Maps != nil {
+		s.Maps.EnrichBattle(rec)
+	}
 	if err := s.Store.Save(rec); err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("save battle: %v", err))
 		return
@@ -323,6 +346,9 @@ func (s *Server) handleImportDemo(w http.ResponseWriter, r *http.Request) {
 	demos := parser.GenerateDemoBattles(playerName)
 	metas := make([]model.BattleMeta, 0, len(demos))
 	for _, rec := range demos {
+		if s.Maps != nil {
+			s.Maps.EnrichBattle(rec)
+		}
 		if err := s.Store.Save(rec); err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save demo battle: %v", err))
 			return
@@ -331,6 +357,272 @@ func (s *Server) handleImportDemo(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"battles": metas,
+	})
+}
+
+// LocalReplayItem summarizes a local War Thunder .wrpl file discovered on disk.
+type LocalReplayItem struct {
+	FileName    string `json:"filename"`
+	Path        string `json:"path"`
+	SessionID   string `json:"session_id"`
+	LevelID     string `json:"level_id"`
+	MissionFile string `json:"mission_file"`
+	MissionMode string `json:"mission_mode"`
+	BattleType  string `json:"battle_type"`
+	IsServer    bool   `json:"is_server"`
+	StartTime   int64  `json:"start_time,omitempty"`
+	SizeBytes   int64  `json:"size_bytes"`
+	ModifiedAt  int64  `json:"modified_at"`
+}
+
+func (s *Server) handleListLocalReplays(w http.ResponseWriter, r *http.Request) {
+	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	if dir == "" {
+		dir = DefaultLocalReplaysDir
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		errMsg := "Папка не найдена"
+		if !errors.Is(err, os.ErrNotExist) {
+			errMsg = fmt.Sprintf("Не удалось прочитать папку: %v", err)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dir":     dir,
+			"replays": []LocalReplayItem{},
+			"error":   errMsg,
+		})
+		return
+	}
+
+	type fileCandidate struct {
+		name    string
+		full    string
+		modTime int64
+		size    int64
+	}
+	candidates := make([]fileCandidate, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".wrpl") {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil || info.IsDir() {
+			continue
+		}
+		candidates = append(candidates, fileCandidate{
+			name:    e.Name(),
+			full:    filepath.Join(dir, e.Name()),
+			modTime: info.ModTime().Unix(),
+			size:    info.Size(),
+		})
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].modTime != candidates[j].modTime {
+			return candidates[i].modTime > candidates[j].modTime
+		}
+		return candidates[i].name > candidates[j].name
+	})
+	if len(candidates) > maxLocalReplaysListed {
+		candidates = candidates[:maxLocalReplaysListed]
+	}
+
+	replays := make([]LocalReplayItem, 0, len(candidates))
+	for _, c := range candidates {
+		item := LocalReplayItem{
+			FileName:   c.name,
+			Path:       c.full,
+			SizeBytes:  c.size,
+			ModifiedAt: c.modTime,
+		}
+		if hdrInfo, ok := quickReadWRPLHeader(c.full); ok {
+			item.SessionID = hdrInfo.SessionID
+			item.LevelID = hdrInfo.LevelID
+			item.MissionFile = hdrInfo.MissionFile
+			item.MissionMode = hdrInfo.MissionMode
+			item.BattleType = hdrInfo.BattleType
+			item.IsServer = hdrInfo.IsServer
+			item.StartTime = hdrInfo.StartTime
+		}
+		replays = append(replays, item)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":     dir,
+		"replays": replays,
+	})
+}
+
+type quickHeaderInfo struct {
+	SessionID   string
+	LevelID     string
+	MissionFile string
+	MissionMode string
+	BattleType  string
+	IsServer    bool
+	StartTime   int64
+}
+
+func quickReadWRPLHeader(filePath string) (quickHeaderInfo, bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return quickHeaderInfo{}, false
+	}
+	defer f.Close()
+
+	buf := make([]byte, wrplV2HeaderBytes)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return quickHeaderInfo{}, false
+	}
+	buf = buf[:n]
+
+	// Prefer 1234-byte real WT wrpl.WRPLHeader when available
+	if len(buf) >= wrplV2HeaderBytes && bytes.Equal(buf[:4], []byte{0xe5, 0xac, 0x00, 0x10}) {
+		var hdr wrpl.WRPLHeader
+		if rerr := binary.Read(bytes.NewReader(buf[:wrplV2HeaderBytes]), binary.LittleEndian, &hdr); rerr == nil {
+			levelStr := readNullTermString(hdr.Raw_Level[:])
+			missionStr := readNullTermString(hdr.Raw_LevelSettings[:])
+			battleTypeRaw := readNullTermString(hdr.Raw_BattleType[:])
+			return quickHeaderInfo{
+				SessionID:   hdr.SessionHEX(),
+				LevelID:     normalizeHeaderLevelID(levelStr),
+				MissionFile: missionStr,
+				MissionMode: inferHeaderMissionMode(missionStr, battleTypeRaw),
+				BattleType:  normalizeHeaderBattleType(hdr.Difficulty, battleTypeRaw),
+				IsServer:    hdr.IsServer(),
+				StartTime:   int64(hdr.StartTime),
+			}, true
+		}
+	}
+
+	// Fallback to 1196-byte parser.ParseHeader (e.g. legacy/synthetic fixtures)
+	if hdr, perr := parser.ParseHeader(buf); perr == nil {
+		return quickHeaderInfo{
+			SessionID:   hdr.SessionHex(),
+			LevelID:     hdr.LevelID(),
+			MissionFile: hdr.LevelSettings,
+			MissionMode: inferHeaderMissionMode(hdr.LevelSettings, hdr.BattleType),
+			BattleType:  hdr.DifficultyName(),
+			IsServer:    hdr.IsServerFlag,
+			StartTime:   int64(hdr.StartTime),
+		}, true
+	}
+
+	return quickHeaderInfo{}, false
+}
+
+func readNullTermString(b []byte) string {
+	if idx := bytes.IndexByte(b, 0); idx >= 0 {
+		b = b[:idx]
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func normalizeHeaderLevelID(level string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(level), "\\", "/")
+	if s == "" {
+		return "unknown"
+	}
+	base := path.Base(s)
+	base = strings.TrimSuffix(base, ".bin")
+	base = strings.TrimSuffix(base, ".blk")
+	if base == "" || base == "." || base == "/" {
+		return "unknown"
+	}
+	return strings.ToLower(base)
+}
+
+func inferHeaderMissionMode(missionFile, battleType string) string {
+	s := strings.ToLower(missionFile + " " + battleType)
+	switch {
+	case strings.Contains(s, "_dom") || strings.Contains(s, "domination"):
+		return "dom"
+	case strings.Contains(s, "_conq") || strings.Contains(s, "conquest"):
+		return "conq"
+	case strings.Contains(s, "_bttl") || strings.Contains(s, "battle"):
+		return "bttl"
+	case strings.Contains(s, "_bto") || strings.Contains(s, "break"):
+		return "bto"
+	default:
+		return "other"
+	}
+}
+
+func normalizeHeaderBattleType(diff byte, raw string) string {
+	switch diff & 0x03 {
+	case 0:
+		return "arcade"
+	case 1:
+		return "realistic"
+	case 2:
+		return "simulator"
+	}
+	if raw != "" {
+		return strings.ToLower(raw)
+	}
+	return fmt.Sprintf("mode_%d", diff)
+}
+
+type importLocalRequest struct {
+	Path string `json:"path"`
+}
+
+func (s *Server) handleImportLocal(w http.ResponseWriter, r *http.Request) {
+	var req importLocalRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	filePath := strings.TrimSpace(req.Path)
+	if filePath == "" {
+		writeError(w, http.StatusBadRequest, "path is required")
+		return
+	}
+	if !strings.EqualFold(filepath.Ext(filePath), ".wrpl") {
+		writeError(w, http.StatusBadRequest, "file must have a .wrpl extension")
+		return
+	}
+	info, err := os.Stat(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "replay file not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("stat replay file: %v", err))
+		return
+	}
+	if info.IsDir() {
+		writeError(w, http.StatusBadRequest, "path must point to a .wrpl file, not a directory")
+		return
+	}
+
+	rec, err := parser.ParsePath(filePath)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, fmt.Sprintf("parse local replay: %v", err))
+		return
+	}
+	rec.Source = "client_local"
+	rec.IsServerReplay = false
+
+	// If a server replay with the same SessionID already exists, store the client replay under "<session_id>_local"
+	// so both server and local replays of the same match can be compared side-by-side.
+	if existing, gerr := s.Store.Get(rec.SessionID); gerr == nil && existing != nil && existing.IsServerReplay {
+		rec.SessionID = rec.SessionID + "_local"
+	}
+
+	if s.Maps != nil {
+		s.Maps.EnrichBattle(rec)
+	}
+
+	if err := s.Store.Save(rec); err != nil {
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("save local battle: %v", err))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"battle": rec.ToMeta(),
 	})
 }
 
@@ -380,7 +672,12 @@ type OverlayResponse struct {
 	LevelID      string               `json:"level_id"`
 	BattleCount  int                  `json:"battle_count"`
 	Bounds       model.MapBounds      `json:"bounds"`
+	AirBounds    *model.MapBounds     `json:"air_bounds,omitempty"`
 	Zones        []model.MapZone      `json:"zones"`
+	BattleAreas  [][][2]float64       `json:"battle_areas,omitempty"`
+	ExcludeAreas [][][2]float64       `json:"exclude_areas,omitempty"`
+	Airfields    []model.Airfield     `json:"airfields,omitempty"`
+	Helipads     []model.Helipad      `json:"helipads,omitempty"`
 	PlayerTracks []OverlayPlayerTrack `json:"player_tracks"`
 	Events       []OverlayEvent       `json:"events"`
 	Heatmap      OverlayHeatmap       `json:"heatmap"`
@@ -476,8 +773,8 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		return matched[i].rec.SessionID > matched[j].rec.SessionID
 	})
 
-	// Resolve world-meter bounds & static zones (cached map metadata preferred, else first battle, else defaults)
-	mapMeta := s.Maps.GetMeta(levelID)
+	// Resolve world-meter bounds & static zones (catalog/cached map metadata preferred, else first battle, else defaults)
+	mapMeta := s.Maps.GetMetaForMission(levelID, "")
 	bounds := mapMeta.Bounds
 	if mapMeta.Source == "default" {
 		for _, mb := range matched {
@@ -650,7 +947,12 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		LevelID:      levelID,
 		BattleCount:  len(matched),
 		Bounds:       bounds,
+		AirBounds:    mapMeta.AirBounds,
 		Zones:        zones,
+		BattleAreas:  mapMeta.BattleAreas,
+		ExcludeAreas: mapMeta.ExcludeAreas,
+		Airfields:    mapMeta.Airfields,
+		Helipads:     mapMeta.Helipads,
 		PlayerTracks: playerTracks,
 		Events:       events,
 		Heatmap: OverlayHeatmap{
@@ -695,13 +997,15 @@ func (s *Server) handleListMaps(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleGetMapMeta(w http.ResponseWriter, r *http.Request) {
 	levelID := r.PathValue("level_id")
-	meta := s.Maps.GetMeta(levelID)
+	missionFile := r.URL.Query().Get("mission_file")
+	meta := s.Maps.GetMetaForMission(levelID, missionFile)
 	writeJSON(w, http.StatusOK, meta)
 }
 
 func (s *Server) handleGetMapImage(w http.ResponseWriter, r *http.Request) {
 	levelID := r.PathValue("level_id")
-	img, contentType, err := s.Maps.GetImage(levelID)
+	kind := r.URL.Query().Get("kind")
+	img, contentType, err := s.Maps.GetImageByKind(levelID, kind)
 	if err != nil {
 		if errors.Is(err, maps.ErrImageNotFound) {
 			writeError(w, http.StatusNotFound, "map image not found")

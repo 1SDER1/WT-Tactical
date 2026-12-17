@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"wt-replay-analyzer/internal/collector"
 	"wt-replay-analyzer/internal/maps"
@@ -132,6 +133,20 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	if rec.SessionID != "0000demo00000001" || len(rec.Players) != 12 {
 		t.Fatalf("unexpected battle record: id=%s players=%d", rec.SessionID, len(rec.Players))
 	}
+	if rec.Bounds.MapMin[0] != 0 || rec.Bounds.MapMax[0] != 4096 || len(rec.ZoneStates) == 0 {
+		t.Fatalf("expected avg_poland [0..4096] bounds & zone_states, got bounds=%+v zone_states=%d", rec.Bounds, len(rec.ZoneStates))
+	}
+	seenClasses := map[string]bool{}
+	for _, p := range rec.Players {
+		if p.VehicleClass != "" {
+			seenClasses[p.VehicleClass] = true
+		}
+	}
+	for _, want := range []string{"medium_tank", "light_tank", "heavy_tank", "spg", "spaa", "fighter", "helicopter"} {
+		if !seenClasses[want] {
+			t.Fatalf("expected demo player with vehicle_class=%q, saw=%v", want, seenClasses)
+		}
+	}
 
 	// POST /api/overlay (all teams on avg_poland)
 	overlayBody := `{
@@ -168,7 +183,7 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 		t.Fatalf("expected non-zero heatmap peaks: target=%d allies=%d enemies=%d", ov.Heatmap.MaxTarget, ov.Heatmap.MaxAllies, ov.Heatmap.MaxEnemies)
 	}
 
-	// Verify North/+Z orientation: battle 1 target starts at (-1380, +520) which is NW quadrant (row < grid/2, col < grid/2)
+	// Verify North/+Z orientation: battle 1/3 target routes traverse NW quadrant (X < 2048, Z > 2048 -> row < grid/2, col < grid/2)
 	nwSum := 0
 	for r := 0; r < 16; r++ {
 		for c := 0; c < 16; c++ {
@@ -390,5 +405,198 @@ func TestMapsEndpointsAndSPAFallback(t *testing.T) {
 	srv.ServeHTTP(rrAPI404, httptest.NewRequest(http.MethodGet, "/api/unknown", nil))
 	if rrAPI404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown /api route, got %d", rrAPI404.Code)
+	}
+}
+
+func TestLocalReplaysAndCatalogEndpoints(t *testing.T) {
+	dataDir := t.TempDir()
+	catDir := filepath.Join(dataDir, "catalog")
+	webpDir := filepath.Join(dataDir, "maps_webp")
+	if err := os.MkdirAll(catDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(webpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	levelsJSON := `{
+	  "avg_poland": {
+	    "level_id": "avg_poland",
+	    "tank_bounds": {"map_min": [0, 0], "map_max": [4096, 4096], "grid_steps": [410, 410]},
+	    "air_bounds": {"map_min": [-32768, -32768], "map_max": [32768, 32768], "grid_steps": [2048, 2048]},
+	    "tankmap_image": "avg_poland_tankmap.webp",
+	    "map_image": "avg_poland_map.webp"
+	  }
+	}`
+	missionsJSON := `{
+	  "gamedata/missions/cta/tanks/poland/poland_dom": {
+	    "level_id": "avg_poland",
+	    "mission_file": "gamedata/missions/cta/tanks/poland/poland_dom",
+	    "mode_kind": "dom",
+	    "use_alt_map_coord": false,
+	    "capture_zones": [{"id": "A", "kind": "capture", "x": 2030, "z": 2272, "radius": 30, "team": 0}],
+	    "spawns": [{"id": "T1-1", "kind": "spawn_t1", "x": 2739, "z": 2121, "radius": 80, "team": 1}],
+	    "battle_area": [[[1000, 1000], [3400, 1000], [3400, 3000], [1000, 3000]]],
+	    "exclude_areas": [[[1200, 1200], [1300, 1200], [1300, 1300], [1200, 1300]]],
+	    "airfields": [{"id": "t1_af", "team": 1, "x": 9831, "z": 2274, "yaw": -1.6, "length": 1670, "rank_tier": "low"}],
+	    "helipads": [{"id": "t1_hp", "team": 1, "x": 6263, "z": 2171, "far": false}]
+	  }
+	}`
+	webpBytes := []byte{'R', 'I', 'F', 'F', 0x1A, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0x0E, 0, 0, 0, 0, 0, 0, 0}
+	if err := os.WriteFile(filepath.Join(catDir, "levels_catalog.json"), []byte(levelsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(catDir, "missions_catalog.json"), []byte(missionsJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webpDir, "avg_poland_tankmap.webp"), webpBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webpDir, "avg_poland_map.webp"), webpBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := maps.New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(st, mgr, dataDir, "")
+
+	// 1. GET /api/maps/avg_poland/meta?mission_file=...
+	rrMeta := httptest.NewRecorder()
+	srv.ServeHTTP(rrMeta, httptest.NewRequest(http.MethodGet, "/api/maps/avg_poland/meta?mission_file=gamedata/missions/cta/tanks/poland/poland_dom.blk", nil))
+	if rrMeta.Code != http.StatusOK {
+		t.Fatalf("map meta status=%d body=%s", rrMeta.Code, rrMeta.Body.String())
+	}
+	var meta maps.MapAssetMeta
+	if err := json.Unmarshal(rrMeta.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.HasImage || !meta.HasAirImage || meta.Bounds.MapMax[0] != 4096 || len(meta.Airfields) != 1 || len(meta.Helipads) != 1 || len(meta.BattleAreas) != 1 {
+		t.Fatalf("unexpected catalog map meta: %+v", meta)
+	}
+
+	// 2. GET /api/maps/avg_poland/image?kind=map and kind=tankmap
+	for _, kind := range []string{"tankmap", "map"} {
+		rrImg := httptest.NewRecorder()
+		srv.ServeHTTP(rrImg, httptest.NewRequest(http.MethodGet, "/api/maps/avg_poland/image?kind="+kind, nil))
+		if rrImg.Code != http.StatusOK || rrImg.Header().Get("Content-Type") != "image/webp" {
+			t.Fatalf("kind=%s expected 200 image/webp, got %d %q", kind, rrImg.Code, rrImg.Header().Get("Content-Type"))
+		}
+	}
+
+	// 3. GET /api/local-replays on missing folder -> HTTP 200 with friendly error
+	missingDir := filepath.Join(t.TempDir(), "does_not_exist")
+	rrMiss := httptest.NewRecorder()
+	srv.ServeHTTP(rrMiss, httptest.NewRequest(http.MethodGet, "/api/local-replays?dir="+missingDir, nil))
+	if rrMiss.Code != http.StatusOK {
+		t.Fatalf("expected 200 on missing local replays dir, got %d", rrMiss.Code)
+	}
+	var missResp struct {
+		Dir     string            `json:"dir"`
+		Replays []LocalReplayItem `json:"replays"`
+		Error   string            `json:"error"`
+	}
+	if err := json.Unmarshal(rrMiss.Body.Bytes(), &missResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(missResp.Replays) != 0 || missResp.Error == "" {
+		t.Fatalf("expected empty replays + friendly error, got %+v", missResp)
+	}
+
+	// 4. GET /api/local-replays on populated folder
+	replaysDir := t.TempDir()
+	oldFile := filepath.Join(replaysDir, "#2026.12.15 10.00.00.wrpl")
+	newFile := filepath.Join(replaysDir, "#2026.12.16 21.04.23.wrpl")
+	if err := os.WriteFile(oldFile, makeSyntheticWRPL(0xaaaa, "levels/avg_poland.bin", 0, false), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newFile, makeSyntheticWRPL(0xbbbb, "levels/avg_poland.bin", 0, false), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(replaysDir, "notes.txt"), []byte("ignore"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	olderTime := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(oldFile, olderTime, olderTime)
+
+	rrList := httptest.NewRecorder()
+	srv.ServeHTTP(rrList, httptest.NewRequest(http.MethodGet, "/api/local-replays?dir="+replaysDir, nil))
+	if rrList.Code != http.StatusOK {
+		t.Fatalf("local-replays status=%d body=%s", rrList.Code, rrList.Body.String())
+	}
+	var listResp struct {
+		Dir     string            `json:"dir"`
+		Replays []LocalReplayItem `json:"replays"`
+	}
+	if err := json.Unmarshal(rrList.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Replays) != 2 {
+		t.Fatalf("expected 2 wrpl files, got %d", len(listResp.Replays))
+	}
+	if listResp.Replays[0].SessionID != "000000000000bbbb" || listResp.Replays[0].LevelID != "avg_poland" || listResp.Replays[0].MissionMode != "dom" {
+		t.Fatalf("expected newest replay first with parsed header, got %+v", listResp.Replays[0])
+	}
+
+	// 5. Save a server replay with SessionID 000000000000bbbb, then import local replay of the SAME match -> should save as _local!
+	serverRec := &model.BattleRecord{
+		SessionID:      "000000000000bbbb",
+		Source:         "server_cdn",
+		IsServerReplay: true,
+		LevelID:        "avg_poland",
+		MissionFile:    "gamedata/missions/cta/tanks/poland/poland_dom.blk",
+		BattleType:     "realistic",
+	}
+	if err := st.Save(serverRec); err != nil {
+		t.Fatal(err)
+	}
+
+	bodyBytes, _ := json.Marshal(map[string]string{"path": newFile})
+	rrImp := httptest.NewRecorder()
+	srv.ServeHTTP(rrImp, httptest.NewRequest(http.MethodPost, "/api/import/local", bytes.NewReader(bodyBytes)))
+	if rrImp.Code != http.StatusOK {
+		t.Fatalf("import local status=%d body=%s", rrImp.Code, rrImp.Body.String())
+	}
+	var impResp struct {
+		Battle model.BattleMeta `json:"battle"`
+	}
+	if err := json.Unmarshal(rrImp.Body.Bytes(), &impResp); err != nil {
+		t.Fatal(err)
+	}
+	if impResp.Battle.SessionID != "000000000000bbbb_local" || impResp.Battle.Source != "client_local" || impResp.Battle.IsServerReplay {
+		t.Fatalf("expected side-by-side _local battle, got %+v", impResp.Battle)
+	}
+
+	// Verify GET /api/battles/{id} returns enriched geometry
+	rrGet := httptest.NewRecorder()
+	srv.ServeHTTP(rrGet, httptest.NewRequest(http.MethodGet, "/api/battles/000000000000bbbb_local", nil))
+	if rrGet.Code != http.StatusOK {
+		t.Fatalf("get local battle status=%d", rrGet.Code)
+	}
+	var loaded model.BattleRecord
+	if err := json.Unmarshal(rrGet.Body.Bytes(), &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Bounds.MapMax[0] != 4096 || loaded.AirBounds == nil || len(loaded.BattleAreas) != 1 || len(loaded.Airfields) != 1 || len(loaded.Helipads) != 1 {
+		t.Fatalf("expected enriched local battle, got bounds=%+v air=%v ba=%d af=%d hp=%d", loaded.Bounds, loaded.AirBounds, len(loaded.BattleAreas), len(loaded.Airfields), len(loaded.Helipads))
+	}
+
+	// 6. POST /api/overlay returns catalog air_bounds, battle_areas, exclude_areas, airfields, helipads
+	rrOv := httptest.NewRecorder()
+	srv.ServeHTTP(rrOv, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{"level_id":"avg_poland","heatmap_grid":16}`)))
+	if rrOv.Code != http.StatusOK {
+		t.Fatalf("overlay status=%d body=%s", rrOv.Code, rrOv.Body.String())
+	}
+	var ov OverlayResponse
+	if err := json.Unmarshal(rrOv.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.Bounds.MapMax[0] != 4096 || ov.AirBounds == nil || len(ov.BattleAreas) != 1 || len(ov.ExcludeAreas) != 1 || len(ov.Airfields) != 1 || len(ov.Helipads) != 1 {
+		t.Fatalf("expected catalog geometry in overlay response, got %+v", ov)
 	}
 }

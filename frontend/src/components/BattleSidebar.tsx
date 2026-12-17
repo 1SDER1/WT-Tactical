@@ -1,9 +1,11 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { AppMode, BattleMeta } from '../types/api';
 import {
+  extractServerSessionId,
   formatBattleType,
   formatDate,
   formatMapLabel,
+  formatMissionMode,
   formatTime,
   shortSessionId,
 } from '../utils/format';
@@ -26,6 +28,8 @@ interface BattleSidebarProps {
   onSelectAllOnMap: (levelId: string) => void;
   onClearOverlaySelection: () => void;
   onDeleteBattle: (sessionId: string) => void;
+  onDownloadServerReplay: (sessionId: string) => void;
+  downloadingServerId: string | null;
 }
 
 export function BattleSidebar({
@@ -46,18 +50,29 @@ export function BattleSidebar({
   onSelectAllOnMap,
   onClearOverlaySelection,
   onDeleteBattle,
+  onDownloadServerReplay,
+  downloadingServerId,
 }: BattleSidebarProps) {
+  const [hideDemo, setHideDemo] = useState(false);
+
   const uniqueLevels = useMemo(() => {
     const set = new Set<string>();
     for (const b of battles) {
+      if (hideDemo && b.source === 'demo') continue;
       if (b.level_id) set.add(b.level_id);
     }
     return Array.from(set).sort();
-  }, [battles]);
+  }, [battles, hideDemo]);
+
+  const demoCount = useMemo(
+    () => battles.filter((b) => b.source === 'demo').length,
+    [battles]
+  );
 
   const filteredBattles = useMemo(() => {
     const q = searchPlayer.trim().toLowerCase();
     return battles.filter((b) => {
+      if (hideDemo && b.source === 'demo') return false;
       if (filterLevelId && b.level_id !== filterLevelId) return false;
       if (filterBattleType && !b.battle_type.toLowerCase().includes(filterBattleType)) {
         return false;
@@ -70,7 +85,7 @@ export function BattleSidebar({
       }
       return true;
     });
-  }, [battles, searchPlayer, filterLevelId, filterBattleType]);
+  }, [battles, hideDemo, searchPlayer, filterLevelId, filterBattleType]);
 
   const activeMapForBulk = filterLevelId || overlayLevelId || uniqueLevels[0] || '';
   const selectedSet = useMemo(() => new Set(overlaySelectedIds), [overlaySelectedIds]);
@@ -119,6 +134,16 @@ export function BattleSidebar({
           </select>
         </div>
 
+        <label className="sidebar-toggle-row">
+          <input
+            type="checkbox"
+            checked={hideDemo}
+            onChange={(e) => setHideDemo(e.target.checked)}
+          />
+          <span>Скрыть DEMO</span>
+          {demoCount > 0 && <span className="count-muted">({demoCount})</span>}
+        </label>
+
         {mode === 'overlay' && (
           <div className="overlay-bulk-bar">
             <div className="overlay-bulk-info">
@@ -136,7 +161,11 @@ export function BattleSidebar({
                 </button>
               )}
               {overlaySelectedIds.length > 0 && (
-                <button type="button" className="btn-link btn-link-muted" onClick={onClearOverlaySelection}>
+                <button
+                  type="button"
+                  className="btn-link btn-link-muted"
+                  onClick={onClearOverlaySelection}
+                >
                   Сбросить
                 </button>
               )}
@@ -151,7 +180,8 @@ export function BattleSidebar({
         )}
         {!loading && filteredBattles.length === 0 && (
           <div className="sidebar-empty">
-            Бои не найдены. Нажмите «Импорт реплея», чтобы добавить реплеи или демо-набор.
+            Бои не найдены. Нажмите «Импорт реплея», чтобы добавить серверные или локальные
+            реплеи.
           </div>
         )}
 
@@ -164,6 +194,11 @@ export function BattleSidebar({
             overlaySelectedIds.length > 0 &&
             b.level_id !== overlayLevelId;
           const missing = b.telemetry_quality?.missing_chunks;
+          const isDemo = b.source === 'demo';
+          const isLocal = !b.is_server_replay && !isDemo;
+          const missionModeRu = formatMissionMode(b.mission_mode, b.mission_file);
+          const serverSid = extractServerSessionId(b.session_id);
+          const isDownloadingThis = downloadingServerId === b.session_id;
 
           return (
             <div
@@ -208,6 +243,8 @@ export function BattleSidebar({
                 </button>
               </div>
 
+              {missionModeRu && <div className="battle-card-mode">{missionModeRu}</div>}
+
               <div className="battle-card-meta">
                 <span>{formatDate(b.start_time)}</span>
                 <span>{formatTime(b.duration_sec)}</span>
@@ -215,11 +252,16 @@ export function BattleSidebar({
               </div>
 
               <div className="battle-card-badges">
-                {b.is_server_replay ? (
+                {isDemo ? (
+                  <span className="badge badge-demo">DEMO</span>
+                ) : b.is_server_replay ? (
                   <span className="badge badge-server">Серверный</span>
                 ) : (
-                  <span className="badge badge-client" title="В клиентских реплеях враги за пределами видимости скрыты">
-                    Клиентский — враги скрыты
+                  <span
+                    className="badge badge-local"
+                    title="В локальных клиентских реплеях враги за пределами зоны видимости не записываются сервером"
+                  >
+                    Локальный
                   </span>
                 )}
                 {b.telemetry_quality?.has_positions ? (
@@ -235,11 +277,14 @@ export function BattleSidebar({
                 )}
                 {b.telemetry_quality?.chunks_count > 0 && (
                   <span className="badge badge-neutral">
-                    Чанков: {b.telemetry_quality.chunks_count}
+                    Частей: {b.telemetry_quality.chunks_count}
                   </span>
                 )}
                 {missing && missing.length > 0 && (
-                  <span className="badge badge-warn" title={`Пропущенные чанки: ${missing.join(', ')}`}>
+                  <span
+                    className="badge badge-warn"
+                    title={`Пропущенные части: ${missing.join(', ')}`}
+                  >
                     Пропущено: {missing.length}
                   </span>
                 )}
@@ -247,7 +292,20 @@ export function BattleSidebar({
 
               <div className="battle-card-foot">
                 <span className="session-mono">{shortSessionId(b.session_id)}</span>
-                {b.source === 'demo' && <span className="demo-tag">DEMO</span>}
+                {isLocal && serverSid && (
+                  <button
+                    type="button"
+                    className="btn-card-server"
+                    disabled={Boolean(downloadingServerId)}
+                    title={`Скачать полный серверный реплей (${serverSid}) со всеми игроками`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDownloadServerReplay(b.session_id);
+                    }}
+                  >
+                    {isDownloadingThis ? 'Загрузка…' : 'Скачать серверный'}
+                  </button>
+                )}
               </div>
             </div>
           );
