@@ -26,3 +26,12 @@ frontend/.vite/
 Thumbs.db
 .vscode/
 .idea/
+
+# AI / Agent instructions & skills
+.agents/
+AGENTS.md
+.gemini/
+.claude/
+CLAUDE.md
+.cursor/
+.cursorrules
