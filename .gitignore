@@ -1,16 +1,25 @@
-# Runtime data & cached replays
+# Runtime data, replays, unpacked VROMFS, catalogs, maps, battles, index.json, and tools
 data/
 
-# Go binaries & build artifacts
+# Go binaries, test executables & build artifacts
 backend/bin/
 *.exe
 *.test
 *.out
 
-# Frontend
+# Replay binaries (never commit raw .wrpl files)
+*.wrpl
+
+# Frontend dependencies & build artifacts
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
+
+# Environment & logs
+.env
+.env.*
+*.log
 
 # OS / Editor
 .DS_Store

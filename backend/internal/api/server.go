@@ -26,13 +26,36 @@ import (
 )
 
 const (
-	APIVersion             = "0.1.0"
-	DefaultLocalReplaysDir = `E:\WarThunder\Replays`
-	maxLocalReplaysListed  = 60
-	wrplV2HeaderBytes      = 1234
+	APIVersion            = "0.1.0"
+	maxLocalReplaysListed = 200
+	wrplV2HeaderBytes     = 1234
 )
 
-// Server exposes the War Thunder Replay Analyzer REST API and optional SPA static assets.
+// detectDefaultLocalReplaysDir probes common War Thunder Replays folders across
+// Windows, Linux, and macOS, returning the first existing directory or "".
+func detectDefaultLocalReplaysDir() string {
+	candidates := []string{
+		`C:\Program Files (x86)\Steam\steamapps\common\War Thunder\Replays`,
+		`D:\SteamLibrary\steamapps\common\War Thunder\Replays`,
+		`E:\WarThunder\Replays`,
+		`C:\WarThunder\Replays`,
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "WarThunder", "Replays"),
+			filepath.Join(home, ".local", "share", "Steam", "steamapps", "common", "War Thunder", "Replays"),
+			filepath.Join(home, "Library", "Application Support", "Steam", "steamapps", "common", "War Thunder", "Replays"),
+		)
+	}
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			return cand
+		}
+	}
+	return ""
+}
+
+// Server exposes the WT Tactical REST API and optional SPA static assets.
 type Server struct {
 	Store     *store.Store
 	Maps      *maps.Manager
@@ -77,6 +100,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/import/demo", s.handleImportDemo)
 	mux.HandleFunc("GET /api/local-replays", s.handleListLocalReplays)
 	mux.HandleFunc("POST /api/import/local", s.handleImportLocal)
+	mux.HandleFunc("POST /api/import/local-batch", s.handleImportLocalBatch)
 
 	mux.HandleFunc("POST /api/overlay", s.handleOverlay)
 
@@ -149,6 +173,7 @@ func (s *Server) handleGetBattle(w http.ResponseWriter, r *http.Request) {
 	if s.Maps != nil {
 		s.Maps.EnrichBattle(rec)
 	}
+	backfillEventActorPositions(rec)
 	writeJSON(w, http.StatusOK, rec)
 }
 
@@ -362,23 +387,33 @@ func (s *Server) handleImportDemo(w http.ResponseWriter, r *http.Request) {
 
 // LocalReplayItem summarizes a local War Thunder .wrpl file discovered on disk.
 type LocalReplayItem struct {
-	FileName    string `json:"filename"`
-	Path        string `json:"path"`
-	SessionID   string `json:"session_id"`
-	LevelID     string `json:"level_id"`
-	MissionFile string `json:"mission_file"`
-	MissionMode string `json:"mission_mode"`
-	BattleType  string `json:"battle_type"`
-	IsServer    bool   `json:"is_server"`
-	StartTime   int64  `json:"start_time,omitempty"`
-	SizeBytes   int64  `json:"size_bytes"`
-	ModifiedAt  int64  `json:"modified_at"`
+	FileName        string `json:"filename"`
+	Path            string `json:"path"`
+	SessionID       string `json:"session_id"`
+	LevelID         string `json:"level_id"`
+	MissionFile     string `json:"mission_file"`
+	MissionMode     string `json:"mission_mode"`
+	BattleType      string `json:"battle_type"`
+	IsServer        bool   `json:"is_server"`
+	IsTank          bool   `json:"is_tank"`
+	AlreadyImported bool   `json:"already_imported"`
+	StartTime       int64  `json:"start_time,omitempty"`
+	SizeBytes       int64  `json:"size_bytes"`
+	ModifiedAt      int64  `json:"modified_at"`
 }
 
 func (s *Server) handleListLocalReplays(w http.ResponseWriter, r *http.Request) {
 	dir := strings.TrimSpace(r.URL.Query().Get("dir"))
 	if dir == "" {
-		dir = DefaultLocalReplaysDir
+		dir = detectDefaultLocalReplaysDir()
+	}
+	if dir == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dir":     "",
+			"replays": []LocalReplayItem{},
+			"error":   `Укажите путь к папке War Thunder\Replays`,
+		})
+		return
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -428,6 +463,13 @@ func (s *Server) handleListLocalReplays(w http.ResponseWriter, r *http.Request) 
 		candidates = candidates[:maxLocalReplaysListed]
 	}
 
+	existingSessions := make(map[string]bool)
+	for _, b := range s.Store.List(store.ListFilter{}) {
+		base := strings.TrimSuffix(b.SessionID, "_local")
+		existingSessions[b.SessionID] = true
+		existingSessions[base] = true
+	}
+
 	replays := make([]LocalReplayItem, 0, len(candidates))
 	for _, c := range candidates {
 		item := LocalReplayItem{
@@ -443,6 +485,8 @@ func (s *Server) handleListLocalReplays(w http.ResponseWriter, r *http.Request) 
 			item.MissionMode = hdrInfo.MissionMode
 			item.BattleType = hdrInfo.BattleType
 			item.IsServer = hdrInfo.IsServer
+			item.IsTank = isGroundMission(hdrInfo.MissionFile, hdrInfo.LevelID)
+			item.AlreadyImported = hdrInfo.SessionID != "" && existingSessions[hdrInfo.SessionID]
 			item.StartTime = hdrInfo.StartTime
 		}
 		replays = append(replays, item)
@@ -626,35 +670,200 @@ func (s *Server) handleImportLocal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func isGroundMission(missionFile, levelID string) bool {
+	m := strings.ToLower(strings.ReplaceAll(missionFile, "\\", "/"))
+	if strings.Contains(m, "/tanks/") || strings.Contains(m, "tank_") {
+		return true
+	}
+	if strings.Contains(m, "/planes/") || strings.Contains(m, "/ships/") || strings.Contains(m, "_bfd") {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(levelID), "avg_")
+}
+
+type importLocalBatchRequest struct {
+	Paths        []string `json:"paths,omitempty"`
+	Dir          string   `json:"dir,omitempty"`
+	LevelID      string   `json:"level_id,omitempty"`
+	BattleType   string   `json:"battle_type,omitempty"`
+	TanksOnly    bool     `json:"tanks_only,omitempty"`
+	SkipExisting bool     `json:"skip_existing,omitempty"`
+}
+
+func (s *Server) handleImportLocalBatch(w http.ResponseWriter, r *http.Request) {
+	var req importLocalBatchRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+
+	targetPaths := make([]string, 0, len(req.Paths))
+	if len(req.Paths) > 0 {
+		for _, p := range req.Paths {
+			p = strings.TrimSpace(p)
+			if p != "" && strings.EqualFold(filepath.Ext(p), ".wrpl") {
+				targetPaths = append(targetPaths, p)
+			}
+		}
+	} else {
+		dir := strings.TrimSpace(req.Dir)
+		if dir == "" {
+			dir = detectDefaultLocalReplaysDir()
+		}
+		if dir == "" {
+			writeError(w, http.StatusBadRequest, `dir is required (укажите путь к папке War Thunder\Replays)`)
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("read local replays dir: %v", err))
+			return
+		}
+		levelFilter := strings.ToLower(strings.TrimSpace(req.LevelID))
+		btFilter := strings.ToLower(strings.TrimSpace(req.BattleType))
+		for _, e := range entries {
+			if e.IsDir() || !strings.EqualFold(filepath.Ext(e.Name()), ".wrpl") {
+				continue
+			}
+			full := filepath.Join(dir, e.Name())
+			hdrInfo, ok := quickReadWRPLHeader(full)
+			if !ok {
+				continue
+			}
+			if levelFilter != "" && !strings.EqualFold(hdrInfo.LevelID, levelFilter) {
+				continue
+			}
+			if btFilter != "" && !strings.EqualFold(hdrInfo.BattleType, btFilter) {
+				continue
+			}
+			if req.TanksOnly && !isGroundMission(hdrInfo.MissionFile, hdrInfo.LevelID) {
+				continue
+			}
+			targetPaths = append(targetPaths, full)
+		}
+	}
+
+	existingSessions := make(map[string]bool)
+	if req.SkipExisting {
+		for _, b := range s.Store.List(store.ListFilter{}) {
+			existingSessions[b.SessionID] = true
+			existingSessions[strings.TrimSuffix(b.SessionID, "_local")] = true
+		}
+	}
+
+	imported := make([]model.BattleMeta, 0, len(targetPaths))
+	skipped := 0
+	var errs []string
+
+	for _, filePath := range targetPaths {
+		if req.SkipExisting {
+			if hdrInfo, ok := quickReadWRPLHeader(filePath); ok && hdrInfo.SessionID != "" && existingSessions[hdrInfo.SessionID] {
+				skipped++
+				continue
+			}
+		}
+		rec, err := parser.ParsePath(filePath)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(filePath), err))
+			continue
+		}
+		rec.Source = "client_local"
+		rec.IsServerReplay = false
+		if existing, gerr := s.Store.Get(rec.SessionID); gerr == nil && existing != nil && existing.IsServerReplay {
+			rec.SessionID = rec.SessionID + "_local"
+		}
+		if s.Maps != nil {
+			s.Maps.EnrichBattle(rec)
+		}
+		if err := s.Store.Save(rec); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: save: %v", filepath.Base(filePath), err))
+			continue
+		}
+		imported = append(imported, rec.ToMeta())
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"imported": imported,
+		"skipped":  skipped,
+		"errors":   errs,
+	})
+}
+
 // OverlayRequest configures a multi-battle world-meter overlay & heatmap query.
 type OverlayRequest struct {
 	LevelID     string   `json:"level_id"`
 	SessionIDs  []string `json:"session_ids"`
 	PlayerName  string   `json:"player_name"`
 	TeamFilter  int      `json:"team_filter"` // 0 = all, 1 = team 1, 2 = team 2
+	MissionMode string   `json:"mission_mode,omitempty"` // "" | "dom" | "conq" | "bttl" | "bto" | "other"
+	Vehicles    []string `json:"vehicles,omitempty"`     // match battles where target player used ANY of these vehicle IDs
 	TMin        *float64 `json:"t_min"`
 	TMax        *float64 `json:"t_max"`
 	HeatmapGrid int      `json:"heatmap_grid"`
 }
 
 type OverlayPlayerTrack struct {
-	SessionID   string             `json:"session_id"`
-	StartTime   int64              `json:"start_time"`
-	MissionFile string             `json:"mission_file"`
-	Team        int                `json:"team"`
-	PlayerName  string             `json:"player_name"`
-	Points      []model.TrackPoint `json:"points"`
+	SessionID      string             `json:"session_id"`
+	StartTime      int64              `json:"start_time"`
+	DurationSec    float64            `json:"duration_sec"`
+	MissionFile    string             `json:"mission_file"`
+	MissionMode    string             `json:"mission_mode,omitempty"`
+	Source         string             `json:"source,omitempty"`
+	IsServerReplay bool               `json:"is_server_replay"`
+	Result         string             `json:"result,omitempty"`
+	Team           int                `json:"team"`
+	PlayerUID      string             `json:"player_uid,omitempty"`
+	PlayerName     string             `json:"player_name"`
+	RealName       string             `json:"real_name,omitempty"`
+	Kills          int                `json:"kills"`
+	GroundKills    int                `json:"ground_kills,omitempty"`
+	AirKills       int                `json:"air_kills,omitempty"`
+	NavalKills     int                `json:"naval_kills,omitempty"`
+	Deaths         int                `json:"deaths"`
+	Assists        int                `json:"assists"`
+	Captures       int                `json:"captures"`
+	Score          int                `json:"score,omitempty"`
+	Vehicles       []string           `json:"vehicles,omitempty"`
+	VehicleClasses []string           `json:"vehicle_classes,omitempty"`
+	Points         []model.TrackPoint `json:"points"`
 }
 
 type OverlayEvent struct {
-	SessionID  string  `json:"session_id"`
-	T          float32 `json:"t"`
-	Type       string  `json:"type"`
-	ActorName  string  `json:"actor_name,omitempty"`
-	TargetName string  `json:"target_name,omitempty"`
-	X          float32 `json:"x"`
-	Z          float32 `json:"z"`
-	Weapon     string  `json:"weapon,omitempty"`
+	SessionID      string  `json:"session_id"`
+	T              float32 `json:"t"`
+	Type           string  `json:"type"`
+	ActorUID       string  `json:"actor_uid,omitempty"`
+	ActorName      string  `json:"actor_name,omitempty"`
+	TargetUID      string  `json:"target_uid,omitempty"`
+	TargetName     string  `json:"target_name,omitempty"`
+	IsTargetActor  bool    `json:"is_target_actor,omitempty"`
+	IsTargetVictim bool    `json:"is_target_victim,omitempty"`
+	X              float32 `json:"x"`
+	Y              float32 `json:"y,omitempty"`
+	Z              float32 `json:"z"`
+	ActorX         float32 `json:"actor_x,omitempty"`
+	ActorY         float32 `json:"actor_y,omitempty"`
+	ActorZ         float32 `json:"actor_z,omitempty"`
+	HasActorPos    bool    `json:"has_actor_pos,omitempty"`
+	LaunchT        float32 `json:"launch_t,omitempty"`
+	IsAirWeapon    bool    `json:"is_air_weapon,omitempty"`
+	Weapon         string  `json:"weapon,omitempty"`
+	ProjectileID   string  `json:"projectile_id,omitempty"`
+	Text           string  `json:"text,omitempty"`
+}
+
+type OverlayProjectileTrack struct {
+	SessionID     string                  `json:"session_id"`
+	ID            string                  `json:"id"`
+	Kind          string                  `json:"kind"`
+	OwnerUID      string                  `json:"owner_uid,omitempty"`
+	OwnerName     string                  `json:"owner_name,omitempty"`
+	Team          int                     `json:"team,omitempty"`
+	Weapon        string                  `json:"weapon,omitempty"`
+	IsTargetOwner bool                    `json:"is_target_owner,omitempty"`
+	LaunchT       float32                 `json:"launch_t"`
+	EndT          float32                 `json:"end_t"`
+	Points        []model.ProjectilePoint `json:"points"`
 }
 
 type OverlayHeatmap struct {
@@ -669,18 +878,23 @@ type OverlayHeatmap struct {
 }
 
 type OverlayResponse struct {
-	LevelID      string               `json:"level_id"`
-	BattleCount  int                  `json:"battle_count"`
-	Bounds       model.MapBounds      `json:"bounds"`
-	AirBounds    *model.MapBounds     `json:"air_bounds,omitempty"`
-	Zones        []model.MapZone      `json:"zones"`
-	BattleAreas  [][][2]float64       `json:"battle_areas,omitempty"`
-	ExcludeAreas [][][2]float64       `json:"exclude_areas,omitempty"`
-	Airfields    []model.Airfield     `json:"airfields,omitempty"`
-	Helipads     []model.Helipad      `json:"helipads,omitempty"`
-	PlayerTracks []OverlayPlayerTrack `json:"player_tracks"`
-	Events       []OverlayEvent       `json:"events"`
-	Heatmap      OverlayHeatmap       `json:"heatmap"`
+	LevelID               string                   `json:"level_id"`
+	BattleCount           int                      `json:"battle_count"`
+	MaxDurationSec        float64                  `json:"max_duration_sec"`
+	ResolvedPlayerUID     string                   `json:"resolved_player_uid,omitempty"`
+	AvailableMissionModes []string                 `json:"available_mission_modes,omitempty"`
+	AvailableVehicles     []string                 `json:"available_vehicles,omitempty"`
+	Bounds                model.MapBounds          `json:"bounds"`
+	AirBounds             *model.MapBounds         `json:"air_bounds,omitempty"`
+	Zones                 []model.MapZone          `json:"zones"`
+	BattleAreas           [][][2]float64           `json:"battle_areas,omitempty"`
+	ExcludeAreas          [][][2]float64           `json:"exclude_areas,omitempty"`
+	Airfields             []model.Airfield         `json:"airfields,omitempty"`
+	Helipads              []model.Helipad          `json:"helipads,omitempty"`
+	PlayerTracks          []OverlayPlayerTrack     `json:"player_tracks"`
+	Events                []OverlayEvent           `json:"events"`
+	Projectiles           []OverlayProjectileTrack `json:"projectiles,omitempty"`
+	Heatmap               OverlayHeatmap           `json:"heatmap"`
 }
 
 func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
@@ -739,9 +953,10 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		target *model.PlayerSummary
 	}
 
-	matched := make([]matchedBattle, 0, len(sessionIDs))
 	playerQuery := strings.TrimSpace(req.PlayerName)
 
+	// Load candidate battles first so we can resolve a canonical UID across anonymized matches.
+	loaded := make([]*model.BattleRecord, 0, len(sessionIDs))
 	for _, sid := range sessionIDs {
 		rec, err := s.Store.Get(sid)
 		if err != nil {
@@ -750,10 +965,29 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(rec.LevelID, levelID) {
 			continue
 		}
+		loaded = append(loaded, rec)
+	}
 
+	resolvedUID := s.resolveTargetPlayerUID(playerQuery, loaded)
+	matched := make([]matchedBattle, 0, len(loaded))
+
+	reqMissionMode := strings.ToLower(strings.TrimSpace(req.MissionMode))
+	vehicleFilter := make(map[string]bool, len(req.Vehicles))
+	for _, v := range req.Vehicles {
+		nv := strings.ToLower(strings.TrimSpace(v))
+		if nv != "" {
+			vehicleFilter[nv] = true
+		}
+	}
+
+	availableModeSet := make(map[string]bool, 8)
+	vehicleFreq := make(map[string]int, 16)
+
+	for _, rec := range loaded {
+		backfillEventActorPositions(rec)
 		var targetPlayer *model.PlayerSummary
-		if playerQuery != "" {
-			targetPlayer = findTargetPlayer(rec.Players, playerQuery)
+		if playerQuery != "" || resolvedUID != "" {
+			targetPlayer = findTargetPlayer(rec.Players, playerQuery, resolvedUID)
 		}
 
 		if req.TeamFilter == 1 || req.TeamFilter == 2 {
@@ -762,8 +996,35 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		mode := effectiveMissionMode(rec)
+		if mode != "" {
+			availableModeSet[mode] = true
+		}
+		if targetPlayer != nil {
+			seenVeh := make(map[string]bool, len(targetPlayer.Vehicles))
+			for _, v := range targetPlayer.Vehicles {
+				nv := strings.ToLower(strings.TrimSpace(v))
+				if nv != "" && !seenVeh[nv] {
+					seenVeh[nv] = true
+					vehicleFreq[nv]++
+				}
+			}
+		}
+
+		if reqMissionMode != "" && !strings.EqualFold(mode, reqMissionMode) {
+			continue
+		}
+		if len(vehicleFilter) > 0 {
+			if targetPlayer == nil || !playerHasAnyVehicle(targetPlayer, vehicleFilter) {
+				continue
+			}
+		}
+
 		matched = append(matched, matchedBattle{rec: rec, target: targetPlayer})
 	}
+
+	availableMissionModes := sortMissionModes(availableModeSet)
+	availableVehicles := sortVehiclesByFrequency(vehicleFreq)
 
 	// Sort matched battles newest StartTime first for predictable track ordering
 	sort.Slice(matched, func(i, j int) bool {
@@ -812,9 +1073,14 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 
 	playerTracks := make([]OverlayPlayerTrack, 0, len(matched))
 	events := make([]OverlayEvent, 0)
+	projectiles := make([]OverlayProjectileTrack, 0)
+	maxDurationSec := 0.0
 
 	for _, mb := range matched {
 		rec := mb.rec
+		if rec.DurationSec > maxDurationSec {
+			maxDurationSec = rec.DurationSec
+		}
 
 		// Index players by UID
 		playersByUID := make(map[string]model.PlayerSummary, len(rec.Players))
@@ -831,41 +1097,141 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 
 		// Target player track within [tMin, tMax]
 		if mb.target != nil {
-			if rawPts, ok := rec.Tracks[targetUID]; ok {
-				pts := make([]model.TrackPoint, 0, len(rawPts))
-				for _, pt := range rawPts {
-					ft := float64(pt.T)
-					if ft >= tMin && ft <= tMax {
-						pts = append(pts, pt)
-					}
+			rawPts := rec.Tracks[targetUID]
+			pts := make([]model.TrackPoint, 0, len(rawPts))
+			for _, pt := range rawPts {
+				ft := float64(pt.T)
+				if ft >= tMin && ft <= tMax {
+					pts = append(pts, pt)
 				}
-				playerTracks = append(playerTracks, OverlayPlayerTrack{
-					SessionID:   rec.SessionID,
-					StartTime:   rec.StartTime,
-					MissionFile: rec.MissionFile,
-					Team:        mb.target.Team,
-					PlayerName:  mb.target.Name,
-					Points:      pts,
-				})
 			}
+			if len(pts) > 0 {
+				if lastT := float64(pts[len(pts)-1].T); lastT > maxDurationSec {
+					maxDurationSec = lastT
+				}
+			}
+			// Always include the battle track entry (even if 0 track points in window) so stats stay visible
+			displayName := mb.target.Name
+			if mb.target.RealName != "" {
+				displayName = mb.target.RealName
+			}
+			playerTracks = append(playerTracks, OverlayPlayerTrack{
+				SessionID:      rec.SessionID,
+				StartTime:      rec.StartTime,
+				DurationSec:    rec.DurationSec,
+				MissionFile:    rec.MissionFile,
+				MissionMode:    effectiveMissionMode(rec),
+				Source:         rec.Source,
+				IsServerReplay: rec.IsServerReplay,
+				Result:         rec.Result,
+				Team:           mb.target.Team,
+				PlayerUID:      mb.target.UID,
+				PlayerName:     displayName,
+				RealName:       mb.target.RealName,
+				Kills:          mb.target.Kills,
+				GroundKills:    mb.target.GroundKills,
+				AirKills:       mb.target.AirKills,
+				NavalKills:     mb.target.NavalKills,
+				Deaths:         mb.target.Deaths,
+				Assists:        mb.target.Assists,
+				Captures:       mb.target.Captures,
+				Score:          mb.target.Score,
+				Vehicles:       mb.target.Vehicles,
+				VehicleClasses: mb.target.VehicleClasses,
+				Points:         pts,
+			})
 		}
 
-		// Battle events within [tMin, tMax]
+		// Battle events within [tMin, tMax] + deduplicated kill count fallback for legacy stored battles
+		type evKillKey struct {
+			actor  string
+			target string
+		}
+		lastKillT := make(map[evKillKey]float32)
+		targetEventKills := 0
+
 		for _, ev := range rec.Events {
+			isActor := targetUID != "" && (ev.ActorUID == targetUID ||
+				(ev.ActorUID == "" && mb.target != nil && strings.EqualFold(ev.ActorName, mb.target.Name)))
+			isVictim := targetUID != "" && (ev.TargetUID == targetUID ||
+				(ev.TargetUID == "" && mb.target != nil && strings.EqualFold(ev.Target, mb.target.Name)))
+			if ev.Type == "kill" && isActor && !isVictim {
+				dk := evKillKey{actor: ev.ActorUID, target: ev.TargetUID}
+				if prevT, ok := lastKillT[dk]; !ok || math.Abs(float64(ev.T-prevT)) > 1.5 {
+					lastKillT[dk] = ev.T
+					targetEventKills++
+				}
+			}
+
 			ft := float64(ev.T)
 			if ft < tMin || ft > tMax {
 				continue
 			}
+			actorName := ev.ActorName
+			if isActor && mb.target != nil && mb.target.RealName != "" {
+				actorName = mb.target.RealName
+			}
+			targetName := ev.Target
+			if isVictim && mb.target != nil && mb.target.RealName != "" {
+				targetName = mb.target.RealName
+			}
 			events = append(events, OverlayEvent{
-				SessionID:  rec.SessionID,
-				T:          ev.T,
-				Type:       ev.Type,
-				ActorName:  ev.ActorName,
-				TargetName: ev.Target,
-				X:          ev.X,
-				Z:          ev.Z,
-				Weapon:     ev.Weapon,
+				SessionID:      rec.SessionID,
+				T:              ev.T,
+				Type:           ev.Type,
+				ActorUID:       ev.ActorUID,
+				ActorName:      actorName,
+				TargetUID:      ev.TargetUID,
+				TargetName:     targetName,
+				IsTargetActor:  isActor,
+				IsTargetVictim: isVictim,
+				X:              ev.X,
+				Y:              ev.Y,
+				Z:              ev.Z,
+				ActorX:         ev.ActorX,
+				ActorY:         ev.ActorY,
+				ActorZ:         ev.ActorZ,
+				HasActorPos:    ev.HasActorPos,
+				LaunchT:        ev.LaunchT,
+				IsAirWeapon:    ev.IsAirWeapon,
+				Weapon:         ev.Weapon,
+				ProjectileID:   ev.ProjectileID,
+				Text:           ev.Text,
 			})
+		}
+
+		for _, p := range rec.Projectiles {
+			if float64(p.EndT) < tMin || float64(p.LaunchT) > tMax || len(p.Points) == 0 {
+				continue
+			}
+			isTargetOwner := targetUID != "" && p.OwnerUID == targetUID
+			ownerName := p.OwnerName
+			if isTargetOwner && mb.target != nil && mb.target.RealName != "" {
+				ownerName = mb.target.RealName
+			}
+			pts := append([]model.ProjectilePoint(nil), p.Points...)
+			projectiles = append(projectiles, OverlayProjectileTrack{
+				SessionID:     rec.SessionID,
+				ID:            p.ID,
+				Kind:          p.Kind,
+				OwnerUID:      p.OwnerUID,
+				OwnerName:     ownerName,
+				Team:          p.Team,
+				Weapon:        p.Weapon,
+				IsTargetOwner: isTargetOwner,
+				LaunchT:       p.LaunchT,
+				EndT:          p.EndT,
+				Points:        pts,
+			})
+		}
+
+		// Legacy battles stored before the groundKills+airKills parser fix had groundKills=0 and airKills=0;
+		// backfill their kill total from deduplicated kill-stream events so multi-battle stats stay accurate.
+		if mb.target != nil && len(playerTracks) > 0 && playerTracks[len(playerTracks)-1].SessionID == rec.SessionID {
+			last := &playerTracks[len(playerTracks)-1]
+			if last.GroundKills == 0 && last.AirKills == 0 && targetEventKills > last.Kills {
+				last.Kills = targetEventKills
+			}
 		}
 
 		// Accumulate heatmap strictly in world meters -> row-major grid
@@ -943,18 +1309,33 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		return events[i].SessionID < events[j].SessionID
 	})
 
+	sort.Slice(projectiles, func(i, j int) bool {
+		if projectiles[i].LaunchT != projectiles[j].LaunchT {
+			return projectiles[i].LaunchT < projectiles[j].LaunchT
+		}
+		if projectiles[i].SessionID != projectiles[j].SessionID {
+			return projectiles[i].SessionID < projectiles[j].SessionID
+		}
+		return projectiles[i].ID < projectiles[j].ID
+	})
+
 	resp := OverlayResponse{
-		LevelID:      levelID,
-		BattleCount:  len(matched),
-		Bounds:       bounds,
-		AirBounds:    mapMeta.AirBounds,
-		Zones:        zones,
-		BattleAreas:  mapMeta.BattleAreas,
-		ExcludeAreas: mapMeta.ExcludeAreas,
-		Airfields:    mapMeta.Airfields,
-		Helipads:     mapMeta.Helipads,
-		PlayerTracks: playerTracks,
-		Events:       events,
+		LevelID:               levelID,
+		BattleCount:           len(matched),
+		MaxDurationSec:        maxDurationSec,
+		ResolvedPlayerUID:     resolvedUID,
+		AvailableMissionModes: availableMissionModes,
+		AvailableVehicles:     availableVehicles,
+		Bounds:                bounds,
+		AirBounds:             mapMeta.AirBounds,
+		Zones:                 zones,
+		BattleAreas:           mapMeta.BattleAreas,
+		ExcludeAreas:          mapMeta.ExcludeAreas,
+		Airfields:             mapMeta.Airfields,
+		Helipads:              mapMeta.Helipads,
+		PlayerTracks:          playerTracks,
+		Events:                events,
+		Projectiles:           projectiles,
 		Heatmap: OverlayHeatmap{
 			GridSize:   gridSize,
 			Bounds:     bounds,
@@ -969,24 +1350,179 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func findTargetPlayer(players []model.PlayerSummary, query string) *model.PlayerSummary {
+// resolveTargetPlayerUID resolves a player query (nick or UID) to a canonical account UID
+// so battles where War Thunder nickname anonymization was active still match the same player.
+func (s *Server) resolveTargetPlayerUID(query string, loaded []*model.BattleRecord) string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		return ""
+	}
+	// 1. Direct match in loaded battles (exact UID / RealName / Name, then AuthorName)
+	for _, rec := range loaded {
+		if rec.AuthorUID != "" && strings.EqualFold(rec.AuthorName, q) {
+			return rec.AuthorUID
+		}
+		for _, p := range rec.Players {
+			if strings.EqualFold(p.UID, q) || strings.EqualFold(p.RealName, q) || strings.EqualFold(p.Name, q) {
+				if p.UID != "" {
+					return p.UID
+				}
+			}
+		}
+	}
+	// 2. Fast index scan across all stored battles for AuthorName -> AuthorUID
+	for _, meta := range s.Store.List(store.ListFilter{}) {
+		if meta.AuthorUID != "" && (strings.EqualFold(meta.AuthorName, q) || strings.EqualFold(meta.AuthorUID, q)) {
+			return meta.AuthorUID
+		}
+	}
+	// 3. Fallback: scan stored battles matching PlayerName for exact match -> UID
+	for _, meta := range s.Store.List(store.ListFilter{Player: query}) {
+		if meta.AuthorUID != "" && strings.Contains(strings.ToLower(meta.AuthorName), q) {
+			return meta.AuthorUID
+		}
+		rec, err := s.Store.Get(meta.SessionID)
+		if err != nil {
+			continue
+		}
+		for _, p := range rec.Players {
+			if strings.EqualFold(p.RealName, q) || strings.EqualFold(p.Name, q) {
+				if p.UID != "" {
+					return p.UID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func findTargetPlayer(players []model.PlayerSummary, query string, resolvedUID string) *model.PlayerSummary {
+	if resolvedUID != "" {
+		for i := range players {
+			if players[i].UID == resolvedUID {
+				p := players[i]
+				return &p
+			}
+		}
+	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
 		return nil
 	}
 	for i := range players {
-		if strings.EqualFold(players[i].Name, q) {
+		if strings.EqualFold(players[i].RealName, q) || strings.EqualFold(players[i].Name, q) || strings.EqualFold(players[i].UID, q) {
 			p := players[i]
 			return &p
 		}
 	}
 	for i := range players {
-		if strings.Contains(strings.ToLower(players[i].Name), q) {
+		if (players[i].RealName != "" && strings.Contains(strings.ToLower(players[i].RealName), q)) ||
+			strings.Contains(strings.ToLower(players[i].Name), q) {
 			p := players[i]
 			return &p
 		}
 	}
 	return nil
+}
+
+func effectiveMissionMode(rec *model.BattleRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if m := strings.ToLower(strings.TrimSpace(rec.MissionMode)); m != "" {
+		return m
+	}
+	return inferHeaderMissionMode(rec.MissionFile, rec.BattleType)
+}
+
+func playerHasAnyVehicle(p *model.PlayerSummary, filter map[string]bool) bool {
+	if p == nil || len(filter) == 0 {
+		return false
+	}
+	for _, v := range p.Vehicles {
+		if filter[strings.ToLower(strings.TrimSpace(v))] {
+			return true
+		}
+	}
+	return false
+}
+
+func sortMissionModes(modeSet map[string]bool) []string {
+	if len(modeSet) == 0 {
+		return nil
+	}
+	order := []string{"dom", "conq", "bttl", "bto", "other"}
+	out := make([]string, 0, len(modeSet))
+	seen := make(map[string]bool, len(modeSet))
+	for _, m := range order {
+		if modeSet[m] {
+			out = append(out, m)
+			seen[m] = true
+		}
+	}
+	var extras []string
+	for m := range modeSet {
+		if !seen[m] {
+			extras = append(extras, m)
+		}
+	}
+	sort.Strings(extras)
+	return append(out, extras...)
+}
+
+func sortVehiclesByFrequency(freq map[string]int) []string {
+	if len(freq) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(freq))
+	for v := range freq {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if freq[out[i]] != freq[out[j]] {
+			return freq[out[i]] > freq[out[j]]
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// backfillEventActorPositions populates missing actor shot/launch coordinates on
+// legacy BattleRecord files saved before actor coordinate extraction existed.
+func backfillEventActorPositions(rec *model.BattleRecord) {
+	if rec == nil || len(rec.Events) == 0 || len(rec.Tracks) == 0 {
+		return
+	}
+	playersByUID := make(map[string]model.PlayerSummary, len(rec.Players))
+	for _, p := range rec.Players {
+		playersByUID[p.UID] = p
+	}
+	for i := range rec.Events {
+		ev := &rec.Events[i]
+		if ev.Type != "kill" || ev.HasActorPos || ev.ActorUID == "" || ev.ActorUID == ev.TargetUID {
+			continue
+		}
+		ax, ay, az, vc, ok := parser.SampleTrackState(rec.Tracks[ev.ActorUID], ev.T)
+		if !ok {
+			continue
+		}
+		dx := float64(ax - ev.X)
+		dz := float64(az - ev.Z)
+		if dx*dx+dz*dz <= 25.0 { // <= 5m: likely zero-length or fallback position
+			continue
+		}
+		if vc == "" {
+			if ps, exists := playersByUID[ev.ActorUID]; exists {
+				vc = ps.VehicleClass
+			}
+		}
+		ev.ActorX = ax
+		ev.ActorY = ay
+		ev.ActorZ = az
+		ev.HasActorPos = true
+		ev.LaunchT = ev.T
+		ev.IsAirWeapon = parser.IsAirClass(vc) || parser.IsAirOrdnanceWeapon(ev.Weapon)
+	}
 }
 
 func (s *Server) handleListMaps(w http.ResponseWriter, _ *http.Request) {

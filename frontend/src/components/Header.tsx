@@ -30,7 +30,7 @@ export function Header({
           </svg>
         </div>
         <div className="brand-text">
-          <span className="brand-title">WT Replay Analyzer</span>
+          <span className="brand-title">WT Tactical</span>
           <span className="brand-sub">Тактический анализ боёв</span>
         </div>
       </div>

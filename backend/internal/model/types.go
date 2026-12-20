@@ -16,6 +16,9 @@ type BattleRecord struct {
 	BattleType       string                  `json:"battle_type"`  // "arcade" | "realistic" | "simulator"
 	Environment      string                  `json:"environment,omitempty"`
 	Visibility       string                  `json:"visibility,omitempty"`
+	Result           string                  `json:"result,omitempty"` // "win" | "loss" | ""
+	AuthorUID        string                  `json:"author_uid,omitempty"`
+	AuthorName       string                  `json:"author_name,omitempty"`
 	StartTime        int64                   `json:"start_time"` // Unix seconds
 	DurationSec      float64                 `json:"duration_sec"`
 	Bounds           MapBounds               `json:"bounds"`
@@ -29,6 +32,7 @@ type BattleRecord struct {
 	Players          []PlayerSummary         `json:"players"`
 	Tracks           map[string][]TrackPoint `json:"tracks"` // keyed by player uid
 	Events           []BattleEvent           `json:"events"`
+	Projectiles      []ProjectileTrack       `json:"projectiles,omitempty"`
 	TelemetryQuality TelemetryQuality        `json:"telemetry_quality"`
 }
 
@@ -42,10 +46,14 @@ type BattleMeta struct {
 	MissionFile      string           `json:"mission_file"`
 	MissionMode      string           `json:"mission_mode,omitempty"`
 	BattleType       string           `json:"battle_type"`
+	Result           string           `json:"result,omitempty"`
+	AuthorUID        string           `json:"author_uid,omitempty"`
+	AuthorName       string           `json:"author_name,omitempty"`
 	StartTime        int64            `json:"start_time"`
 	DurationSec      float64          `json:"duration_sec"`
 	PlayerCount      int              `json:"player_count"`
 	PlayerNames      []string         `json:"player_names"`
+	PlayerUIDs       []string         `json:"player_uids,omitempty"`
 	TelemetryQuality TelemetryQuality `json:"telemetry_quality"`
 }
 
@@ -93,15 +101,20 @@ type ZoneStateChange struct {
 type PlayerSummary struct {
 	UID            string   `json:"uid"`
 	Name           string   `json:"name"`
-	Team           int      `json:"team"` // 1 or 2
+	RealName       string   `json:"real_name,omitempty"` // Unmasked nick when streamer/anonymized mode is active
+	Team           int      `json:"team"`                // 1 or 2
 	SquadID        int      `json:"squad_id,omitempty"`
 	Vehicles       []string `json:"vehicles"`
 	VehicleClass   string   `json:"vehicle_class,omitempty"`   // primary class: light_tank|medium_tank|heavy_tank|spg|spaa|fighter|attacker|bomber|helicopter|ship
 	VehicleClasses []string `json:"vehicle_classes,omitempty"` // per-vehicle classes matching Vehicles slice
 	Kills          int      `json:"kills"`
+	GroundKills    int      `json:"ground_kills,omitempty"`
+	AirKills       int      `json:"air_kills,omitempty"`
+	NavalKills     int      `json:"naval_kills,omitempty"`
 	Deaths         int      `json:"deaths"`
 	Assists        int      `json:"assists"`
 	Captures       int      `json:"captures"`
+	Score          int      `json:"score,omitempty"`
 }
 
 type TrackPoint struct {
@@ -117,22 +130,50 @@ type TrackPoint struct {
 }
 
 type BattleEvent struct {
-	T         float32 `json:"t"`
-	Type      string  `json:"type"` // "kill" | "death" | "capture" | "spawn" | "chat"
-	ActorUID  string  `json:"actor_uid,omitempty"`
-	ActorName string  `json:"actor_name,omitempty"`
-	TargetUID string  `json:"target_uid,omitempty"`
-	Target    string  `json:"target_name,omitempty"`
-	X         float32 `json:"x"`
-	Z         float32 `json:"z"`
-	Weapon    string  `json:"weapon,omitempty"`
-	Text      string  `json:"text,omitempty"`
+	T           float32 `json:"t"`
+	Type        string  `json:"type"` // "kill" | "death" | "capture" | "spawn" | "chat"
+	ActorUID    string  `json:"actor_uid,omitempty"`
+	ActorName   string  `json:"actor_name,omitempty"`
+	TargetUID   string  `json:"target_uid,omitempty"`
+	Target      string  `json:"target_name,omitempty"`
+	X           float32 `json:"x"`
+	Y           float32 `json:"y,omitempty"`
+	Z           float32 `json:"z"`
+	ActorX      float32 `json:"actor_x,omitempty"`
+	ActorY      float32 `json:"actor_y,omitempty"`
+	ActorZ      float32 `json:"actor_z,omitempty"`
+	HasActorPos bool    `json:"has_actor_pos,omitempty"`
+	LaunchT      float32 `json:"launch_t,omitempty"`
+	IsAirWeapon  bool    `json:"is_air_weapon,omitempty"`
+	Weapon       string  `json:"weapon,omitempty"`
+	ProjectileID string  `json:"projectile_id,omitempty"`
+	Text         string  `json:"text,omitempty"`
+}
+
+type ProjectilePoint struct {
+	T float32 `json:"t"`
+	X float32 `json:"x"`
+	Y float32 `json:"y"`
+	Z float32 `json:"z"`
+}
+
+type ProjectileTrack struct {
+	ID        string            `json:"id"`
+	Kind      string            `json:"kind"` // "bomb" | "sam_atgm" | "missile"
+	OwnerUID  string            `json:"owner_uid,omitempty"`
+	OwnerName string            `json:"owner_name,omitempty"`
+	Team      int               `json:"team,omitempty"`
+	Weapon    string            `json:"weapon,omitempty"`
+	LaunchT   float32           `json:"launch_t"`
+	EndT      float32           `json:"end_t"`
+	Points    []ProjectilePoint `json:"points"`
 }
 
 type TelemetryQuality struct {
-	HasPositions  bool     `json:"has_positions"`
-	HasLookAngles bool     `json:"has_look_angles"`
-	HasEvents     bool     `json:"has_events"`
+	HasPositions   bool     `json:"has_positions"`
+	HasLookAngles  bool     `json:"has_look_angles"`
+	HasEvents      bool     `json:"has_events"`
+	HasProjectiles bool     `json:"has_projectiles,omitempty"`
 	ChunksCount   int      `json:"chunks_count"`
 	MissingChunks []int    `json:"missing_chunks,omitempty"`
 	ParserEngine  string   `json:"parser_engine"` // "native_v1" | "wrpl_v3_full" | "demo"
@@ -143,9 +184,27 @@ type TelemetryQuality struct {
 
 // ToMeta creates a lightweight catalog entry from a full BattleRecord.
 func (b *BattleRecord) ToMeta() BattleMeta {
-	names := make([]string, 0, len(b.Players))
+	names := make([]string, 0, len(b.Players)+1)
+	uids := make([]string, 0, len(b.Players))
+	seenName := make(map[string]bool, len(b.Players)+1)
+	addName := func(n string) {
+		if n == "" || seenName[n] {
+			return
+		}
+		seenName[n] = true
+		names = append(names, n)
+	}
 	for _, p := range b.Players {
-		names = append(names, p.Name)
+		addName(p.Name)
+		if p.RealName != "" {
+			addName(p.RealName)
+		}
+		if p.UID != "" {
+			uids = append(uids, p.UID)
+		}
+	}
+	if b.AuthorName != "" {
+		addName(b.AuthorName)
 	}
 	return BattleMeta{
 		SessionID:        b.SessionID,
@@ -155,10 +214,14 @@ func (b *BattleRecord) ToMeta() BattleMeta {
 		MissionFile:      b.MissionFile,
 		MissionMode:      b.MissionMode,
 		BattleType:       b.BattleType,
+		Result:           b.Result,
+		AuthorUID:        b.AuthorUID,
+		AuthorName:       b.AuthorName,
 		StartTime:        b.StartTime,
 		DurationSec:      b.DurationSec,
 		PlayerCount:      len(b.Players),
 		PlayerNames:      names,
+		PlayerUIDs:       uids,
 		TelemetryQuality: b.TelemetryQuality,
 	}
 }

@@ -3,6 +3,8 @@ import type {
   BattleRecord,
   ImportDemoResponse,
   ImportFilesResponse,
+  ImportLocalBatchRequest,
+  ImportLocalBatchResponse,
   ImportLocalResponse,
   ImportUrlResponse,
   ListBattlesResponse,
@@ -104,6 +106,17 @@ export async function importLocalReplay(path: string): Promise<ImportLocalRespon
     body: JSON.stringify({ path }),
   });
   return parseJsonOrThrow<ImportLocalResponse>(res);
+}
+
+export async function importLocalBatch(
+  req: ImportLocalBatchRequest
+): Promise<ImportLocalBatchResponse> {
+  const res = await fetch('/api/import/local-batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  return parseJsonOrThrow<ImportLocalBatchResponse>(res);
 }
 
 export async function fetchOverlay(req: OverlayRequest): Promise<OverlayResponse> {

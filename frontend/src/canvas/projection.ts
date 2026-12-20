@@ -148,12 +148,24 @@ export function resolveCanvasBounds(params: {
       ? params.overlay?.helipads ?? params.mapMeta?.helipads
       : params.battle?.helipads ?? params.mapMeta?.helipads;
 
+  let tracks: Record<string, TrackPoint[]> | undefined;
+  if (params.mode === 'single') {
+    tracks = params.battle?.tracks;
+  } else if (!isValidBounds(explicitAir) && params.overlay?.player_tracks?.length) {
+    tracks = {};
+    for (const tr of params.overlay.player_tracks) {
+      if (tr.points?.length) {
+        tracks[tr.session_id] = tr.points;
+      }
+    }
+  }
+
   const airBounds = computeAirBounds({
     tankBounds,
     explicitAirBounds: explicitAir,
     airfields,
     helipads,
-    tracks: params.mode === 'single' ? params.battle?.tracks : undefined,
+    tracks,
   });
 
   const activeBounds = params.mapScale === 'air' ? airBounds : tankBounds;

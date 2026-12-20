@@ -73,8 +73,12 @@ export function getWreckColor(isTarget: boolean, isAlly: boolean): string {
  *  - heavy_tank  : bold horizontal bar + two bottom track blocks + central turret block on top
  *  - spg (TD)    : low hull base with angled casemate/barrel pointing up-right
  *  - spaa        : low hull base with two tall parallel vertical AA barrels pointing straight up
- *  - fighter / attacker / bomber / helicopter : crisp WT air silhouettes rotated to hullYaw
+ *  - fighter     : upright 1:1 square diamond (◆)
+ *  - attacker    : upright wide horizontal diamond
+ *  - bomber      : upright 5-sided downward shield / chevron
+ *  - helicopter  : upright rotor bar + vertical mast + compact diamond body
  *
+ * Geometric air/heli shapes stay upright like WT's minimap with a directional heading tick.
  * When `isWreck` is true, renders a darkened, muted silhouette for destroyed vehicles.
  */
 export function drawVehicleIconCanvas(
@@ -106,11 +110,10 @@ export function drawVehicleIconCanvas(
     ctx.restore();
   }
 
-  const isAir = isAirVehicleClass(vehicleClass);
   const scale = isWreck ? 0.92 : isTarget ? 1.18 : 1.0;
 
-  // Ground / ship heading tick pointing along exact screen unit vector (sin(yaw), -cos(yaw))
-  if (!isAir && !isWreck && hullYaw != null) {
+  // Directional heading tick pointing along exact screen unit vector (sin(yaw), -cos(yaw))
+  if (!isWreck && hullYaw != null) {
     const dx = Math.sin(hullYaw);
     const dy = -Math.cos(hullYaw);
     const tickLen = isTarget ? 13.5 : 10.5;
@@ -136,12 +139,9 @@ export function drawVehicleIconCanvas(
   ctx.translate(sx, sy);
   ctx.scale(scale, scale);
 
-  if (isAir && hullYaw != null) {
-    ctx.rotate(hullYaw);
-  }
-
+  const outlineColor = isWreck ? '#04060a' : '#090d14';
   ctx.fillStyle = color;
-  ctx.strokeStyle = isWreck ? '#04060a' : '#080c12';
+  ctx.strokeStyle = outlineColor;
   ctx.lineWidth = isWreck ? 1.8 : 2.1;
   ctx.lineJoin = 'miter';
   ctx.lineCap = 'butt';
@@ -233,24 +233,12 @@ export function drawVehicleIconCanvas(
     }
 
     case 'fighter': {
-      // Official WT Fighter: sharp swept-wing arrow silhouette
+      // Official WT Fighter: crisp 1:1 upright square diamond (◆)
       ctx.beginPath();
-      ctx.moveTo(0, -9.5);
-      ctx.lineTo(1.6, -3.0);
-      ctx.lineTo(8.5, 1.6);
-      ctx.lineTo(8.5, 3.4);
-      ctx.lineTo(1.6, 1.6);
-      ctx.lineTo(1.2, 6.4);
-      ctx.lineTo(3.8, 8.2);
-      ctx.lineTo(3.8, 9.5);
-      ctx.lineTo(0, 8.2);
-      ctx.lineTo(-3.8, 9.5);
-      ctx.lineTo(-3.8, 8.2);
-      ctx.lineTo(-1.2, 6.4);
-      ctx.lineTo(-1.6, 1.6);
-      ctx.lineTo(-8.5, 3.4);
-      ctx.lineTo(-8.5, 1.6);
-      ctx.lineTo(-1.6, -3.0);
+      ctx.moveTo(0, -6.4);
+      ctx.lineTo(6.4, 0);
+      ctx.lineTo(0, 6.4);
+      ctx.lineTo(-6.4, 0);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -258,24 +246,12 @@ export function drawVehicleIconCanvas(
     }
 
     case 'attacker': {
-      // Official WT Strike Aircraft: wide straight-winged assault plane
+      // Official WT Strike Aircraft: crisp upright wide horizontal diamond (~1.65:1)
       ctx.beginPath();
-      ctx.moveTo(0, -9.2);
-      ctx.lineTo(2.0, -3.4);
-      ctx.lineTo(9.4, -1.2);
-      ctx.lineTo(9.4, 2.0);
-      ctx.lineTo(2.2, 1.8);
-      ctx.lineTo(1.6, 6.4);
-      ctx.lineTo(4.8, 7.8);
-      ctx.lineTo(4.8, 9.4);
-      ctx.lineTo(0, 8.2);
-      ctx.lineTo(-4.8, 9.4);
-      ctx.lineTo(-4.8, 7.8);
-      ctx.lineTo(-1.6, 6.4);
-      ctx.lineTo(-2.2, 1.8);
-      ctx.lineTo(-9.4, 2.0);
-      ctx.lineTo(-9.4, -1.2);
-      ctx.lineTo(-2.0, -3.4);
+      ctx.moveTo(0, -4.6);
+      ctx.lineTo(7.8, 0);
+      ctx.lineTo(0, 4.6);
+      ctx.lineTo(-7.8, 0);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -283,32 +259,13 @@ export function drawVehicleIconCanvas(
     }
 
     case 'bomber': {
-      // Official WT Bomber: broad multi-engine wing span with nacelles
+      // Official WT Bomber: crisp upright 5-sided downward shield / chevron
       ctx.beginPath();
-      ctx.moveTo(0, -9.5);
-      ctx.lineTo(2.0, -4.4);
-      ctx.lineTo(4.0, -4.0);
-      ctx.lineTo(4.0, -5.8);
-      ctx.lineTo(5.6, -5.8);
-      ctx.lineTo(5.6, -3.6);
-      ctx.lineTo(10.5, -1.6);
-      ctx.lineTo(10.5, 1.6);
-      ctx.lineTo(2.0, 2.0);
-      ctx.lineTo(1.6, 6.8);
-      ctx.lineTo(5.8, 8.4);
-      ctx.lineTo(5.8, 9.8);
-      ctx.lineTo(0, 8.8);
-      ctx.lineTo(-5.8, 9.8);
-      ctx.lineTo(-5.8, 8.4);
-      ctx.lineTo(-1.6, 6.8);
-      ctx.lineTo(-2.0, 2.0);
-      ctx.lineTo(-10.5, 1.6);
-      ctx.lineTo(-10.5, -1.6);
-      ctx.lineTo(-5.6, -3.6);
-      ctx.lineTo(-5.6, -5.8);
-      ctx.lineTo(-4.0, -5.8);
-      ctx.lineTo(-4.0, -4.0);
-      ctx.lineTo(-2.0, -4.4);
+      ctx.moveTo(-5.6, -5.6);
+      ctx.lineTo(5.6, -5.6);
+      ctx.lineTo(5.6, -0.4);
+      ctx.lineTo(0, 6.2);
+      ctx.lineTo(-5.6, -0.4);
       ctx.closePath();
       ctx.stroke();
       ctx.fill();
@@ -316,37 +273,32 @@ export function drawVehicleIconCanvas(
     }
 
     case 'helicopter': {
-      // Official WT Helicopter: narrow fuselage + tail + crisp rotor blades in team color
+      // Official WT Helicopter: horizontal rotor bar + short vertical mast + compact diamond body
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(-7.2, -7.8);
-      ctx.lineTo(7.2, 5.2);
-      ctx.moveTo(7.2, -7.8);
-      ctx.lineTo(-7.2, 5.2);
-      ctx.strokeStyle = isWreck ? '#04060a' : '#080c12';
-      ctx.lineWidth = 3.4;
-      ctx.lineCap = 'round';
+      ctx.moveTo(-6.5, -5.6);
+      ctx.lineTo(6.5, -5.6);
+      ctx.moveTo(0, -5.6);
+      ctx.lineTo(0, -3.2);
+      ctx.strokeStyle = outlineColor;
+      ctx.lineWidth = isWreck ? 3.2 : 3.6;
+      ctx.lineCap = 'butt';
       ctx.stroke();
+
       ctx.strokeStyle = color;
-      ctx.lineWidth = 1.7;
+      ctx.lineWidth = isWreck ? 1.6 : 1.9;
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.moveTo(0, -6.2);
-      ctx.lineTo(2.4, -2.0);
-      ctx.lineTo(1.8, 2.5);
-      ctx.lineTo(1.0, 8.4);
-      ctx.lineTo(3.4, 8.4);
-      ctx.lineTo(3.4, 9.6);
-      ctx.lineTo(-3.4, 9.6);
-      ctx.lineTo(-3.4, 8.4);
-      ctx.lineTo(-1.0, 8.4);
-      ctx.lineTo(-1.8, 2.5);
-      ctx.lineTo(-2.4, -2.0);
+      ctx.moveTo(0, -3.2);
+      ctx.lineTo(4.6, 1.2);
+      ctx.lineTo(0, 5.6);
+      ctx.lineTo(-4.6, 1.2);
       ctx.closePath();
-      ctx.strokeStyle = isWreck ? '#04060a' : '#080c12';
-      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = outlineColor;
+      ctx.lineWidth = isWreck ? 1.8 : 2.1;
       ctx.stroke();
+      ctx.fillStyle = color;
       ctx.fill();
       ctx.restore();
       break;

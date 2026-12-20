@@ -600,3 +600,337 @@ func TestLocalReplaysAndCatalogEndpoints(t *testing.T) {
 		t.Fatalf("expected catalog geometry in overlay response, got %+v", ov)
 	}
 }
+
+func TestOverlayAnonymizedUIDResolutionAndStats(t *testing.T) {
+	srv := newTestServer(t, "")
+
+	b1 := &model.BattleRecord{
+		SessionID:   "0000000000000001",
+		Source:      "client_local",
+		LevelID:     "avg_netherlands",
+		BattleType:  "realistic",
+		Result:      "win",
+		AuthorUID:   "10000001",
+		AuthorName:  "PlayerOne",
+		StartTime:   1734400100,
+		DurationSec: 600,
+		Players: []model.PlayerSummary{
+			{UID: "10000001", Name: "PlayerOne", RealName: "PlayerOne", Team: 1, Kills: 9, GroundKills: 8, AirKills: 1, Deaths: 1, Assists: 2, Captures: 1, Vehicles: []string{"ussr_t_80u"}},
+			{UID: "99999", Name: "EnemyA", Team: 2, Kills: 1, Deaths: 1},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"10000001": {
+				{T: 10, X: 1000, Z: 1000, Alive: true},
+				{T: 120, X: 1500, Z: 1500, Alive: true},
+			},
+		},
+		Events: []model.BattleEvent{
+			{T: 110, Type: "kill", ActorUID: "10000001", ActorName: "PlayerOne", TargetUID: "99999", Target: "EnemyA", X: 1500, Z: 1500, Weapon: "125mm_3bm60"},
+		},
+	}
+	b2 := &model.BattleRecord{
+		SessionID:   "0000000000000002",
+		Source:      "server_cdn",
+		LevelID:     "avg_netherlands",
+		BattleType:  "realistic",
+		StartTime:   1734400200,
+		DurationSec: 450,
+		Players: []model.PlayerSummary{
+			// Anonymized nickname, no RealName/AuthorName on this server replay!
+			{UID: "10000001", Name: "Witold3848", Team: 2, Kills: 5, GroundKills: 5, Deaths: 2, Captures: 2, Vehicles: []string{"us_hstv_l"}},
+			{UID: "88888", Name: "EnemyB", Team: 1, Kills: 2, Deaths: 1},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"10000001": {
+				{T: 15, X: 2000, Z: 2000, Alive: true},
+				{T: 200, X: 1800, Z: 1700, Alive: true},
+			},
+		},
+		Events: []model.BattleEvent{
+			{T: 180, Type: "kill", ActorUID: "88888", ActorName: "EnemyB", TargetUID: "10000001", Target: "Witold3848", X: 1800, Z: 1700},
+		},
+	}
+	if err := srv.Store.Save(b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store.Save(b2); err != nil {
+		t.Fatal(err)
+	}
+
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
+		"level_id": "avg_netherlands",
+		"player_name": "PlayerOne",
+		"heatmap_grid": 16
+	}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("overlay status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var ov OverlayResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.ResolvedPlayerUID != "10000001" {
+		t.Fatalf("expected resolved_player_uid=10000001, got %q", ov.ResolvedPlayerUID)
+	}
+	if len(ov.PlayerTracks) != 2 {
+		t.Fatalf("expected 2 tracks (including anonymized battle), got %d", len(ov.PlayerTracks))
+	}
+	if ov.MaxDurationSec != 600 {
+		t.Fatalf("expected max_duration_sec=600, got %v", ov.MaxDurationSec)
+	}
+	totalKills := ov.PlayerTracks[0].Kills + ov.PlayerTracks[1].Kills
+	if totalKills != 14 {
+		t.Fatalf("expected total kills 14 (9+5), got %d", totalKills)
+	}
+	actorEvs, victimEvs := 0, 0
+	for _, ev := range ov.Events {
+		if ev.IsTargetActor {
+			actorEvs++
+		}
+		if ev.IsTargetVictim {
+			victimEvs++
+		}
+	}
+	if actorEvs != 1 || victimEvs != 1 {
+		t.Fatalf("expected 1 target actor event and 1 target victim event, got actor=%d victim=%d", actorEvs, victimEvs)
+	}
+}
+
+func TestBackfillEventActorPositionsAndOverlaySerialization(t *testing.T) {
+	srv := newTestServer(t, "")
+
+	rec := &model.BattleRecord{
+		SessionID:   "000000000000beef",
+		Source:      "server_cdn",
+		LevelID:     "avg_poland",
+		BattleType:  "realistic",
+		StartTime:   1734400500,
+		DurationSec: 300,
+		Players: []model.PlayerSummary{
+			{UID: "u1", Name: "Tanker", Team: 1, VehicleClass: "medium_tank"},
+			{UID: "u2", Name: "Pilot", Team: 1, VehicleClass: "attacker"},
+			{UID: "u3", Name: "Enemy1", Team: 2, VehicleClass: "medium_tank"},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u1": {
+				{T: 45, X: 100, Y: 10, Z: 100, Alive: true, VehicleIdx: 0, VehicleClass: "medium_tank"},
+				{T: 55, X: 300, Y: 20, Z: 300, Alive: true, VehicleIdx: 0, VehicleClass: "medium_tank"},
+			},
+			"u2": {
+				{T: 95, X: 1000, Y: 800, Z: 1000, Alive: true, VehicleIdx: 0, VehicleClass: "attacker"},
+				{T: 105, X: 2000, Y: 600, Z: 2000, Alive: true, VehicleIdx: 0, VehicleClass: "attacker"},
+			},
+		},
+		Events: []model.BattleEvent{
+			// Legacy ground kill missing actor pos (should backfill at t=50 -> 200, 15, 200)
+			{T: 50, Type: "kill", ActorUID: "u1", ActorName: "Tanker", TargetUID: "u3", Target: "Enemy1", X: 800, Z: 800, Weapon: "125mm_3bm60"},
+			// Already-populated air release kill (must preserve launch_t=95 and actor_x=1250!)
+			{T: 105, Type: "kill", ActorUID: "u2", ActorName: "Pilot", TargetUID: "u3", Target: "Enemy1", X: 2100, Y: 12, Z: 2100, ActorX: 1250, ActorY: 750, ActorZ: 1250, HasActorPos: true, LaunchT: 95, IsAirWeapon: true, Weapon: "kab_500kr"},
+			// Legacy air kill missing actor pos (should backfill at t=100 -> 1500, 700, 1500, is_air_weapon=true)
+			{T: 100, Type: "kill", ActorUID: "u2", ActorName: "Pilot", TargetUID: "u3", Target: "Enemy1", X: 2200, Z: 2200, Weapon: "fab_500"},
+			// Zero-length fallback kill (<=5m from victim) -> must stay has_actor_pos=false
+			{T: 50, Type: "kill", ActorUID: "u1", ActorName: "Tanker", TargetUID: "", Target: "Unknown", X: 201, Z: 201, Weapon: "125mm_3bm60"},
+			// Suicide -> must stay has_actor_pos=false
+			{T: 50, Type: "kill", ActorUID: "u1", ActorName: "Tanker", TargetUID: "u1", Target: "Tanker", X: 800, Z: 800},
+		},
+	}
+	if err := srv.Store.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify GET /api/battles/{session_id} backfills legacy events
+	rrGet := httptest.NewRecorder()
+	srv.ServeHTTP(rrGet, httptest.NewRequest(http.MethodGet, "/api/battles/000000000000beef", nil))
+	if rrGet.Code != http.StatusOK {
+		t.Fatalf("get battle status=%d body=%s", rrGet.Code, rrGet.Body.String())
+	}
+	var got model.BattleRecord
+	if err := json.Unmarshal(rrGet.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Events) != 5 {
+		t.Fatalf("expected 5 events, got %d", len(got.Events))
+	}
+	if !got.Events[0].HasActorPos || got.Events[0].ActorX != 200 || got.Events[0].ActorY != 15 || got.Events[0].ActorZ != 200 || got.Events[0].LaunchT != 50 || got.Events[0].IsAirWeapon {
+		t.Fatalf("unexpected backfilled ground event: %+v", got.Events[0])
+	}
+	if !got.Events[1].HasActorPos || got.Events[1].ActorX != 1250 || got.Events[1].LaunchT != 95 || !got.Events[1].IsAirWeapon {
+		t.Fatalf("existing air release event was altered: %+v", got.Events[1])
+	}
+	if !got.Events[2].HasActorPos || got.Events[2].ActorX != 1500 || got.Events[2].ActorY != 700 || got.Events[2].ActorZ != 1500 || !got.Events[2].IsAirWeapon {
+		t.Fatalf("unexpected backfilled air event: %+v", got.Events[2])
+	}
+	if got.Events[3].HasActorPos || got.Events[4].HasActorPos {
+		t.Fatalf("expected fallback/suicide events to keep has_actor_pos=false: ev3=%+v ev4=%+v", got.Events[3], got.Events[4])
+	}
+
+	// Verify POST /api/overlay propagates all shot/launch fields
+	rrOv := httptest.NewRecorder()
+	srv.ServeHTTP(rrOv, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{"level_id":"avg_poland","heatmap_grid":16}`)))
+	if rrOv.Code != http.StatusOK {
+		t.Fatalf("overlay status=%d body=%s", rrOv.Code, rrOv.Body.String())
+	}
+	var ov OverlayResponse
+	if err := json.Unmarshal(rrOv.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if len(ov.Events) != 5 {
+		t.Fatalf("expected 5 overlay events, got %d", len(ov.Events))
+	}
+	var foundPrecomputed bool
+	for _, ev := range ov.Events {
+		if ev.LaunchT == 95 && ev.HasActorPos && ev.ActorX == 1250 && ev.ActorY == 750 && ev.Y == 12 && ev.IsAirWeapon {
+			foundPrecomputed = true
+		}
+	}
+	if !foundPrecomputed {
+		t.Fatalf("expected precomputed air launch fields in OverlayEvent, got %+v", ov.Events)
+	}
+}
+
+func TestOverlayMissionModeVehicleFiltersAndProjectiles(t *testing.T) {
+	srv := newTestServer(t, "")
+
+	b1 := &model.BattleRecord{
+		SessionID:   "0000filter000001",
+		LevelID:     "avg_poland",
+		MissionFile: "gamedata/missions/cta/tanks/poland/poland_dom.blk",
+		MissionMode: "dom",
+		BattleType:  "realistic",
+		StartTime:   1734400100,
+		DurationSec: 300,
+		Players: []model.PlayerSummary{
+			{UID: "u_t", Name: "MaskedPilot", RealName: "RealPilot", Team: 1, Vehicles: []string{"ussr_t_80bvm", "ussr_su_25sm3"}},
+			{UID: "u_e", Name: "EnemyTank", Team: 2, Vehicles: []string{"germ_leopard_2a7v"}},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_t": {{T: 10, X: 1000, Y: 10, Z: 1000, Alive: true}},
+		},
+		Events: []model.BattleEvent{
+			{T: 228.5, Type: "kill", ActorUID: "u_t", ActorName: "MaskedPilot", TargetUID: "u_e", Target: "EnemyTank", X: 2050, Y: 12, Z: 2050, ProjectileID: "p_1_0005f1", Weapon: "kh_38mt"},
+		},
+		Projectiles: []model.ProjectileTrack{
+			{
+				ID:        "p_1_0005f1",
+				Kind:      "missile",
+				OwnerUID:  "u_t",
+				OwnerName: "MaskedPilot",
+				Team:      1,
+				Weapon:    "kh_38mt",
+				LaunchT:   220.0,
+				EndT:      228.5,
+				Points: []model.ProjectilePoint{
+					{T: 220.0, X: 500, Y: 1200, Z: 500},
+					{T: 228.5, X: 2050, Y: 12, Z: 2050},
+				},
+			},
+			{
+				ID:        "p_2_000111",
+				Kind:      "sam_atgm",
+				OwnerUID:  "u_e",
+				OwnerName: "EnemyTank",
+				Team:      2,
+				LaunchT:   10.0,
+				EndT:      12.0,
+				Points: []model.ProjectilePoint{
+					{T: 10.0, X: 2100, Y: 12, Z: 2100},
+					{T: 12.0, X: 1800, Y: 50, Z: 1800},
+				},
+			},
+		},
+	}
+	// Legacy record with empty MissionMode -> inferred from MissionFile ("conq")
+	b2 := &model.BattleRecord{
+		SessionID:   "0000filter000002",
+		LevelID:     "avg_poland",
+		MissionFile: "gamedata/missions/cta/tanks/poland/poland_conq1.blk",
+		BattleType:  "realistic",
+		StartTime:   1734400200,
+		DurationSec: 300,
+		Players: []model.PlayerSummary{
+			{UID: "u_t", Name: "RealPilot", Team: 1, Vehicles: []string{"ussr_t_80bvm"}},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_t": {{T: 10, X: 1200, Y: 10, Z: 1200, Alive: true}},
+		},
+	}
+	b3 := &model.BattleRecord{
+		SessionID:   "0000filter000003",
+		LevelID:     "avg_poland",
+		MissionFile: "gamedata/missions/cta/tanks/poland/poland_bttl.blk",
+		MissionMode: "bttl",
+		BattleType:  "realistic",
+		StartTime:   1734400300,
+		DurationSec: 300,
+		Players: []model.PlayerSummary{
+			{UID: "u_t", Name: "RealPilot", Team: 2, Vehicles: []string{"ussr_pantsir_s1"}},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_t": {{T: 10, X: 1400, Y: 10, Z: 1400, Alive: true}},
+		},
+	}
+	for _, r := range []*model.BattleRecord{b1, b2, b3} {
+		if err := srv.Store.Save(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Filter by mission_mode=conq & vehicles=["ussr_t_80bvm"] with t_min=200 -> still returns all available modes & vehicles
+	reqBody := `{
+		"level_id": "avg_poland",
+		"player_name": "RealPilot",
+		"mission_mode": "conq",
+		"vehicles": ["USSR_T_80BVM"],
+		"t_min": 0,
+		"t_max": 300
+	}`
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(reqBody)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("overlay filter status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var ov OverlayResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.BattleCount != 1 || len(ov.PlayerTracks) != 1 || ov.PlayerTracks[0].SessionID != "0000filter000002" {
+		t.Fatalf("expected only conq battle 0000filter000002, got count=%d tracks=%+v", ov.BattleCount, ov.PlayerTracks)
+	}
+	// AvailableMissionModes collected before MissionMode/Vehicles filters
+	if len(ov.AvailableMissionModes) != 3 || ov.AvailableMissionModes[0] != "dom" || ov.AvailableMissionModes[1] != "conq" || ov.AvailableMissionModes[2] != "bttl" {
+		t.Fatalf("unexpected AvailableMissionModes: %+v", ov.AvailableMissionModes)
+	}
+	// AvailableVehicles sorted by frequency descending: ussr_t_80bvm (2), then pantsir/su25 (1 each, alpha)
+	if len(ov.AvailableVehicles) != 3 || ov.AvailableVehicles[0] != "ussr_t_80bvm" || ov.AvailableVehicles[1] != "ussr_pantsir_s1" || ov.AvailableVehicles[2] != "ussr_su_25sm3" {
+		t.Fatalf("unexpected AvailableVehicles: %+v", ov.AvailableVehicles)
+	}
+
+	// 2. Filter by vehicles=["ussr_su_25sm3"] and t_min=200 -> matches b1, returns only overlapping projectile p_1_0005f1 with IsTargetOwner=true and RealName
+	reqBody2 := `{
+		"level_id": "avg_poland",
+		"player_name": "RealPilot",
+		"vehicles": ["ussr_su_25sm3"],
+		"t_min": 200,
+		"t_max": 250
+	}`
+	rr2 := httptest.NewRecorder()
+	srv.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(reqBody2)))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("overlay vehicle/projectile status=%d body=%s", rr2.Code, rr2.Body.String())
+	}
+	var ov2 OverlayResponse
+	if err := json.Unmarshal(rr2.Body.Bytes(), &ov2); err != nil {
+		t.Fatal(err)
+	}
+	if ov2.BattleCount != 1 || len(ov2.Events) != 1 || ov2.Events[0].ProjectileID != "p_1_0005f1" {
+		t.Fatalf("unexpected filtered overlay response: count=%d events=%+v", ov2.BattleCount, ov2.Events)
+	}
+	if len(ov2.Projectiles) != 1 {
+		t.Fatalf("expected 1 overlapping projectile in [200, 250], got %d: %+v", len(ov2.Projectiles), ov2.Projectiles)
+	}
+	proj := ov2.Projectiles[0]
+	if proj.ID != "p_1_0005f1" || !proj.IsTargetOwner || proj.OwnerName != "RealPilot" || len(proj.Points) != 2 {
+		t.Fatalf("unexpected OverlayProjectileTrack: %+v", proj)
+	}
+}

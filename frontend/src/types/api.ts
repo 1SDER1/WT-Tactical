@@ -55,15 +55,20 @@ export interface ZoneStateChange {
 export interface PlayerSummary {
   uid: string;
   name: string;
+  real_name?: string;
   team: number; // 1 or 2
   squad_id?: number;
   vehicles: string[];
   vehicle_class?: VehicleClass | string;
   vehicle_classes?: (VehicleClass | string)[];
   kills: number;
+  ground_kills?: number;
+  air_kills?: number;
+  naval_kills?: number;
   deaths: number;
   assists: number;
   captures: number;
+  score?: number;
 }
 
 export interface TrackPoint {
@@ -86,15 +91,48 @@ export interface BattleEvent {
   target_uid?: string;
   target_name?: string;
   x: number;
+  y?: number;
   z: number;
+  actor_x?: number;
+  actor_y?: number;
+  actor_z?: number;
+  has_actor_pos?: boolean;
+  launch_t?: number;
+  is_air_weapon?: boolean;
+  projectile_id?: string;
   weapon?: string;
   text?: string;
+}
+
+export interface ProjectilePoint {
+  t: number;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface ProjectileTrack {
+  id: string;
+  kind: 'bomb' | 'sam_atgm' | 'missile' | string;
+  owner_uid?: string;
+  owner_name?: string;
+  team?: number;
+  weapon?: string;
+  launch_t: number;
+  end_t: number;
+  points: ProjectilePoint[];
+}
+
+export interface OverlayProjectileTrack extends ProjectileTrack {
+  session_id: string;
+  is_target_owner?: boolean;
 }
 
 export interface TelemetryQuality {
   has_positions: boolean;
   has_look_angles: boolean;
   has_events: boolean;
+  has_projectiles?: boolean;
   chunks_count: number;
   missing_chunks?: number[];
   parser_engine: string;
@@ -113,6 +151,9 @@ export interface BattleRecord {
   battle_type: string;
   environment?: string;
   visibility?: string;
+  result?: string;
+  author_uid?: string;
+  author_name?: string;
   start_time: number;
   duration_sec: number;
   bounds: MapBounds;
@@ -126,6 +167,7 @@ export interface BattleRecord {
   players: PlayerSummary[];
   tracks: Record<string, TrackPoint[]>;
   events: BattleEvent[];
+  projectiles?: ProjectileTrack[];
   telemetry_quality: TelemetryQuality;
 }
 
@@ -137,10 +179,14 @@ export interface BattleMeta {
   mission_file: string;
   mission_mode?: string;
   battle_type: string;
+  result?: string;
+  author_uid?: string;
+  author_name?: string;
   start_time: number;
   duration_sec: number;
   player_count: number;
   player_names: string[];
+  player_uids?: string[];
   telemetry_quality: TelemetryQuality;
 }
 
@@ -177,6 +223,8 @@ export interface LocalReplayInfo {
   mission_mode?: string;
   battle_type: string;
   is_server: boolean;
+  is_tank?: boolean;
+  already_imported?: boolean;
 }
 
 export interface LocalReplaysResponse {
@@ -189,11 +237,28 @@ export interface ImportLocalResponse {
   battle: BattleMeta;
 }
 
+export interface ImportLocalBatchRequest {
+  paths?: string[];
+  dir?: string;
+  level_id?: string;
+  battle_type?: string;
+  tanks_only?: boolean;
+  skip_existing?: boolean;
+}
+
+export interface ImportLocalBatchResponse {
+  imported: BattleMeta[];
+  skipped: number;
+  errors?: string[];
+}
+
 export interface OverlayRequest {
   level_id: string;
   session_ids: string[];
   player_name: string;
   team_filter: 0 | 1 | 2;
+  mission_mode?: string;
+  vehicles?: string[];
   t_min: number;
   t_max: number;
   heatmap_grid: number;
@@ -202,9 +267,26 @@ export interface OverlayRequest {
 export interface OverlayPlayerTrack {
   session_id: string;
   start_time: number;
+  duration_sec: number;
   mission_file: string;
+  mission_mode?: string;
+  source?: string;
+  is_server_replay?: boolean;
+  result?: string;
   team: number;
+  player_uid?: string;
   player_name: string;
+  real_name?: string;
+  kills: number;
+  ground_kills?: number;
+  air_kills?: number;
+  naval_kills?: number;
+  deaths: number;
+  assists: number;
+  captures: number;
+  score?: number;
+  vehicles?: string[];
+  vehicle_classes?: (VehicleClass | string)[];
   points: TrackPoint[];
 }
 
@@ -212,10 +294,22 @@ export interface OverlayEvent {
   session_id: string;
   t: number;
   type: string;
+  actor_uid?: string;
   actor_name?: string;
+  target_uid?: string;
   target_name?: string;
+  is_target_actor?: boolean;
+  is_target_victim?: boolean;
   x: number;
+  y?: number;
   z: number;
+  actor_x?: number;
+  actor_y?: number;
+  actor_z?: number;
+  has_actor_pos?: boolean;
+  launch_t?: number;
+  is_air_weapon?: boolean;
+  projectile_id?: string;
   weapon?: string;
   text?: string;
 }
@@ -234,6 +328,10 @@ export interface OverlayHeatmap {
 export interface OverlayResponse {
   level_id: string;
   battle_count: number;
+  max_duration_sec: number;
+  resolved_player_uid?: string;
+  available_mission_modes?: string[];
+  available_vehicles?: string[];
   bounds: MapBounds;
   air_bounds?: MapBounds;
   zones?: MapZone[];
@@ -243,6 +341,7 @@ export interface OverlayResponse {
   helipads?: Helipad[];
   player_tracks: OverlayPlayerTrack[];
   events: OverlayEvent[];
+  projectiles?: OverlayProjectileTrack[];
   heatmap: OverlayHeatmap;
 }
 
@@ -273,6 +372,7 @@ export interface SingleBattleFilters {
   showEnemies: boolean;
   showLookCones: boolean;
   showEvents: boolean;
+  showShotLines: boolean;
   showWrecks: boolean;
   showZones: boolean;
   showBarriers: boolean;
@@ -281,16 +381,25 @@ export interface SingleBattleFilters {
   hiddenPlayerUids: Record<string, boolean>;
 }
 
+export type OverlayTrailMode = 'up_to_t' | 'tail90' | 'full';
+
 export interface OverlayFilters {
   playerName: string;
   heatmapLayer: HeatmapLayer;
   heatmapOpacity: number; // 0..1
   teamFilter: 0 | 1 | 2;
+  missionMode: string;
+  vehicles: string[];
   tMinMin: number; // minutes
   tMaxMin: number; // minutes
+  trailMode: OverlayTrailMode;
+  showFullGhost: boolean;
+  myActionsOnly: boolean;
   showEvents: boolean;
+  showShotLines: boolean;
   showZones: boolean;
   showBarriers: boolean;
   showAirBases: boolean;
   hiddenSessionIds: Record<string, boolean>;
+  hoveredSessionId: string | null;
 }

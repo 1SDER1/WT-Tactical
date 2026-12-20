@@ -5,11 +5,13 @@ import type {
   HeatmapLayer,
   OverlayFilters,
   OverlayResponse,
+  OverlayTrailMode,
   PlayerSummary,
   SingleBattleFilters,
 } from '../types/api';
 import {
   formatDate,
+  formatMissionMode,
   formatTime,
   formatVehicleName,
   getOverlayTrackColor,
@@ -30,6 +32,9 @@ interface RightPanelProps {
   overlayCandidatePlayers: string[];
   onChangeOverlayFilters: (patch: Partial<OverlayFilters>) => void;
   onToggleOverlayTrack: (sessionId: string) => void;
+  onSoloOverlayTrack: (sessionId: string) => void;
+  onShowAllOverlayTracks: () => void;
+  onOpenBattle: (sessionId: string) => void;
 }
 
 export function RightPanel({
@@ -45,6 +50,9 @@ export function RightPanel({
   overlayCandidatePlayers,
   onChangeOverlayFilters,
   onToggleOverlayTrack,
+  onSoloOverlayTrack,
+  onShowAllOverlayTracks,
+  onOpenBattle,
 }: RightPanelProps) {
   const { targetTeam, allies, enemies } = useMemo(() => {
     if (!battle) {
@@ -69,24 +77,49 @@ export function RightPanel({
 
   if (mode === 'overlay') {
     const tracks = overlay?.player_tracks ?? [];
+    const visibleTracks = tracks.filter((tr) => !overlayFilters.hiddenSessionIds[tr.session_id]);
+    const totalKills = visibleTracks.reduce((acc, t) => acc + (t.kills || 0), 0);
+    const totalDeaths = visibleTracks.reduce((acc, t) => acc + (t.deaths || 0), 0);
+    const totalAssists = visibleTracks.reduce((acc, t) => acc + (t.assists || 0), 0);
+    const totalCaptures = visibleTracks.reduce((acc, t) => acc + (t.captures || 0), 0);
+    const wins = visibleTracks.filter((t) => t.result === 'win').length;
+    const losses = visibleTracks.filter((t) => t.result === 'loss').length;
+    const bestKills = visibleTracks.reduce((m, t) => Math.max(m, t.kills || 0), 0);
+    const avgKills = visibleTracks.length > 0 ? (totalKills / visibleTracks.length).toFixed(1) : '0.0';
+    const kdRatio = totalDeaths > 0 ? (totalKills / totalDeaths).toFixed(2) : String(totalKills);
+
+    const trackIndexBySid = new Map<string, number>();
+    tracks.forEach((tr, i) => trackIndexBySid.set(tr.session_id, i));
+
+    const myOverlayEvents = (overlay?.events ?? []).filter((ev) => {
+      if (overlayFilters.hiddenSessionIds[ev.session_id]) return false;
+      if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') return false;
+      if (overlayFilters.myActionsOnly) {
+        return Boolean(ev.is_target_actor || ev.is_target_victim);
+      }
+      return true;
+    });
+
+    const hasHiddenTracks = tracks.some((tr) => overlayFilters.hiddenSessionIds[tr.session_id]);
+
     return (
       <aside className="sidebar sidebar-right">
         <div className="sidebar-header">
-          <h2 className="sidebar-title">Слои наложения</h2>
-          {overlay && <span className="count-pill">{overlay.battle_count} боёв</span>}
+          <h2 className="sidebar-title">Аналитика наложения</h2>
+          {overlay && <span className="count-pill">{visibleTracks.length}/{overlay.battle_count}</span>}
         </div>
 
         <div className="panel-scroll">
           <section className="panel-section">
             <label className="section-label" htmlFor="overlay-player-input">
-              Целевой игрок
+              Целевой игрок (ник или UID)
             </label>
             <input
               id="overlay-player-input"
               type="text"
               className="input"
               list="overlay-player-suggestions"
-              placeholder="Введите ник игрока…"
+              placeholder="Введите ник игрока или UID…"
               value={overlayFilters.playerName}
               onChange={(e) => onChangeOverlayFilters({ playerName: e.target.value })}
             />
@@ -96,8 +129,345 @@ export function RightPanel({
               ))}
             </datalist>
             <span className="field-hint">
-              Траектории этого игрока накладываются поверх тепловой карты.
+              {overlay?.resolved_player_uid
+                ? `UID ${overlay.resolved_player_uid} — учитываются и бои со скрытым ником.`
+                : 'Траектории этого игрока раскрашиваются по боям поверх карты.'}
             </span>
+          </section>
+
+          {/* Sample Filters: Spawn Side, Mission Mode, Player Vehicles */}
+          <section className="panel-section">
+            <div className="section-label">Фильтры выборки</div>
+
+            <div className="subfilter-block">
+              <div className="subfilter-label">Сторона спауна</div>
+              <div className="segmented-3">
+                {(
+                  [
+                    [0, 'Все'],
+                    [1, 'К1'],
+                    [2, 'К2'],
+                  ] as [0 | 1 | 2, string][]
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={`seg-btn ${overlayFilters.teamFilter === val ? 'active' : ''}`}
+                    onClick={() => onChangeOverlayFilters({ teamFilter: val })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {((overlay?.available_mission_modes?.length ?? 0) > 0 ||
+              overlayFilters.missionMode !== '') && (
+              <div className="subfilter-block">
+                <div className="subfilter-label">Режим миссии</div>
+                <div className="vehicle-chips">
+                  <button
+                    type="button"
+                    className={`chip-btn ${overlayFilters.missionMode === '' ? 'active' : ''}`}
+                    onClick={() => onChangeOverlayFilters({ missionMode: '' })}
+                  >
+                    Все
+                  </button>
+                  {(overlay?.available_mission_modes ?? []).map((m) => {
+                    const modeLabel =
+                      m === 'dom'
+                        ? 'Превосходство'
+                        : m === 'conq'
+                          ? 'Захват'
+                          : m === 'bttl'
+                            ? 'Сражение'
+                            : m === 'bto'
+                              ? 'Прорыв'
+                              : m.toUpperCase();
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`chip-btn ${overlayFilters.missionMode === m ? 'active' : ''}`}
+                        onClick={() =>
+                          onChangeOverlayFilters({
+                            missionMode: overlayFilters.missionMode === m ? '' : m,
+                          })
+                        }
+                      >
+                        {modeLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {((overlay?.available_vehicles?.length ?? 0) > 0 ||
+              overlayFilters.vehicles.length > 0) && (
+              <div className="subfilter-block">
+                <div className="section-header-row">
+                  <span className="subfilter-label">Техника игрока</span>
+                  {overlayFilters.vehicles.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => onChangeOverlayFilters({ vehicles: [] })}
+                    >
+                      Сбросить
+                    </button>
+                  )}
+                </div>
+                <div className="vehicle-chips">
+                  {(overlay?.available_vehicles ?? []).map((v) => {
+                    const active = overlayFilters.vehicles.includes(v);
+                    return (
+                      <button
+                        key={v}
+                        type="button"
+                        className={`chip-btn ${active ? 'active' : ''}`}
+                        onClick={() => {
+                          const next = active
+                            ? overlayFilters.vehicles.filter((item) => item !== v)
+                            : [...overlayFilters.vehicles, v];
+                          onChangeOverlayFilters({ vehicles: next });
+                        }}
+                        title={v}
+                      >
+                        {formatVehicleName(v)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Aggregate Stats Summary */}
+          {visibleTracks.length > 0 && (
+            <section className="panel-section">
+              <div className="section-label">Сводка по выборке</div>
+              <div className="overlay-stats-grid">
+                <div className="stat-box stat-box-gold">
+                  <div className="stat-val">{totalKills}</div>
+                  <div className="stat-lbl">Килов ({avgKills}/бой)</div>
+                </div>
+                <div className="stat-box">
+                  <div className="stat-val">{kdRatio}</div>
+                  <div className="stat-lbl">K/D ({totalKills}/{totalDeaths})</div>
+                </div>
+                <div className="stat-box">
+                  <div className="stat-val">{bestKills}</div>
+                  <div className="stat-lbl">Рекорд за бой</div>
+                </div>
+                <div className="stat-box">
+                  <div className="stat-val">
+                    {totalCaptures} / {totalAssists}
+                  </div>
+                  <div className="stat-lbl">Захваты / Помощи</div>
+                </div>
+              </div>
+              {(wins > 0 || losses > 0) && (
+                <div className="overlay-wl-row">
+                  <span className="wl-win">Побед: {wins}</span>
+                  <span className="wl-sep">·</span>
+                  <span className="wl-loss">Поражений: {losses}</span>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Per-Battle Trajectories & Kills Stats */}
+          <section className="panel-section">
+            <div className="section-header-row">
+              <span className="section-label">Бои и статистика ({tracks.length})</span>
+              {hasHiddenTracks && (
+                <button type="button" className="btn-link" onClick={onShowAllOverlayTracks}>
+                  Показать все
+                </button>
+              )}
+            </div>
+            {tracks.length === 0 ? (
+              <div className="muted-empty">
+                Выберите бои слева и укажите ник целевого игрока для сравнения маршрутов.
+              </div>
+            ) : (
+              <div className="checklist">
+                {tracks.map((tr, idx) => {
+                  const visible = !overlayFilters.hiddenSessionIds[tr.session_id];
+                  const isHovered = overlayFilters.hoveredSessionId === tr.session_id;
+                  const color = getOverlayTrackColor(idx);
+                  const modeRu = formatMissionMode(tr.mission_mode, tr.mission_file);
+                  const killBreakdown =
+                    tr.ground_kills || tr.air_kills
+                      ? `Танки: ${tr.ground_kills ?? 0}, Авиация: ${tr.air_kills ?? 0}`
+                      : undefined;
+                  const topVehs = (tr.vehicles ?? []).slice(0, 2).map(formatVehicleName).join(', ');
+                  return (
+                    <div
+                      key={tr.session_id}
+                      className={`overlay-battle-card ${!visible ? 'is-hidden' : ''} ${isHovered ? 'is-hovered' : ''}`}
+                      onMouseEnter={() =>
+                        onChangeOverlayFilters({ hoveredSessionId: tr.session_id })
+                      }
+                      onMouseLeave={() =>
+                        onChangeOverlayFilters({
+                          hoveredSessionId:
+                            overlayFilters.hoveredSessionId === tr.session_id
+                              ? null
+                              : overlayFilters.hoveredSessionId,
+                        })
+                      }
+                    >
+                      <div className="overlay-battle-top">
+                        <label className="overlay-battle-check">
+                          <input
+                            type="checkbox"
+                            checked={visible}
+                            onChange={() => onToggleOverlayTrack(tr.session_id)}
+                          />
+                          <span className="color-swatch" style={{ backgroundColor: color }} />
+                          <span className="battle-idx-tag">#{idx + 1}</span>
+                          <span className="team-mini">К{tr.team}</span>
+                          {tr.result === 'win' && <span className="res-pill res-win">Победа</span>}
+                          {tr.result === 'loss' && <span className="res-pill res-loss">Пораж.</span>}
+                        </label>
+                        <div className="overlay-battle-kda" title={killBreakdown}>
+                          <span className="kda-kills">{tr.kills}K</span>
+                          <span className="kda-sep">/</span>
+                          <span className="kda-deaths">{tr.deaths}D</span>
+                          {tr.assists > 0 && (
+                            <>
+                              <span className="kda-sep">/</span>
+                              <span className="kda-assists">{tr.assists}A</span>
+                            </>
+                          )}
+                          {tr.captures > 0 && <span className="kda-caps">⚑{tr.captures}</span>}
+                        </div>
+                      </div>
+
+                      <div className="overlay-battle-sub">
+                        <span>{formatDate(tr.start_time)}</span>
+                        <span>{formatTime(tr.duration_sec)}</span>
+                        {modeRu && <span className="overlay-mode-mini">{modeRu.split(' ')[0]}</span>}
+                      </div>
+
+                      {topVehs && (
+                        <div className="overlay-battle-veh" title={topVehs}>
+                          {topVehs}
+                        </div>
+                      )}
+
+                      <div className="overlay-battle-actions">
+                        <span className="mono-mini">{shortSessionId(tr.session_id)}</span>
+                        <div className="mini-actions">
+                          <button
+                            type="button"
+                            className="btn-link"
+                            onClick={() => onSoloOverlayTrack(tr.session_id)}
+                            title="Показать только этот бой"
+                          >
+                            Только этот
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-link btn-link-muted"
+                            onClick={() => onOpenBattle(tr.session_id)}
+                            title="Открыть детальный разбор этого боя"
+                          >
+                            Разбор →
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Trail & Action Controls */}
+          <section className="panel-section">
+            <div className="section-label">Отображение маршрутов и действий</div>
+            <div className="segmented-3">
+              {(
+                [
+                  ['up_to_t', 'По времени'],
+                  ['tail90', 'Хвост 90с'],
+                  ['full', 'Весь бой'],
+                ] as [OverlayTrailMode, string][]
+              ).map(([tm, label]) => (
+                <button
+                  key={tm}
+                  type="button"
+                  className={`seg-btn ${overlayFilters.trailMode === tm ? 'active' : ''}`}
+                  onClick={() => onChangeOverlayFilters({ trailMode: tm })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {overlayFilters.trailMode !== 'full' && (
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={overlayFilters.showFullGhost}
+                  onChange={(e) => onChangeOverlayFilters({ showFullGhost: e.target.checked })}
+                />
+                <span>Призрак полного маршрута</span>
+              </label>
+            )}
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showEvents}
+                onChange={(e) => onChangeOverlayFilters({ showEvents: e.target.checked })}
+              />
+              <span>Маркеры килов / смертей / захватов</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showShotLines}
+                onChange={(e) => onChangeOverlayFilters({ showShotLines: e.target.checked })}
+              />
+              <span>Траектории выстрелов и сбросов</span>
+            </label>
+            {overlayFilters.showEvents && (
+              <label className="toggle-row">
+                <input
+                  type="checkbox"
+                  checked={overlayFilters.myActionsOnly}
+                  onChange={(e) => onChangeOverlayFilters({ myActionsOnly: e.target.checked })}
+                />
+                <span>Только мои действия</span>
+              </label>
+            )}
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showZones}
+                onChange={(e) => onChangeOverlayFilters({ showZones: e.target.checked })}
+              />
+              <span>Зоны A/B/C и спауны</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showBarriers}
+                onChange={(e) => onChangeOverlayFilters({ showBarriers: e.target.checked })}
+              />
+              <span>Барьеры зоны боя</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={overlayFilters.showAirBases}
+                onChange={(e) => onChangeOverlayFilters({ showAirBases: e.target.checked })}
+              />
+              <span>Аэродромы и вертодромы</span>
+            </label>
           </section>
 
           <section className="panel-section">
@@ -105,10 +475,10 @@ export function RightPanel({
             <div className="segmented-grid">
               {(
                 [
+                  ['off', 'Выкл'],
                   ['enemies', 'Враги'],
                   ['allies', 'Союзники'],
-                  ['target', 'Целевой игрок'],
-                  ['off', 'Выкл'],
+                  ['target', 'Мой след'],
                 ] as [HeatmapLayer, string][]
               ).map(([layer, label]) => (
                 <button
@@ -146,29 +516,7 @@ export function RightPanel({
           </section>
 
           <section className="panel-section">
-            <div className="section-label">Сторона спауна</div>
-            <div className="segmented-3">
-              {(
-                [
-                  [0, 'Все спауны'],
-                  [1, 'Команда 1'],
-                  [2, 'Команда 2'],
-                ] as [0 | 1 | 2, string][]
-              ).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  className={`seg-btn ${overlayFilters.teamFilter === val ? 'active' : ''}`}
-                  onClick={() => onChangeOverlayFilters({ teamFilter: val })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </section>
-
-          <section className="panel-section">
-            <div className="section-label">Временное окно боя</div>
+            <div className="section-label">Окно выборки (мин)</div>
             <div className="time-window-inputs">
               <label className="mini-field">
                 <span>От (мин)</span>
@@ -195,7 +543,7 @@ export function RightPanel({
                   value={overlayFilters.tMaxMin}
                   onChange={(e) =>
                     onChangeOverlayFilters({
-                      tMaxMin: Math.max(0.5, Number(e.target.value) || 15),
+                      tMaxMin: Math.max(0.5, Number(e.target.value) || 25),
                     })
                   }
                 />
@@ -207,7 +555,7 @@ export function RightPanel({
                 className="chip-btn"
                 onClick={() => onChangeOverlayFilters({ tMinMin: 0, tMaxMin: 3 })}
               >
-                0–3 мин (Разъезд)
+                0–3 мин
               </button>
               <button
                 type="button"
@@ -221,7 +569,7 @@ export function RightPanel({
                 className="chip-btn"
                 onClick={() => onChangeOverlayFilters({ tMinMin: 3, tMaxMin: 10 })}
               >
-                3–10 мин (Мидгейм)
+                3–10 мин
               </button>
               <button
                 type="button"
@@ -233,74 +581,71 @@ export function RightPanel({
             </div>
           </section>
 
-          <section className="panel-section">
-            <div className="section-label">Отображение на карте</div>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={overlayFilters.showEvents}
-                onChange={(e) => onChangeOverlayFilters({ showEvents: e.target.checked })}
-              />
-              <span>Маркеры килов / смертей / захватов</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={overlayFilters.showZones}
-                onChange={(e) => onChangeOverlayFilters({ showZones: e.target.checked })}
-              />
-              <span>Зоны A/B/C и спауны</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={overlayFilters.showBarriers}
-                onChange={(e) => onChangeOverlayFilters({ showBarriers: e.target.checked })}
-              />
-              <span>Барьеры зоны боя</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={overlayFilters.showAirBases}
-                onChange={(e) => onChangeOverlayFilters({ showAirBases: e.target.checked })}
-              />
-              <span>Аэродромы и вертодромы</span>
-            </label>
-          </section>
-
+          {/* Clickable My Actions Feed across all selected battles */}
           <section className="panel-section">
             <div className="section-header-row">
-              <span className="section-label">Траектории по боям</span>
-              <span className="count-muted">{tracks.length}</span>
+              <span className="section-label">
+                {overlayFilters.myActionsOnly ? 'Мои действия' : 'События боёв'}
+              </span>
+              <span className="count-muted">{myOverlayEvents.length}</span>
             </div>
-            {tracks.length === 0 ? (
-              <div className="muted-empty">
-                Выберите бои слева и укажите ник целевого игрока для сравнения маршрутов.
-              </div>
+            {myOverlayEvents.length === 0 ? (
+              <div className="muted-empty">Нет действий в выбранном временном окне.</div>
             ) : (
-              <div className="checklist">
-                {tracks.map((tr, idx) => {
-                  const visible = !overlayFilters.hiddenSessionIds[tr.session_id];
-                  const color = getOverlayTrackColor(idx);
+              <div className="events-feed">
+                {myOverlayEvents.slice(0, 120).map((ev, idx) => {
+                  const bIdx = trackIndexBySid.get(ev.session_id) ?? 0;
+                  const bColor = getOverlayTrackColor(bIdx);
+                  const isMyDeath = ev.type === 'death' || (ev.type === 'kill' && ev.is_target_victim);
                   return (
-                    <label key={tr.session_id} className="overlay-track-item">
-                      <input
-                        type="checkbox"
-                        checked={visible}
-                        onChange={() => onToggleOverlayTrack(tr.session_id)}
+                    <button
+                      key={`${ev.session_id}-${ev.t}-${idx}`}
+                      type="button"
+                      className={`event-item event-${isMyDeath ? 'death' : ev.type}`}
+                      onClick={() => onJumpToEvent(ev.t)}
+                      onMouseEnter={() =>
+                        onChangeOverlayFilters({ hoveredSessionId: ev.session_id })
+                      }
+                      onMouseLeave={() =>
+                        onChangeOverlayFilters({
+                          hoveredSessionId:
+                            overlayFilters.hoveredSessionId === ev.session_id
+                              ? null
+                              : overlayFilters.hoveredSessionId,
+                        })
+                      }
+                      title="Перейти к этому моменту на ползунке времени"
+                    >
+                      <span
+                        className="color-swatch"
+                        style={{ backgroundColor: bColor, marginTop: 3 }}
                       />
-                      <span className="color-swatch" style={{ backgroundColor: color }} />
-                      <div className="overlay-track-meta">
-                        <div className="overlay-track-top">
-                          <span className="mono-val">{shortSessionId(tr.session_id)}</span>
-                          <span className="team-mini">К{tr.team}</span>
+                      <span className="event-time">{formatTime(ev.t)}</span>
+                      <div className="event-body">
+                        <div className="event-main">
+                          <span className="battle-idx-mini">#{bIdx + 1}</span>
+                          {isMyDeath ? (
+                            <>
+                              <span className="ev-badge ev-death">СМЕРТЬ</span>
+                              <span>от {ev.actor_name || '?'}</span>
+                            </>
+                          ) : ev.type === 'kill' ? (
+                            <>
+                              <span className="ev-badge ev-kill">КИЛЛ</span>
+                              <span>→ {ev.target_name || '?'}</span>
+                            </>
+                          ) : (
+                            <>
+                              <span className="ev-badge ev-cap">ЗАХВАТ</span>
+                              <span>{ev.text || 'Точка'}</span>
+                            </>
+                          )}
                         </div>
-                        <div className="overlay-track-sub">
-                          {formatDate(tr.start_time)} · {tr.points.length} точек
-                        </div>
+                        {ev.weapon && (
+                          <div className="event-sub">{formatVehicleName(ev.weapon)}</div>
+                        )}
                       </div>
-                    </label>
+                    </button>
                   );
                 })}
               </div>
@@ -390,6 +735,14 @@ export function RightPanel({
                 onChange={(e) => onChangeSingleFilters({ showEvents: e.target.checked })}
               />
               <span>События (килы / смерти)</span>
+            </label>
+            <label className="toggle-row">
+              <input
+                type="checkbox"
+                checked={singleFilters.showShotLines}
+                onChange={(e) => onChangeSingleFilters({ showShotLines: e.target.checked })}
+              />
+              <span>Траектории выстрелов и сбросов</span>
             </label>
             <label className="toggle-row">
               <input

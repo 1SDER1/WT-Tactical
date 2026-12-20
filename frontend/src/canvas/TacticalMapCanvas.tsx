@@ -170,11 +170,11 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       []
     );
 
-    // Sync time when battle changes
+    // Sync time when battle or initialTime changes
     useEffect(() => {
       currentTimeRef.current = initialTime;
       markDirty();
-    }, [battle?.session_id, initialTime]);
+    }, [battle?.session_id, overlay?.level_id, initialTime]);
 
     // Reset camera when map level, mode, or tank/air scale changes
     const activeLevelId = mode === 'overlay' ? overlay?.level_id : battle?.level_id;
@@ -337,19 +337,25 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         const dtSec = Math.min(0.1, Math.max(0, (now - prevTs) / 1000));
         lastFrameTsRef.current = now;
 
-        if (p.mode === 'single' && p.battle && p.isPlaying) {
-          const maxDur = Math.max(1, p.battle.duration_sec || 0);
-          let nextT = currentTimeRef.current + dtSec * p.playbackSpeed;
-          if (nextT >= maxDur) {
-            nextT = maxDur;
-            currentTimeRef.current = nextT;
-            p.onFrameTime(nextT);
-            p.onPlaybackEnded();
-          } else {
-            currentTimeRef.current = nextT;
-            p.onFrameTime(nextT);
+        if (p.isPlaying) {
+          const maxDur =
+            p.mode === 'single'
+              ? Math.max(1, p.battle?.duration_sec || 0)
+              : Math.max(1, p.overlay?.max_duration_sec || 0);
+          const hasData = p.mode === 'single' ? Boolean(p.battle) : Boolean(p.overlay);
+          if (hasData) {
+            let nextT = currentTimeRef.current + dtSec * p.playbackSpeed;
+            if (nextT >= maxDur) {
+              nextT = maxDur;
+              currentTimeRef.current = nextT;
+              p.onFrameTime(nextT);
+              p.onPlaybackEnded();
+            } else {
+              currentTimeRef.current = nextT;
+              p.onFrameTime(nextT);
+            }
+            dirtyRef.current = true;
           }
-          dirtyRef.current = true;
         }
 
         if (dirtyRef.current) {

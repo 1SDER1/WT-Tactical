@@ -1,16 +1,21 @@
 import React, { useImperativeHandle, useRef } from 'react';
-import type { BattleEvent } from '../types/api';
 import { formatTime } from '../utils/format';
 
 export interface TimelineBarHandle {
   setTime: (t: number) => void;
 }
 
+export interface TimelineTickEvent {
+  t: number;
+  type: string;
+  is_target_victim?: boolean;
+}
+
 interface TimelineBarProps {
   durationSec: number;
   isPlaying: boolean;
   playbackSpeed: number;
-  events: BattleEvent[];
+  events: TimelineTickEvent[];
   disabled: boolean;
   onTogglePlay: () => void;
   onSpeedChange: (speed: number) => void;
@@ -77,11 +82,12 @@ export const TimelineBar = React.forwardRef<TimelineBarHandle, TimelineBarProps>
           <div className="timeline-event-ticks" aria-hidden="true">
             {events.map((ev, idx) => {
               if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') return null;
+              const tickKind = ev.type === 'kill' && ev.is_target_victim ? 'death' : ev.type;
               const pct = Math.max(0, Math.min(100, (ev.t / safeDuration) * 100));
               return (
                 <span
                   key={`${ev.t}-${idx}`}
-                  className={`timeline-tick tick-${ev.type}`}
+                  className={`timeline-tick tick-${tickKind}`}
                   style={{ left: `${pct}%` }}
                 />
               );

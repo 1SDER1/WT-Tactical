@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build War Thunder Replay Analyzer local catalogs from unpacked VROMFS JSONs
+Build WT Tactical local catalogs from unpacked VROMFS JSONs
 (data/unpacked/{char,aces,mis}) and WT-Plotter's map_index.json:
 
   1. data/catalog/vehicles_catalog.json

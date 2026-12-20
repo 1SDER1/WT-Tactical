@@ -12,7 +12,7 @@ var (
 	vehicleCatalogMap = map[string]string{}
 )
 
-// LoadVehicleCatalog loads data/catalog/vehicles_catalog.json (built from E:\WarThunder\char.vromfs.bin)
+// LoadVehicleCatalog loads data/catalog/vehicles_catalog.json (built from <WarThunder>/char.vromfs.bin)
 // so ClassifyVehicle returns exact War Thunder classes for all 2500+ vehicles.
 func LoadVehicleCatalog(jsonPath string) error {
 	b, err := os.ReadFile(jsonPath)

@@ -1,4 +1,4 @@
-# War Thunder Replay Analyzer — Project Rules
+# WT Tactical — Project Rules
 
 ## Stack & Environment (Windows)
 - **Backend / Parser:** Go 1.26 (`backend/`), pure Go (avoid CGO on Windows so `go build` works with zero C compiler).

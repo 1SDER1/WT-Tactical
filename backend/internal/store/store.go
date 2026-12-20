@@ -161,6 +161,20 @@ func (s *Store) List(filter ListFilter) []model.BattleMeta {
 					break
 				}
 			}
+			if !matched && m.AuthorName != "" && strings.Contains(strings.ToLower(m.AuthorName), playerQ) {
+				matched = true
+			}
+			if !matched && m.AuthorUID != "" && strings.EqualFold(m.AuthorUID, playerQ) {
+				matched = true
+			}
+			if !matched {
+				for _, uid := range m.PlayerUIDs {
+					if strings.EqualFold(uid, playerQ) {
+						matched = true
+						break
+					}
+				}
+			}
 			if !matched {
 				continue
 			}

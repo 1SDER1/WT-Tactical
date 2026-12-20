@@ -97,7 +97,9 @@ const KNOWN_MAPS: Record<string, string> = {
   avg_mozdok: 'Моздок',
   avg_kursk: 'Огненная дуга',
   avg_sinai: 'Синай',
+  avg_egypt_sinai: 'Пески Синая',
   avg_tunisia_desert: 'Тунис',
+  avg_africa_desert: 'Тунис (Пустыня)',
   avg_karelia_forest_a: 'Карелия',
   avg_kuban: 'Кубань',
   avg_karpaty_passage: 'Карпаты',
@@ -108,21 +110,33 @@ const KNOWN_MAPS: Record<string, string> = {
   avg_maginot: 'Линия Мажино',
   avg_american_valley: 'Американская пустыня',
   avg_italy: 'Кампания (Италия)',
+  avg_lazzaro_italy_new_city: 'Кампания',
   avg_sweden: 'Швеция',
   avg_alaska_town: 'Аляска',
   avg_vietnam_hills: 'Вьетнам',
   avg_breslau: 'Бреслау',
   avg_sun_city: 'Солнечный город',
   avg_seversk_13: 'Северск-13',
+  avg_soviet_suburban: 'Северск-13',
+  avg_soviet_suburban_snow: 'Северск-13 (Зима)',
+  avg_soviet_range: 'Тестовый полигон-2271',
   avg_abandoned_factory: 'Заброшенный завод',
+  avg_abandoned_town: 'Заброшенный город',
   avg_syria: 'Ближний Восток',
   avg_middle_east: 'Ближний Восток',
   avg_cargo_port: 'Грузовой порт',
+  avg_container_port: 'Грузовой порт',
   avg_port_novorossiysk: 'Порт Новороссийск',
   avg_arctic: 'Арктика',
   avg_iberian_castle: 'Иберийская крепость',
   avg_holland: 'Северная Голландия',
+  avg_netherlands: 'Северная Голландия',
   avg_flanders: 'Фландрия',
+  avg_vlaanderen: 'Фландрия',
+  avg_western_europe: 'Европейская провинция',
+  avg_northern_india: 'Прув (Северная Индия)',
+  avg_northern_valley: 'Северная долина',
+  avg_ardennes: 'Арденны',
   avg_red_desert: 'Красная пустыня',
   avg_aral_sea: 'Аральское море',
   avg_spaceport: 'Космодром',
@@ -132,6 +146,7 @@ const KNOWN_MAPS: Record<string, string> = {
   avg_frozen_pass: 'Ледяной перевал',
   avg_ash_river: 'Пепельная река',
   avg_jungle: 'Джунгли',
+  avg_falklands: 'Фолклендские острова',
 };
 
 export function formatMapLabel(levelId: string): string {
@@ -159,7 +174,7 @@ export function shortSessionId(sessionId: string): string {
   return `${sessionId.slice(0, 4)}…${sessionId.slice(-6)}`;
 }
 
-// High-contrast palette for multi-battle target trajectories
+// High-contrast 20-color palette for multi-battle target trajectories
 export const OVERLAY_TRACK_COLORS = [
   '#f59e0b', // amber gold
   '#22d3ee', // cyan
@@ -173,6 +188,14 @@ export const OVERLAY_TRACK_COLORS = [
   '#4ade80', // green
   '#38bdf8', // light blue
   '#fda4af', // pink
+  '#c084fc', // purple
+  '#2dd4bf', // teal
+  '#fbbf24', // warm gold
+  '#818cf8', // indigo
+  '#a3e635', // lime
+  '#f472b6', // hot pink
+  '#67e8f9', // ice cyan
+  '#fb923c', // tangerine
 ];
 
 export function getOverlayTrackColor(index: number): string {

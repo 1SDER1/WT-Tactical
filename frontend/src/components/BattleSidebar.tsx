@@ -56,12 +56,12 @@ export function BattleSidebar({
   const [hideDemo, setHideDemo] = useState(false);
 
   const uniqueLevels = useMemo(() => {
-    const set = new Set<string>();
+    const counts = new Map<string, number>();
     for (const b of battles) {
       if (hideDemo && b.source === 'demo') continue;
-      if (b.level_id) set.add(b.level_id);
+      if (b.level_id) counts.set(b.level_id, (counts.get(b.level_id) ?? 0) + 1);
     }
-    return Array.from(set).sort();
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }, [battles, hideDemo]);
 
   const demoCount = useMemo(
@@ -87,7 +87,7 @@ export function BattleSidebar({
     });
   }, [battles, hideDemo, searchPlayer, filterLevelId, filterBattleType]);
 
-  const activeMapForBulk = filterLevelId || overlayLevelId || uniqueLevels[0] || '';
+  const activeMapForBulk = filterLevelId || overlayLevelId || uniqueLevels[0]?.[0] || '';
   const selectedSet = useMemo(() => new Set(overlaySelectedIds), [overlaySelectedIds]);
 
   return (
@@ -115,9 +115,9 @@ export function BattleSidebar({
             aria-label="Фильтр по карте"
           >
             <option value="">Все карты</option>
-            {uniqueLevels.map((lvl) => (
+            {uniqueLevels.map(([lvl, cnt]) => (
               <option key={lvl} value={lvl}>
-                {lvl}
+                {formatMapLabel(lvl)} ({cnt})
               </option>
             ))}
           </select>

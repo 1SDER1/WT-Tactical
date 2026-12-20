@@ -96,7 +96,7 @@ func main() {
 	if len(*addr) > 0 && (*addr)[0] == ':' {
 		healthURL = "http://localhost" + *addr + "/api/health"
 	}
-	log.Printf("War Thunder Replay Analyzer API v%s listening on %s", api.APIVersion, *addr)
+	log.Printf("WT Tactical API v%s listening on %s", api.APIVersion, *addr)
 	log.Printf("  data dir   : %s (%d battles, %d maps)", absData, battleCount, mapCount)
 	log.Printf("  static dir : %s", staticStatus)
 	log.Printf("  health     : %s", healthURL)

@@ -21,7 +21,7 @@ OUT_DIR = ROOT / "data" / "maps_webp"
 
 MAP_INDEX_URL = "https://raw.githubusercontent.com/Sgambe33/WT-Plotter/main/assets/map_index.json"
 MAP_IMAGE_BASE_URL = "https://raw.githubusercontent.com/Sgambe33/WT-Plotter/main/assets/map_images"
-USER_AGENT = "wt-replay-analyzer/1.0"
+USER_AGENT = "wt-tactical/1.0"
 
 
 def is_valid_webp(path: Path) -> bool:

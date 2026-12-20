@@ -41,6 +41,7 @@ const DEFAULT_SINGLE_FILTERS: SingleBattleFilters = {
   showEnemies: true,
   showLookCones: true,
   showEvents: true,
+  showShotLines: true,
   showWrecks: true,
   showZones: true,
   showBarriers: true,
@@ -51,19 +52,43 @@ const DEFAULT_SINGLE_FILTERS: SingleBattleFilters = {
 
 const DEFAULT_OVERLAY_FILTERS: OverlayFilters = {
   playerName: '',
-  heatmapLayer: 'enemies',
+  heatmapLayer: 'off',
   heatmapOpacity: 0.72,
   teamFilter: 0,
+  missionMode: '',
+  vehicles: [],
   tMinMin: 0,
-  tMaxMin: 15,
+  tMaxMin: 25,
+  trailMode: 'up_to_t',
+  showFullGhost: true,
+  myActionsOnly: true,
   showEvents: true,
+  showShotLines: true,
   showZones: true,
   showBarriers: true,
   showAirBases: true,
   hiddenSessionIds: {},
+  hoveredSessionId: null,
 };
 
 function findMostCommonPlayer(battles: BattleMeta[]): string {
+  // Prefer unmasked local replay author_name (e.g. PlayerOne) when present
+  const authorCounts = new Map<string, number>();
+  for (const b of battles) {
+    if (b.author_name) {
+      authorCounts.set(b.author_name, (authorCounts.get(b.author_name) ?? 0) + 1);
+    }
+  }
+  let bestAuthor = '';
+  let bestAuthorCount = 0;
+  for (const [name, c] of authorCounts.entries()) {
+    if (c > bestAuthorCount) {
+      bestAuthor = name;
+      bestAuthorCount = c;
+    }
+  }
+  if (bestAuthor) return bestAuthor;
+
   const counts = new Map<string, number>();
   for (const b of battles) {
     for (const name of b.player_names || []) {
@@ -236,21 +261,31 @@ export function App() {
         }
         const sameMapBattles = counts.get(targetLvl) ?? [];
         if (targetLvl && sameMapBattles.length > 0) {
+          const levelChanged = targetLvl !== overlayLevelId;
           setOverlayLevelId(targetLvl);
           setOverlaySelectedIds(sameMapBattles.map((b) => b.session_id));
-          if (!overlayFilters.playerName) {
-            const common = findMostCommonPlayer(sameMapBattles);
-            if (common) {
-              setOverlayFilters((prev) => ({ ...prev, playerName: common }));
-            }
+          const common = !overlayFilters.playerName ? findMostCommonPlayer(sameMapBattles) : '';
+          if (levelChanged || common) {
+            setOverlayFilters((prev) => ({
+              ...prev,
+              ...(levelChanged ? { missionMode: '', vehicles: [] } : {}),
+              ...(common ? { playerName: common } : {}),
+            }));
           }
         }
       }
     },
-    [activeBattle?.level_id, battles, overlayFilters.playerName, overlaySelectedIds.length]
+    [
+      activeBattle?.level_id,
+      battles,
+      overlayFilters.playerName,
+      overlayLevelId,
+      overlaySelectedIds.length,
+    ]
   );
 
   // Fetch multi-battle overlay whenever overlay selection or parameters change
+  const lastOverlayLevelRef = useRef<string>('');
   useEffect(() => {
     if (mode !== 'overlay') return;
     if (!overlayLevelId || overlaySelectedIds.length === 0) {
@@ -266,12 +301,28 @@ export function App() {
         session_ids: overlaySelectedIds,
         player_name: overlayFilters.playerName.trim(),
         team_filter: overlayFilters.teamFilter,
+        mission_mode: overlayFilters.missionMode || undefined,
+        vehicles: overlayFilters.vehicles.length > 0 ? overlayFilters.vehicles : undefined,
         t_min: Math.max(0, overlayFilters.tMinMin * 60),
         t_max: Math.max(overlayFilters.tMinMin * 60 + 10, overlayFilters.tMaxMin * 60),
         heatmap_grid: 48,
       })
         .then((res) => {
-          if (!cancelled) setOverlayData(res);
+          if (cancelled) return;
+          setOverlayData(res);
+          const maxDur = Math.max(0, res.max_duration_sec || 0);
+          if (lastOverlayLevelRef.current !== res.level_id) {
+            lastOverlayLevelRef.current = res.level_id;
+            setIsPlaying(false);
+            setInitialTime(maxDur);
+            timelineRef.current?.setTime(maxDur);
+            mapCanvasRef.current?.setTime(maxDur);
+          } else {
+            const cur = mapCanvasRef.current?.getTime() ?? maxDur;
+            const clamped = maxDur > 0 ? Math.min(cur, maxDur) : 0;
+            timelineRef.current?.setTime(clamped);
+            mapCanvasRef.current?.setTime(clamped);
+          }
         })
         .catch((err) => {
           if (!cancelled) {
@@ -293,6 +344,8 @@ export function App() {
     overlaySelectedIds,
     overlayFilters.playerName,
     overlayFilters.teamFilter,
+    overlayFilters.missionMode,
+    overlayFilters.vehicles,
     overlayFilters.tMinMin,
     overlayFilters.tMaxMin,
     showToast,
@@ -385,8 +438,17 @@ export function App() {
       ) {
         return;
       }
-      if (e.code === 'Space' && mode === 'single' && activeBattle) {
+      if (e.code === 'Space' && ((mode === 'single' && activeBattle) || (mode === 'overlay' && overlayData))) {
         e.preventDefault();
+        const maxDur =
+          mode === 'single'
+            ? activeBattle?.duration_sec ?? 0
+            : overlayData?.max_duration_sec ?? 0;
+        const cur = mapCanvasRef.current?.getTime() ?? 0;
+        if (!isPlaying && maxDur > 0 && cur >= Math.max(0, maxDur - 0.5)) {
+          mapCanvasRef.current?.setTime(0);
+          timelineRef.current?.setTime(0);
+        }
         setIsPlaying((prev) => !prev);
       } else if (
         (e.key === 'r' || e.key === 'R' || e.key === 'к' || e.key === 'К') &&
@@ -397,7 +459,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, activeBattle]);
+  }, [mode, activeBattle, overlayData, isPlaying]);
 
   const handleToggleOverlayBattle = useCallback(
     (battle: BattleMeta) => {
@@ -406,17 +468,30 @@ export function App() {
         setOverlaySelectedIds([battle.session_id]);
         setOverlayFilters((prev) => ({
           ...prev,
+          missionMode: '',
+          vehicles: [],
           hiddenSessionIds: {},
           playerName: prev.playerName || battle.player_names?.[0] || '',
         }));
         return;
       }
 
+      const levelChanged = battle.level_id !== overlayLevelId;
       setOverlayLevelId(battle.level_id);
+      if (levelChanged) {
+        setOverlayFilters((prev) => ({
+          ...prev,
+          missionMode: '',
+          vehicles: [],
+        }));
+      }
       setOverlaySelectedIds((prev) => {
         if (prev.includes(battle.session_id)) {
           const next = prev.filter((id) => id !== battle.session_id);
-          if (next.length === 0) setOverlayLevelId('');
+          if (next.length === 0) {
+            setOverlayLevelId('');
+            setOverlayFilters((p) => ({ ...p, missionMode: '', vehicles: [] }));
+          }
           return next;
         }
         return [...prev, battle.session_id];
@@ -428,18 +503,18 @@ export function App() {
   const handleSelectAllOnMap = useCallback(
     (levelId: string) => {
       const matching = battles.filter((b) => b.level_id === levelId);
+      const levelChanged = levelId !== overlayLevelId;
       setOverlayLevelId(levelId);
       setOverlaySelectedIds(matching.map((b) => b.session_id));
       const common = findMostCommonPlayer(matching);
-      if (common) {
-        setOverlayFilters((prev) => ({
-          ...prev,
-          playerName: prev.playerName || common,
-          hiddenSessionIds: {},
-        }));
-      }
+      setOverlayFilters((prev) => ({
+        ...prev,
+        ...(levelChanged ? { missionMode: '', vehicles: [] } : {}),
+        playerName: prev.playerName || common || '',
+        hiddenSessionIds: {},
+      }));
     },
-    [battles]
+    [battles, overlayLevelId]
   );
 
   const handleDeleteBattle = useCallback(
@@ -526,14 +601,30 @@ export function App() {
   }, []);
 
   const handleTogglePlay = useCallback(() => {
-    if (!activeBattle) return;
+    const maxDur =
+      mode === 'single'
+        ? activeBattle?.duration_sec ?? 0
+        : overlayData?.max_duration_sec ?? 0;
+    if (maxDur <= 0) return;
     const cur = mapCanvasRef.current?.getTime() ?? 0;
-    if (!isPlaying && cur >= Math.max(0, activeBattle.duration_sec - 0.5)) {
+    if (!isPlaying && cur >= Math.max(0, maxDur - 0.5)) {
       mapCanvasRef.current?.setTime(0);
       timelineRef.current?.setTime(0);
     }
     setIsPlaying((prev) => !prev);
-  }, [activeBattle, isPlaying]);
+  }, [mode, activeBattle, overlayData, isPlaying]);
+
+  const overlayTimelineEvents = useMemo(() => {
+    if (!overlayData?.events) return [];
+    return overlayData.events.filter((ev) => {
+      if (overlayFilters.hiddenSessionIds[ev.session_id]) return false;
+      if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') return false;
+      if (overlayFilters.myActionsOnly) {
+        return Boolean(ev.is_target_actor || ev.is_target_victim);
+      }
+      return true;
+    });
+  }, [overlayData, overlayFilters.hiddenSessionIds, overlayFilters.myActionsOnly]);
 
   const overlayCandidatePlayers = useMemo(() => {
     const selectedSet = new Set(overlaySelectedIds);
@@ -596,6 +687,7 @@ export function App() {
             setOverlaySelectedIds([]);
             setOverlayLevelId('');
             setOverlayData(null);
+            setOverlayFilters((prev) => ({ ...prev, missionMode: '', vehicles: [] }));
           }}
           onDeleteBattle={(id) => void handleDeleteBattle(id)}
           onDownloadServerReplay={(id) => void handleDownloadServerReplay(id)}
@@ -626,19 +718,25 @@ export function App() {
             loading={mode === 'single' ? loadingBattle : loadingOverlay}
           />
 
-          {mode === 'single' && (
-            <TimelineBar
-              ref={timelineRef}
-              durationSec={activeBattle?.duration_sec ?? 0}
-              isPlaying={isPlaying}
-              playbackSpeed={playbackSpeed}
-              events={activeBattle?.events ?? []}
-              disabled={!activeBattle || !activeBattle.telemetry_quality.has_positions}
-              onTogglePlay={handleTogglePlay}
-              onSpeedChange={setPlaybackSpeed}
-              onScrub={handleScrub}
-            />
-          )}
+          <TimelineBar
+            ref={timelineRef}
+            durationSec={
+              mode === 'single'
+                ? activeBattle?.duration_sec ?? 0
+                : overlayData?.max_duration_sec ?? 0
+            }
+            isPlaying={isPlaying}
+            playbackSpeed={playbackSpeed}
+            events={mode === 'single' ? activeBattle?.events ?? [] : overlayTimelineEvents}
+            disabled={
+              mode === 'single'
+                ? !activeBattle || !activeBattle.telemetry_quality.has_positions
+                : !overlayData || (overlayData.player_tracks?.length ?? 0) === 0
+            }
+            onTogglePlay={handleTogglePlay}
+            onSpeedChange={setPlaybackSpeed}
+            onScrub={handleScrub}
+          />
         </section>
 
         <RightPanel
@@ -682,6 +780,24 @@ export function App() {
               },
             }))
           }
+          onSoloOverlayTrack={(sessionId) =>
+            setOverlayFilters((prev) => {
+              const tracks = overlayData?.player_tracks ?? [];
+              const next: Record<string, boolean> = {};
+              for (const t of tracks) {
+                if (t.session_id !== sessionId) next[t.session_id] = true;
+              }
+              return { ...prev, hiddenSessionIds: next, hoveredSessionId: null };
+            })
+          }
+          onShowAllOverlayTracks={() =>
+            setOverlayFilters((prev) => ({ ...prev, hiddenSessionIds: {} }))
+          }
+          onOpenBattle={(sessionId) => {
+            setIsPlaying(false);
+            setMode('single');
+            setSelectedSessionId(sessionId);
+          }}
         />
       </main>
 

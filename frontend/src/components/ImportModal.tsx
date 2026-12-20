@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   importByUrl,
   importDemo,
   importFiles,
+  importLocalBatch,
   importLocalReplay,
   listLocalReplays,
 } from '../api/client';
@@ -24,7 +25,7 @@ interface ImportModalProps {
 
 type ImportTab = 'url' | 'files' | 'local';
 
-const DEFAULT_LOCAL_DIR = 'E:\\WarThunder\\Replays';
+const DEFAULT_LOCAL_DIR = '';
 
 export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [activeTab, setActiveTab] = useState<ImportTab>('url');
@@ -40,8 +41,10 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [scanningLocal, setScanningLocal] = useState(false);
   const [localWarning, setLocalWarning] = useState<string | null>(null);
   const [importingLocalPath, setImportingLocalPath] = useState<string | null>(null);
+  const [localMapFilter, setLocalMapFilter] = useState<string>('');
+  const [localTanksOnly, setLocalTanksOnly] = useState<boolean>(true);
 
-  const [busyAction, setBusyAction] = useState<'url' | 'files' | 'demo' | 'local' | null>(null);
+  const [busyAction, setBusyAction] = useState<'url' | 'files' | 'demo' | 'local' | 'batch' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -51,6 +54,9 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     setScanningLocal(true);
     try {
       const res = await listLocalReplays(dirToScan);
+      if (res.dir) {
+        setLocalDir(res.dir);
+      }
       setLocalReplays(res.replays ?? []);
       setLocalScanned(true);
       if (res.error) {
@@ -71,6 +77,24 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
       void handleScanLocal(localDir);
     }
   }, [open, activeTab, localScanned, scanningLocal, localDir, handleScanLocal]);
+
+  const filteredLocalReplays = useMemo(() => {
+    return localReplays.filter((item) => {
+      if (localTanksOnly && item.is_tank === false) return false;
+      if (localMapFilter && item.level_id !== localMapFilter) return false;
+      return true;
+    });
+  }, [localReplays, localTanksOnly, localMapFilter]);
+
+  const localMapCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of localReplays) {
+      if (localTanksOnly && item.is_tank === false) continue;
+      if (!item.level_id) continue;
+      counts.set(item.level_id, (counts.get(item.level_id) ?? 0) + 1);
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  }, [localReplays, localTanksOnly]);
 
   if (!open) return null;
 
@@ -127,6 +151,32 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     } finally {
       setBusyAction(null);
       setImportingLocalPath(null);
+    }
+  };
+
+  const handleImportLocalBatchAction = async () => {
+    const paths = filteredLocalReplays
+      .filter((r) => !r.already_imported)
+      .map((r) => r.path);
+    if (paths.length === 0) {
+      setError('Все отфильтрованные реплеи уже импортированы.');
+      return;
+    }
+    setError(null);
+    setBusyAction('batch');
+    try {
+      const res = await importLocalBatch({ paths, skip_existing: true });
+      const label = localMapFilter ? formatMapLabel(localMapFilter) : 'выбранные локальные';
+      onImported(
+        res.imported ?? [],
+        `Импортировано ${res.imported?.length ?? 0} боёв (${label})${res.skipped ? `, пропущено: ${res.skipped}` : ''}.`
+      );
+      await handleScanLocal(localDir);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ошибка массового импорта реплеев');
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -334,7 +384,7 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
                   className="input"
                   value={localDir}
                   onChange={(e) => setLocalDir(e.target.value)}
-                  placeholder="E:\WarThunder\Replays"
+                  placeholder="C:\Program Files (x86)\Steam\steamapps\common\War Thunder\Replays"
                   disabled={scanningLocal || busyAction !== null}
                 />
                 <button
@@ -348,17 +398,58 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
 
               {localWarning && <div className="alert-warn">{localWarning}</div>}
 
+              {!scanningLocal && localReplays.length > 0 && (
+                <div className="local-batch-bar">
+                  <select
+                    className="select select-sm"
+                    value={localMapFilter}
+                    onChange={(e) => setLocalMapFilter(e.target.value)}
+                    aria-label="Фильтр по карте"
+                  >
+                    <option value="">
+                      Все карты ({filteredLocalReplays.length})
+                    </option>
+                    {localMapCounts.map(([lvl, cnt]) => (
+                      <option key={lvl} value={lvl}>
+                        {formatMapLabel(lvl)} — {cnt}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="sidebar-toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={localTanksOnly}
+                      onChange={(e) => setLocalTanksOnly(e.target.checked)}
+                    />
+                    <span>Только ТРБ/танки</span>
+                  </label>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={
+                      busyAction !== null ||
+                      filteredLocalReplays.filter((r) => !r.already_imported).length === 0
+                    }
+                    onClick={() => void handleImportLocalBatchAction()}
+                  >
+                    {busyAction === 'batch'
+                      ? 'Импорт…'
+                      : `Импорт новых (${filteredLocalReplays.filter((r) => !r.already_imported).length})`}
+                  </button>
+                </div>
+              )}
+
               <div className="local-replays-list">
                 {scanningLocal && (
                   <div className="local-replays-empty">Сканирование папки с реплеями…</div>
                 )}
-                {!scanningLocal && localScanned && localReplays.length === 0 && !localWarning && (
+                {!scanningLocal && localScanned && filteredLocalReplays.length === 0 && !localWarning && (
                   <div className="local-replays-empty">
-                    Файлы <code>.wrpl</code> в указанной папке не найдены.
+                    Файлы <code>.wrpl</code> по текущему фильтру не найдены.
                   </div>
                 )}
                 {!scanningLocal &&
-                  localReplays.map((item) => {
+                  filteredLocalReplays.map((item) => {
                     const missionModeRu = formatMissionMode(item.mission_mode, item.mission_file);
                     const isImportingThis = importingLocalPath === item.path;
                     return (
@@ -380,6 +471,9 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
                               <span className="badge badge-server">Серверный</span>
                             ) : (
                               <span className="badge badge-local">Локальный</span>
+                            )}
+                            {item.already_imported && (
+                              <span className="badge badge-server">В базе</span>
                             )}
                           </div>
                           {missionModeRu && (

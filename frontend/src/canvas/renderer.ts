@@ -12,10 +12,14 @@ import type {
   OverlayEvent,
   OverlayFilters,
   OverlayHeatmap,
+  OverlayProjectileTrack,
   OverlayResponse,
   PlayerSummary,
+  ProjectilePoint,
+  ProjectileTrack,
   SingleBattleFilters,
   TrackPoint,
+  VehicleClass,
 } from '../types/api';
 import { formatTime, formatVehicleName, getOverlayTrackColor, shortSessionId } from '../utils/format';
 import {
@@ -1198,6 +1202,511 @@ function drawEventIcon(
   ctx.restore();
 }
 
+type ShotEventLike = Pick<
+  BattleEvent,
+  | 't'
+  | 'actor_name'
+  | 'target_name'
+  | 'x'
+  | 'y'
+  | 'z'
+  | 'actor_x'
+  | 'actor_y'
+  | 'actor_z'
+  | 'has_actor_pos'
+  | 'launch_t'
+  | 'is_air_weapon'
+  | 'weapon'
+>;
+
+function drawShotTrajectory(
+  ctx: CanvasRenderingContext2D,
+  ev: ShotEventLike,
+  currentTime: number,
+  bounds: MapBounds,
+  vp: ViewportRect,
+  color: string,
+  hitTargets: HoverTarget[],
+  options: {
+    baseAlpha: number;
+    isHovered?: boolean;
+    isDimmed?: boolean;
+    battleLabel?: string;
+  }
+): void {
+  if (!ev.has_actor_pos || ev.actor_x == null || ev.actor_z == null) return;
+
+  const dx = ev.x - ev.actor_x;
+  const dz = ev.z - ev.actor_z;
+  const dist = Math.hypot(dx, dz);
+  if (!Number.isFinite(dist) || dist <= 15) return;
+
+  const [ax, ay] = worldToScreen(ev.actor_x, ev.actor_z, bounds, vp);
+  const [tx, ty] = worldToScreen(ev.x, ev.z, bounds, vp);
+  const sdx = tx - ax;
+  const sdy = ty - ay;
+  const sLen = Math.hypot(sdx, sdy);
+  if (sLen < 2) return;
+  const ang = Math.atan2(sdy, sdx);
+
+  const isAir = Boolean(ev.is_air_weapon);
+  const hasFlightPhase = ev.launch_t != null && ev.launch_t < ev.t - 0.5;
+  const isInFlight =
+    hasFlightPhase && currentTime >= (ev.launch_t as number) && currentTime < ev.t;
+  const isRecentKill = currentTime >= ev.t && currentTime - ev.t <= 12;
+  const isHovered = Boolean(options.isHovered);
+  const isDimmed = Boolean(options.isDimmed);
+
+  const lineAlpha = isDimmed
+    ? 0.14
+    : isHovered
+      ? 0.95
+      : isRecentKill
+        ? 0.95
+        : options.baseAlpha;
+  const lineWidth = isHovered ? 2.1 : isRecentKill ? 2.0 : 1.45;
+
+  ctx.save();
+  if (isInFlight) {
+    const launchT = ev.launch_t as number;
+    const frac = Math.max(0, Math.min(1, (currentTime - launchT) / (ev.t - launchT)));
+    const px = ax + sdx * frac;
+    const py = ay + sdy * frac;
+
+    // Full faint target guide line from drop/launch point to impact
+    ctx.save();
+    ctx.globalAlpha = isDimmed ? 0.08 : isHovered ? 0.42 : 0.3;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.restore();
+
+    // Bright active segment from drop/launch point to current ordnance position
+    ctx.save();
+    ctx.globalAlpha = isDimmed ? 0.25 : 0.98;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 6;
+    ctx.setLineDash(isAir ? [8, 4] : [5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Glowing projectile / bomb dot moving along the trajectory
+    ctx.beginPath();
+    ctx.arc(px, py, 6.2, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = isDimmed ? 0.15 : 0.28;
+    ctx.fill();
+
+    ctx.globalAlpha = isDimmed ? 0.35 : 1;
+    ctx.beginPath();
+    ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+    ctx.restore();
+  } else {
+    ctx.globalAlpha = lineAlpha;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    if (isHovered) {
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 6;
+    }
+    ctx.setLineDash(isAir ? [8, 4] : [5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
+
+    // Small directional arrowhead pointing at (x, z)
+    const tipPull = sLen > 14 ? 5.5 : 0;
+    const tipX = tx - Math.cos(ang) * tipPull;
+    const tipY = ty - Math.sin(ang) * tipPull;
+    const arrowLen = isHovered || isRecentKill ? 7.5 : 6.2;
+    const arrowHalfW = isHovered || isRecentKill ? 3.8 : 3.1;
+    ctx.save();
+    ctx.translate(tipX, tipY);
+    ctx.rotate(ang);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(-arrowLen, -arrowHalfW);
+    ctx.lineTo(-arrowLen * 0.72, 0);
+    ctx.lineTo(-arrowLen, arrowHalfW);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Origin marker at (actor_x, actor_z)
+  ctx.globalAlpha = isDimmed
+    ? 0.18
+    : isInFlight || isHovered || isRecentKill
+      ? 0.96
+      : Math.max(0.65, lineAlpha);
+  if (isAir) {
+    const r = 4.5;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay - r);
+    ctx.lineTo(ax + r, ay);
+    ctx.lineTo(ax, ay + r);
+    ctx.lineTo(ax - r, ay);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(9, 14, 22, 0.92)';
+    ctx.fill();
+    ctx.lineWidth = 1.7;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+  } else {
+    const r = 3.2;
+    ctx.beginPath();
+    ctx.arc(ax, ay, r, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(9, 14, 22, 0.92)';
+    ctx.fill();
+    ctx.lineWidth = 1.7;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  const lines: string[] = [];
+  if (options.battleLabel) {
+    lines.push(`${options.battleLabel} · ${formatTime(ev.launch_t ?? ev.t)}`);
+  }
+  lines.push(`${ev.actor_name || '?'} → ${ev.target_name || '?'}`);
+  if (ev.weapon) {
+    lines.push(`Оружие: ${formatVehicleName(ev.weapon)}`);
+  }
+  lines.push(`Дистанция: ${Math.round(dist)} м`);
+  if (isAir) {
+    if (ev.actor_y != null) {
+      lines.push(`Высота сброса: ${Math.round(ev.actor_y)} м`);
+    }
+    if (ev.launch_t != null && ev.t >= ev.launch_t) {
+      lines.push(`Время полёта: ${(ev.t - ev.launch_t).toFixed(1)} с`);
+    }
+  }
+
+  hitTargets.push({
+    kind: 'event',
+    screenX: ax,
+    screenY: ay,
+    radius: isAir ? 8 : 7,
+    title: isAir ? 'Сброс / пуск (авиация)' : 'Позиция выстрела',
+    lines,
+    accentColor: color,
+    jumpTime: ev.launch_t ?? ev.t,
+  });
+}
+
+function sampleProjectileAtTime(
+  points: ProjectilePoint[],
+  t: number
+): { x: number; y: number; z: number; vx: number; vz: number; lastIdx: number } {
+  const n = points.length;
+  if (n === 1 || t <= points[0].t) {
+    const p0 = points[0];
+    const p1 = n > 1 ? points[1] : p0;
+    return { x: p0.x, y: p0.y, z: p0.z, vx: p1.x - p0.x, vz: p1.z - p0.z, lastIdx: 0 };
+  }
+  const last = points[n - 1];
+  if (t >= last.t) {
+    const prev = points[n - 2];
+    return { x: last.x, y: last.y, z: last.z, vx: last.x - prev.x, vz: last.z - prev.z, lastIdx: n - 1 };
+  }
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].t <= t) lo = mid;
+    else hi = mid;
+  }
+
+  const a = points[lo];
+  const b = points[lo + 1];
+  const dt = b.t - a.t;
+  const frac = dt > 1e-6 ? Math.max(0, Math.min(1, (t - a.t) / dt)) : 0;
+  let vx = b.x - a.x;
+  let vz = b.z - a.z;
+  if (vx === 0 && vz === 0 && lo > 0) {
+    vx = a.x - points[lo - 1].x;
+    vz = a.z - points[lo - 1].z;
+  }
+  return {
+    x: a.x + (b.x - a.x) * frac,
+    y: a.y + (b.y - a.y) * frac,
+    z: a.z + (b.z - a.z) * frac,
+    vx,
+    vz,
+    lastIdx: lo,
+  };
+}
+
+function drawProjectileTrajectory(
+  ctx: CanvasRenderingContext2D,
+  proj: ProjectileTrack,
+  currentTime: number,
+  bounds: MapBounds,
+  vp: ViewportRect,
+  color: string,
+  hitTargets: HoverTarget[],
+  options: {
+    baseAlpha: number;
+    isHovered?: boolean;
+    isDimmed?: boolean;
+    forceFull?: boolean;
+    battleLabel?: string;
+  }
+): void {
+  const points = proj.points;
+  if (!points || points.length === 0) return;
+
+  const forceFull = Boolean(options.forceFull);
+  if (!forceFull && currentTime < proj.launch_t) return;
+
+  const isHovered = Boolean(options.isHovered);
+  const isDimmed = Boolean(options.isDimmed);
+  const isInFlight = !forceFull && currentTime >= proj.launch_t && currentTime <= proj.end_t;
+  const isRecentImpact = !forceFull && currentTime > proj.end_t && currentTime - proj.end_t <= 15;
+  const dashPattern =
+    proj.kind === 'bomb' ? [7, 4] : proj.kind === 'sam_atgm' ? [4, 3] : [6, 3];
+
+  const [sx0, sy0] = worldToScreen(points[0].x, points[0].z, bounds, vp);
+  const lastPt = points[points.length - 1];
+  const [sxLast, syLast] = worldToScreen(lastPt.x, lastPt.z, bounds, vp);
+
+  // Compute path distance & max altitude for tooltip
+  let pathDist = 0;
+  let maxY = points[0].y;
+  for (let i = 0; i < points.length; i++) {
+    if (points[i].y > maxY) maxY = points[i].y;
+    if (i > 0) {
+      pathDist += Math.hypot(
+        points[i].x - points[i - 1].x,
+        points[i].y - points[i - 1].y,
+        points[i].z - points[i - 1].z
+      );
+    }
+  }
+  if (pathDist < 1 && points.length >= 2) {
+    pathDist = Math.hypot(lastPt.x - points[0].x, lastPt.y - points[0].y, lastPt.z - points[0].z);
+  }
+
+  const kindLabel =
+    proj.kind === 'bomb'
+      ? 'УАБ / Бомба'
+      : proj.kind === 'sam_atgm'
+        ? 'ЗУР / ПТУР'
+        : proj.kind === 'missile'
+          ? 'Ракета'
+          : 'Боеприпас';
+
+  const lines: string[] = [];
+  if (options.battleLabel) {
+    lines.push(`${options.battleLabel} · ${formatTime(proj.launch_t)}`);
+  }
+  if (proj.owner_name) {
+    lines.push(`Пуск: ${proj.owner_name}`);
+  }
+  if (proj.weapon) {
+    lines.push(`Оружие: ${formatVehicleName(proj.weapon)}`);
+  }
+  lines.push(`Время полёта: ${Math.max(0, proj.end_t - proj.launch_t).toFixed(1)} с`);
+  lines.push(`Дистанция: ${Math.round(pathDist)} м`);
+  lines.push(`Макс. высота: ${Math.round(maxY)} м`);
+
+  ctx.save();
+
+  if (isInFlight) {
+    // Faint full-curve preview
+    if (points.length >= 2) {
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.08 : isHovered ? 0.42 : 0.22;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 5]);
+      ctx.beginPath();
+      ctx.moveTo(sx0, sy0);
+      for (let i = 1; i < points.length; i++) {
+        const [px, py] = worldToScreen(points[i].x, points[i].z, bounds, vp);
+        ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Active flight curve up to live interpolated head
+    const head = sampleProjectileAtTime(points, currentTime);
+    const [shx, shy] = worldToScreen(head.x, head.z, bounds, vp);
+
+    ctx.save();
+    ctx.globalAlpha = isDimmed ? 0.25 : 0.96;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2.2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 6;
+    ctx.beginPath();
+    ctx.moveTo(sx0, sy0);
+    for (let i = 1; i <= head.lastIdx; i++) {
+      const [px, py] = worldToScreen(points[i].x, points[i].z, bounds, vp);
+      ctx.lineTo(px, py);
+    }
+    ctx.lineTo(shx, shy);
+    ctx.stroke();
+    ctx.restore();
+
+    // Glowing moving ordnance dot + directional chevron
+    const [vdx, vdy] = worldToScreen(head.x + head.vx, head.z + head.vz, bounds, vp);
+    const velAng = Math.atan2(vdy - shy, vdx - shx);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(shx, shy, 6.5, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = isDimmed ? 0.16 : 0.28;
+    ctx.fill();
+
+    ctx.globalAlpha = isDimmed ? 0.35 : 1;
+    ctx.beginPath();
+    ctx.arc(shx, shy, 3.0, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+
+    if (Number.isFinite(velAng) && (head.vx !== 0 || head.vz !== 0)) {
+      ctx.translate(shx, shy);
+      ctx.rotate(velAng);
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(8.5, 0);
+      ctx.lineTo(2.5, -3.2);
+      ctx.lineTo(4.0, 0);
+      ctx.lineTo(2.5, 3.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    hitTargets.push({
+      kind: 'event',
+      screenX: shx,
+      screenY: shy,
+      radius: 10,
+      title: `${kindLabel} (в полёте)`,
+      lines,
+      accentColor: color,
+      jumpTime: proj.launch_t,
+    });
+  } else {
+    // Full real curved trajectory as tactical dashed curve
+    const lineAlpha = isDimmed
+      ? 0.14
+      : isHovered
+        ? 0.92
+        : isRecentImpact
+          ? 0.88
+          : options.baseAlpha;
+    const lineWidth = isHovered ? 2.1 : isRecentImpact ? 1.9 : 1.5;
+
+    if (points.length >= 2) {
+      ctx.save();
+      ctx.globalAlpha = lineAlpha;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      if (isHovered || isRecentImpact) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 5;
+      }
+      ctx.setLineDash(dashPattern);
+      ctx.beginPath();
+      ctx.moveTo(sx0, sy0);
+      for (let i = 1; i < points.length; i++) {
+        const [px, py] = worldToScreen(points[i].x, points[i].z, bounds, vp);
+        ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // Small impact ring/cross at points[last]
+    ctx.save();
+    ctx.globalAlpha = isDimmed ? 0.18 : isHovered || isRecentImpact ? 0.95 : Math.max(0.6, lineAlpha);
+    ctx.beginPath();
+    ctx.arc(sxLast, syLast, 3.8, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(9, 14, 22, 0.88)';
+    ctx.fill();
+    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = color;
+    ctx.stroke();
+
+    const c = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(sxLast - c, syLast - c);
+    ctx.lineTo(sxLast + c, syLast + c);
+    ctx.moveTo(sxLast + c, syLast - c);
+    ctx.lineTo(sxLast - c, syLast + c);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Crisp launch diamond (◆) at points[0]
+  ctx.globalAlpha = isDimmed
+    ? 0.18
+    : isInFlight || isHovered || isRecentImpact
+      ? 0.96
+      : Math.max(0.65, options.baseAlpha);
+  const r = 4.6;
+  ctx.beginPath();
+  ctx.moveTo(sx0, sy0 - r);
+  ctx.lineTo(sx0 + r, sy0);
+  ctx.lineTo(sx0, sy0 + r);
+  ctx.lineTo(sx0 - r, sy0);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(9, 14, 22, 0.92)';
+  ctx.fill();
+  ctx.lineWidth = 1.7;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+  ctx.restore();
+
+  hitTargets.push({
+    kind: 'event',
+    screenX: sx0,
+    screenY: sy0,
+    radius: 8,
+    title: kindLabel,
+    lines,
+    accentColor: color,
+    jumpTime: proj.launch_t,
+  });
+}
+
 function renderSingleBattle(
   ctx: CanvasRenderingContext2D,
   battle: BattleRecord,
@@ -1300,6 +1809,75 @@ function renderSingleBattle(
       const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
       const color = isTarget ? COLOR_TARGET : isAlly ? COLOR_ALLY : COLOR_ENEMY;
       drawLookCone(ctx, sx, sy, sampled.lookYaw, color, isTarget, activeBounds, vp);
+    }
+  }
+
+  // Pass 2b: Real curved projectiles (bombs, SAMs, ATGMs, missiles) + unguided shot trajectories
+  const renderedProjIds = new Set<string>();
+  if (filters.showShotLines && battle.projectiles && battle.projectiles.length > 0) {
+    for (const proj of battle.projectiles) {
+      if (proj.launch_t > currentTime) continue;
+      if (!proj.points || proj.points.length === 0) continue;
+
+      const isOwnerTarget = Boolean(proj.owner_uid && proj.owner_uid === targetUid);
+      const ownerPlayer = proj.owner_uid ? playersByUid.get(proj.owner_uid) : undefined;
+      const ownerTeam = ownerPlayer?.team ?? proj.team ?? 0;
+      const isOwnerAlly = !isOwnerTarget && ownerTeam > 0 && ownerTeam === targetTeam;
+
+      if (filters.onlyTarget) {
+        if (!isOwnerTarget) continue;
+      } else {
+        if (!isOwnerTarget) {
+          if (ownerTeam > 0) {
+            if (isOwnerAlly && !filters.showAllies) continue;
+            if (!isOwnerAlly && !filters.showEnemies) continue;
+          }
+        }
+        if (proj.owner_uid && filters.hiddenPlayerUids[proj.owner_uid]) continue;
+      }
+
+      const color = isOwnerTarget
+        ? COLOR_TARGET
+        : isOwnerAlly
+          ? proj.kind === 'sam_atgm'
+            ? '#2dd4bf'
+            : COLOR_ALLY
+          : COLOR_ENEMY;
+
+      drawProjectileTrajectory(ctx, proj, currentTime, activeBounds, vp, color, hitTargets, {
+        baseAlpha: 0.42,
+      });
+      renderedProjIds.add(proj.id);
+    }
+  }
+
+  if (filters.showShotLines && battle.events && battle.events.length > 0) {
+    for (const ev of battle.events) {
+      if (ev.type !== 'kill' || !ev.has_actor_pos) continue;
+      if (ev.projectile_id && renderedProjIds.has(ev.projectile_id)) continue;
+      if ((ev.launch_t ?? ev.t) > currentTime) continue;
+
+      const isActorTarget = Boolean(ev.actor_uid && ev.actor_uid === targetUid);
+      const isVictimTarget = Boolean(ev.target_uid && ev.target_uid === targetUid);
+      const actorPlayer = ev.actor_uid ? playersByUid.get(ev.actor_uid) : undefined;
+      const isActorAlly = !isActorTarget && actorPlayer ? actorPlayer.team === targetTeam : false;
+
+      if (filters.onlyTarget) {
+        if (!isActorTarget && !isVictimTarget) continue;
+      } else {
+        if (!isActorTarget) {
+          if (actorPlayer) {
+            if (isActorAlly && !filters.showAllies) continue;
+            if (!isActorAlly && !filters.showEnemies) continue;
+          }
+        }
+        if (ev.actor_uid && filters.hiddenPlayerUids[ev.actor_uid]) continue;
+      }
+
+      const color = isActorTarget ? COLOR_TARGET : isActorAlly ? COLOR_ALLY : COLOR_ENEMY;
+      drawShotTrajectory(ctx, ev, currentTime, activeBounds, vp, color, hitTargets, {
+        baseAlpha: 0.42,
+      });
     }
   }
 
@@ -1484,7 +2062,8 @@ function drawOverlayDirectionArrows(
   points: TrackPoint[],
   bounds: MapBounds,
   vp: ViewportRect,
-  color: string
+  color: string,
+  vehicleClasses?: (VehicleClass | string)[]
 ): void {
   if (points.length < 4) return;
   const stride = Math.max(4, Math.floor(points.length / 5));
@@ -1493,9 +2072,15 @@ function drawOverlayDirectionArrows(
   for (let i = stride; i < points.length - 1; i += stride) {
     const a = points[i - 1];
     const b = points[i];
+    if (b.v !== a.v) continue;
+    const dt = Math.max(0.1, b.t - a.t);
+    const vc = b.vc || vehicleClasses?.[b.v];
+    const isAir = isAirVehicleClass(normalizeVehicleClass(vc));
+    const maxDist = isAir ? Math.max(600, dt * 450) : 280;
     const dxw = b.x - a.x;
     const dzw = b.z - a.z;
-    if (dxw * dxw + dzw * dzw < 100 || dxw * dxw + dzw * dzw > 280 * 280) continue;
+    const distSq = dxw * dxw + dzw * dzw;
+    if (distSq < 100 || distSq > maxDist * maxDist) continue;
     const [ax, ay] = worldToScreen(a.x, a.z, bounds, vp);
     const [bx, by] = worldToScreen(b.x, b.z, bounds, vp);
     const ang = Math.atan2(by - ay, bx - ax);
@@ -1517,6 +2102,7 @@ function renderOverlayMode(
   ctx: CanvasRenderingContext2D,
   overlay: OverlayResponse,
   filters: OverlayFilters,
+  currentTime: number,
   activeBounds: MapBounds,
   tankBounds: MapBounds,
   mapScale: MapScale,
@@ -1559,31 +2145,48 @@ function renderOverlayMode(
     drawZones(ctx, zones, activeBounds, vp, hitTargets);
   }
 
-  // 3. Target player's trajectories across all selected battles
   const tracks = overlay.player_tracks ?? [];
+  const hoveredId = filters.hoveredSessionId;
+  const sessionMeta = new Map<string, { color: string; index: number; kills: number; deaths: number }>();
   for (let idx = 0; idx < tracks.length; idx++) {
-    const tr = tracks[idx];
-    if (filters.hiddenSessionIds[tr.session_id]) continue;
-    if (!tr.points || tr.points.length === 0) continue;
+    sessionMeta.set(tracks[idx].session_id, {
+      color: getOverlayTrackColor(idx),
+      index: idx,
+      kills: tracks[idx].kills ?? 0,
+      deaths: tracks[idx].deaths ?? 0,
+    });
+  }
 
-    const color = getOverlayTrackColor(idx);
+  const strokeTrackSegment = (
+    pts: TrackPoint[],
+    alpha: number,
+    width: number,
+    dashed = false,
+    vehicleClasses?: (VehicleClass | string)[]
+  ) => {
+    if (pts.length < 2) return;
     ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2.4;
+    ctx.lineWidth = width;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
-    ctx.globalAlpha = 0.9;
+    ctx.globalAlpha = alpha;
+    if (dashed) ctx.setLineDash([4, 4]);
 
     ctx.beginPath();
     let penDown = false;
     let prevX = 0;
     let prevZ = 0;
     let prevT = 0;
-    for (const pt of tr.points) {
+    let prevV = -1;
+    for (const pt of pts) {
       if (penDown) {
+        const dt = Math.max(0.1, pt.t - prevT);
         const dx = pt.x - prevX;
         const dz = pt.z - prevZ;
-        if (dx * dx + dz * dz > 280 * 280 || pt.t - prevT > 40) {
+        const vc = pt.vc || vehicleClasses?.[pt.v];
+        const isAir = isAirVehicleClass(normalizeVehicleClass(vc));
+        const maxDist = isAir ? Math.max(600, dt * 450) : 280;
+        if (dx * dx + dz * dz > maxDist * maxDist || pt.t - prevT > 40 || pt.v !== prevV) {
           penDown = false;
         }
       }
@@ -1597,72 +2200,363 @@ function renderOverlayMode(
       prevX = pt.x;
       prevZ = pt.z;
       prevT = pt.t;
+      prevV = pt.v;
     }
     ctx.stroke();
     ctx.restore();
+  };
 
-    drawOverlayDirectionArrows(ctx, tr.points, activeBounds, vp, color);
+  // Draw order: non-hovered tracks first, hovered track on top
+  const drawIndices: number[] = [];
+  for (let i = 0; i < tracks.length; i++) {
+    if (tracks[i].session_id !== hoveredId) drawIndices.push(i);
+  }
+  for (let i = 0; i < tracks.length; i++) {
+    if (tracks[i].session_id === hoveredId) drawIndices.push(i);
+  }
+
+  // 3. Target player's multi-colored trajectories across all selected battles
+  for (const idx of drawIndices) {
+    const tr = tracks[idx];
+    if (filters.hiddenSessionIds[tr.session_id]) continue;
+    if (!tr.points || tr.points.length === 0) continue;
+
+    const color = getOverlayTrackColor(idx);
+    const isHovered = hoveredId === tr.session_id;
+    const isDimmed = hoveredId !== null && !isHovered;
+
+    // Optional faint full-battle route ghost behind animated trail
+    if (filters.trailMode !== 'full' && filters.showFullGhost) {
+      ctx.strokeStyle = color;
+      strokeTrackSegment(
+        tr.points,
+        isDimmed ? 0.05 : isHovered ? 0.34 : 0.16,
+        1.3,
+        false,
+        tr.vehicle_classes
+      );
+    }
+
+    // Filter points according to timeline scrubber & trail mode
+    let activePts: TrackPoint[];
+    if (filters.trailMode === 'full') {
+      activePts = tr.points;
+    } else if (filters.trailMode === 'tail90') {
+      const tStart = Math.max(0, currentTime - 90);
+      activePts = tr.points.filter((pt) => pt.t >= tStart && pt.t <= currentTime);
+    } else {
+      activePts = tr.points.filter((pt) => pt.t <= currentTime);
+    }
+
+    // Live position state at currentTime (or final marker if battle ended)
+    const sampled = sampleTrackAtTime(tr.points, currentTime);
+    const lastPt = tr.points[tr.points.length - 1];
+    const battleEnded = currentTime > lastPt.t + 2;
+
+    if (filters.trailMode !== 'full' && !battleEnded && sampled && activePts.length > 0) {
+      const tailPt = activePts[activePts.length - 1];
+      const tailVc = tailPt.vc || tr.vehicle_classes?.[tailPt.v];
+      const lastIsAir = isAirVehicleClass(normalizeVehicleClass(tailVc));
+      const maxEndDist = lastIsAir ? 600 : 110;
+      const dx = sampled.x - tailPt.x;
+      const dz = sampled.z - tailPt.z;
+      if (sampled.vehicleIdx === tailPt.v && dx * dx + dz * dz <= maxEndDist * maxEndDist) {
+        activePts = [
+          ...activePts,
+          {
+            t: currentTime,
+            x: sampled.x,
+            y: sampled.y,
+            z: sampled.z,
+            hull_yaw: sampled.hullYaw,
+            look_yaw: sampled.lookYaw,
+            alive: sampled.alive,
+            v: sampled.vehicleIdx,
+            vc: sampled.vehicleClass,
+          },
+        ];
+      }
+    }
+
+    if (activePts.length >= 2) {
+      ctx.save();
+      if (isHovered) {
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 9;
+      }
+      ctx.strokeStyle = color;
+      strokeTrackSegment(
+        activePts,
+        isDimmed ? 0.18 : isHovered ? 1 : 0.9,
+        isHovered ? 3.5 : 2.35,
+        false,
+        tr.vehicle_classes
+      );
+      ctx.restore();
+
+      if (!isDimmed) {
+        drawOverlayDirectionArrows(ctx, activePts, activeBounds, vp, color, tr.vehicle_classes);
+      }
+    }
 
     // Start marker (ring)
     const first = tr.points[0];
-    const [fx, fy] = worldToScreen(first.x, first.z, activeBounds, vp);
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(fx, fy, 5, 0, Math.PI * 2);
-    ctx.fillStyle = '#090d14';
-    ctx.fill();
-    ctx.lineWidth = 2.2;
-    ctx.strokeStyle = color;
-    ctx.stroke();
-    ctx.restore();
+    if (filters.trailMode === 'full' || first.t <= currentTime) {
+      const [fx, fy] = worldToScreen(first.x, first.z, activeBounds, vp);
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.22 : 0.95;
+      ctx.beginPath();
+      ctx.arc(fx, fy, isHovered ? 5.5 : 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#090d14';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+      ctx.restore();
+    }
 
-    // End marker (filled diamond)
-    const last = tr.points[tr.points.length - 1];
-    const [lx, ly] = worldToScreen(last.x, last.z, activeBounds, vp);
-    ctx.save();
-    ctx.beginPath();
-    ctx.moveTo(lx, ly - 6);
-    ctx.lineTo(lx + 6, ly);
-    ctx.lineTo(lx, ly + 6);
-    ctx.lineTo(lx - 6, ly);
-    ctx.closePath();
-    ctx.fillStyle = color;
-    ctx.fill();
-    ctx.lineWidth = 1.5;
-    ctx.strokeStyle = '#090d14';
-    ctx.stroke();
-    ctx.restore();
+    if (sampled && !battleEnded) {
+      const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
+      const rawClass =
+        sampled.vehicleClass ||
+        tr.vehicle_classes?.[sampled.vehicleIdx] ||
+        tr.vehicle_classes?.[0] ||
+        'medium_tank';
+      const vc = normalizeVehicleClass(rawClass);
 
-    hitTargets.push({
-      kind: 'overlay_track',
-      screenX: lx,
-      screenY: ly,
-      radius: 10,
-      title: `Бой ${shortSessionId(tr.session_id)}`,
-      lines: [
-        `Игрок: ${tr.player_name} (Команда ${tr.team})`,
-        `Окно: ${formatTime(first.t)} — ${formatTime(last.t)}`,
-        `Точек трека: ${tr.points.length}`,
-      ],
-      accentColor: color,
-    });
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.25 : 1;
+      drawPlayerMarker(
+        ctx,
+        sx,
+        sy,
+        sampled.hullYaw,
+        sampled.alive,
+        color,
+        isHovered,
+        vc,
+        `#${idx + 1}`,
+        isHovered || tracks.length <= 12
+      );
+      ctx.restore();
+
+      const vehName = tr.vehicles?.[sampled.vehicleIdx] || tr.vehicles?.[0] || '';
+      const kdLine = `Киллы: ${tr.kills} (См: ${tr.deaths}${tr.assists ? `, Пом: ${tr.assists}` : ''}${tr.captures ? `, Захв: ${tr.captures}` : ''})`;
+      hitTargets.push({
+        kind: 'overlay_track',
+        screenX: sx,
+        screenY: sy,
+        radius: 12,
+        title: `Бой #${idx + 1} · ${shortSessionId(tr.session_id)}`,
+        lines: [
+          `${tr.player_name} · Команда ${tr.team}${tr.result === 'win' ? ' · Победа' : tr.result === 'loss' ? ' · Поражение' : ''}`,
+          kdLine,
+          vehName ? `Техника: ${formatVehicleName(vehName)}` : '',
+          `Время: ${formatTime(currentTime)} / ${formatTime(tr.duration_sec || lastPt.t)}`,
+        ].filter(Boolean),
+        accentColor: color,
+      });
+    } else if (filters.trailMode === 'full' || battleEnded) {
+      // Finished / end diamond marker
+      const [lx, ly] = worldToScreen(lastPt.x, lastPt.z, activeBounds, vp);
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.18 : battleEnded && filters.trailMode !== 'full' ? 0.55 : 0.92;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly - 5.5);
+      ctx.lineTo(lx + 5.5, ly);
+      ctx.lineTo(lx, ly + 5.5);
+      ctx.lineTo(lx - 5.5, ly);
+      ctx.closePath();
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = '#090d14';
+      ctx.stroke();
+      ctx.restore();
+
+      hitTargets.push({
+        kind: 'overlay_track',
+        screenX: lx,
+        screenY: ly,
+        radius: 10,
+        title: `Бой #${idx + 1} · ${shortSessionId(tr.session_id)}`,
+        lines: [
+          `${tr.player_name} · Команда ${tr.team}${tr.result === 'win' ? ' · Победа' : tr.result === 'loss' ? ' · Поражение' : ''}`,
+          `Киллы: ${tr.kills} · Смерти: ${tr.deaths}${tr.captures ? ` · Захваты: ${tr.captures}` : ''}`,
+          `Длительность: ${formatTime(tr.duration_sec || lastPt.t)}`,
+        ],
+        accentColor: color,
+        jumpTime: lastPt.t,
+      });
+    }
   }
 
-  // 4. Aggregated kill / death / capture events
+  // 3b. Real curved projectile trajectories + unguided shot lines across selected battles
+  const renderedOverlayProjIds = new Set<string>();
+  if (filters.showShotLines && overlay.projectiles && overlay.projectiles.length > 0) {
+    const visibleProjs: OverlayProjectileTrack[] = [];
+    for (const proj of overlay.projectiles) {
+      if (filters.hiddenSessionIds[proj.session_id]) continue;
+      if (filters.myActionsOnly && !proj.is_target_owner) continue;
+      if (filters.trailMode !== 'full' && proj.launch_t > currentTime) continue;
+      if (!proj.points || proj.points.length === 0) continue;
+      visibleProjs.push(proj);
+    }
+
+    visibleProjs.sort((a, b) => {
+      const ah = a.session_id === hoveredId ? 1 : 0;
+      const bh = b.session_id === hoveredId ? 1 : 0;
+      return ah - bh;
+    });
+
+    for (const proj of visibleProjs) {
+      const meta = sessionMeta.get(proj.session_id);
+      const battleColor = meta?.color ?? '#fbbf24';
+      const battleNum = meta ? `#${meta.index + 1}` : shortSessionId(proj.session_id);
+      const isHovered = hoveredId === proj.session_id;
+      const isDimmed = hoveredId !== null && !isHovered;
+
+      drawProjectileTrajectory(ctx, proj, currentTime, activeBounds, vp, battleColor, hitTargets, {
+        baseAlpha: 0.55,
+        isHovered,
+        isDimmed,
+        forceFull: filters.trailMode === 'full',
+        battleLabel: `Бой ${battleNum}`,
+      });
+      renderedOverlayProjIds.add(`${proj.session_id}:${proj.id}`);
+    }
+  }
+
+  if (filters.showShotLines && overlay.events && overlay.events.length > 0) {
+    const shotEvents: OverlayEvent[] = [];
+    for (const ev of overlay.events) {
+      if (ev.type !== 'kill' || !ev.has_actor_pos) continue;
+      if (ev.projectile_id && renderedOverlayProjIds.has(`${ev.session_id}:${ev.projectile_id}`)) continue;
+      if (filters.hiddenSessionIds[ev.session_id]) continue;
+      const isMyKill = Boolean(ev.is_target_actor);
+      const isMyDeath = Boolean(ev.is_target_victim);
+      if (filters.myActionsOnly && !isMyKill && !isMyDeath) continue;
+      if (filters.trailMode !== 'full' && (ev.launch_t ?? ev.t) > currentTime) continue;
+      shotEvents.push(ev);
+    }
+
+    shotEvents.sort((a, b) => {
+      const ah = a.session_id === hoveredId ? 1 : 0;
+      const bh = b.session_id === hoveredId ? 1 : 0;
+      return ah - bh;
+    });
+
+    for (const ev of shotEvents) {
+      const meta = sessionMeta.get(ev.session_id);
+      const battleColor = meta?.color ?? '#fbbf24';
+      const battleNum = meta ? `#${meta.index + 1}` : shortSessionId(ev.session_id);
+      const isHovered = hoveredId === ev.session_id;
+      const isDimmed = hoveredId !== null && !isHovered;
+      const isMyDeath = Boolean(ev.is_target_victim);
+      const color = isMyDeath ? '#ef4444' : battleColor;
+
+      drawShotTrajectory(ctx, ev, currentTime, activeBounds, vp, color, hitTargets, {
+        baseAlpha: 0.55,
+        isHovered,
+        isDimmed,
+        battleLabel: `Бой ${battleNum}`,
+      });
+    }
+  }
+
+  // 4. Target player actions (or all battle events) synchronized with timeline
   if (filters.showEvents && overlay.events && overlay.events.length > 0) {
     for (const ev of overlay.events) {
       if (filters.hiddenSessionIds[ev.session_id]) continue;
       if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') continue;
-      const [sx, sy] = worldToScreen(ev.x, ev.z, activeBounds, vp);
-      drawEventIcon(ctx, sx, sy, ev.type, false, 0.9);
+      const isMyKill = ev.type === 'kill' && Boolean(ev.is_target_actor);
+      const isMyDeath = (ev.type === 'kill' && Boolean(ev.is_target_victim)) || (ev.type === 'death' && Boolean(ev.is_target_victim));
+      const isMyCapture = ev.type === 'capture' && Boolean(ev.is_target_actor);
+      if (filters.myActionsOnly && !isMyKill && !isMyDeath && !isMyCapture) {
+        continue;
+      }
+      if (filters.trailMode !== 'full' && ev.t > currentTime) {
+        continue;
+      }
 
-      const lines: string[] = [`Бой: ${shortSessionId(ev.session_id)} · ${formatTime(ev.t)}`];
+      const meta = sessionMeta.get(ev.session_id);
+      const battleColor = meta?.color ?? '#fbbf24';
+      const battleNum = meta ? `#${meta.index + 1}` : shortSessionId(ev.session_id);
+      const isHovered = hoveredId === ev.session_id;
+      const isDimmed = hoveredId !== null && !isHovered;
+      const isRecent = Math.abs(currentTime - ev.t) <= 8;
+
+      const [sx, sy] = worldToScreen(ev.x, ev.z, activeBounds, vp);
+
+      ctx.save();
+      ctx.globalAlpha = isDimmed ? 0.16 : isRecent ? 1 : 0.9;
+
+      if (isRecent && !isDimmed) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, 12, 0, Math.PI * 2);
+        ctx.fillStyle = isMyDeath ? 'rgba(239, 68, 68, 0.25)' : 'rgba(251, 191, 36, 0.22)';
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = isMyDeath ? '#ef4444' : battleColor;
+        ctx.stroke();
+      }
+
+      if (isMyKill) {
+        // Distinct battle-colored kill crosshair badge
+        ctx.beginPath();
+        ctx.arc(sx, sy, isRecent || isHovered ? 6.4 : 5.2, 0, Math.PI * 2);
+        ctx.fillStyle = battleColor;
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = '#090d14';
+        ctx.stroke();
+
+        ctx.strokeStyle = '#090d14';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(sx - 3, sy);
+        ctx.lineTo(sx + 3, sy);
+        ctx.moveTo(sx, sy - 3);
+        ctx.lineTo(sx, sy + 3);
+        ctx.stroke();
+      } else if (isMyDeath) {
+        // Red death X ringed by the battle's color so you see which battle ended here
+        ctx.beginPath();
+        ctx.arc(sx, sy, isRecent || isHovered ? 7.2 : 6.0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(15, 10, 14, 0.92)';
+        ctx.fill();
+        ctx.lineWidth = 2.0;
+        ctx.strokeStyle = battleColor;
+        ctx.stroke();
+
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(sx - 3.4, sy - 3.4);
+        ctx.lineTo(sx + 3.4, sy + 3.4);
+        ctx.moveTo(sx + 3.4, sy - 3.4);
+        ctx.lineTo(sx - 3.4, sy + 3.4);
+        ctx.stroke();
+      } else if (isMyCapture) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+        ctx.fillStyle = COLOR_CAPTURE;
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = battleColor;
+        ctx.stroke();
+      } else {
+        drawEventIcon(ctx, sx, sy, ev.type, isRecent, 0.85);
+      }
+      ctx.restore();
+
+      const lines: string[] = [`Бой ${battleNum} (${shortSessionId(ev.session_id)}) · ${formatTime(ev.t)}`];
       if (ev.actor_name && ev.target_name) {
         lines.push(`${ev.actor_name} → ${ev.target_name}`);
       } else if (ev.actor_name) {
         lines.push(ev.actor_name);
       }
-      if (ev.weapon) lines.push(`Оружие: ${ev.weapon}`);
+      if (ev.weapon) lines.push(`Оружие: ${formatVehicleName(ev.weapon)}`);
       if (ev.text) lines.push(ev.text);
 
       hitTargets.push({
@@ -1670,15 +2564,18 @@ function renderOverlayMode(
         screenX: sx,
         screenY: sy,
         radius: 9,
-        title:
-          ev.type === 'kill'
-            ? 'Уничтожение'
-            : ev.type === 'death'
-              ? 'Потеря техники'
-              : 'Захват точки',
+        title: isMyKill
+          ? `Мой килл (${battleNum})`
+          : isMyDeath
+            ? `Моя смерть (${battleNum})`
+            : ev.type === 'capture'
+              ? `Захват точки (${battleNum})`
+              : ev.type === 'kill'
+                ? 'Уничтожение'
+                : 'Событие',
         lines,
-        accentColor:
-          ev.type === 'death' ? COLOR_ENEMY : ev.type === 'capture' ? COLOR_CAPTURE : '#fbbf24',
+        accentColor: isMyDeath ? COLOR_ENEMY : isMyCapture ? COLOR_CAPTURE : battleColor,
+        jumpTime: ev.t,
       });
     }
   }
@@ -1877,6 +2774,7 @@ export function renderTacticalMap(
       ctx,
       state.overlay,
       state.overlayFilters,
+      state.currentTime,
       activeBounds,
       tankBounds,
       state.mapScale,

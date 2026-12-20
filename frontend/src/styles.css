@@ -1363,11 +1363,40 @@ body,
   padding: 3px 8px;
   border-radius: 99px;
   cursor: pointer;
+  transition: border-color 0.14s, color 0.14s, background 0.14s;
 }
 
 .chip-btn:hover {
   border-color: var(--accent-gold);
   color: var(--text-primary);
+}
+
+.chip-btn.active {
+  background: var(--accent-gold-dim);
+  border-color: var(--accent-gold);
+  color: #fcd34d;
+  font-weight: 600;
+}
+
+.vehicle-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 120px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.subfilter-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.subfilter-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 
 .overlay-track-item {
@@ -1758,6 +1787,230 @@ body,
 
 .toast-close:hover {
   opacity: 1;
+}
+
+/* Multi-Battle Overlay Stats & Battle Cards */
+.overlay-stats-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.stat-box {
+  background: rgba(12, 18, 28, 0.85);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+}
+
+.stat-box-gold {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.stat-val {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  line-height: 1.2;
+}
+
+.stat-box-gold .stat-val {
+  color: #fcd34d;
+}
+
+.stat-lbl {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.overlay-wl-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.wl-win {
+  color: #6ee7b7;
+  font-weight: 600;
+}
+
+.wl-loss {
+  color: #fca5a5;
+  font-weight: 600;
+}
+
+.wl-sep {
+  color: var(--text-muted);
+}
+
+.overlay-battle-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(16, 23, 35, 0.72);
+  border: 1px solid var(--border);
+  transition: border-color 0.14s, background 0.14s, opacity 0.14s;
+}
+
+.overlay-battle-card:hover,
+.overlay-battle-card.is-hovered {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: var(--bg-surface-hover);
+}
+
+.overlay-battle-card.is-hidden {
+  opacity: 0.48;
+}
+
+.overlay-battle-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.overlay-battle-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.overlay-battle-check input {
+  accent-color: var(--accent-gold);
+}
+
+.battle-idx-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.battle-idx-mini {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.res-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+}
+
+.res-win {
+  background: rgba(52, 211, 153, 0.18);
+  color: #6ee7b7;
+}
+
+.res-loss {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}
+
+.overlay-battle-kda {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(8, 12, 18, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 4px;
+  padding: 1px 6px;
+  flex-shrink: 0;
+}
+
+.kda-kills {
+  color: #fcd34d;
+}
+
+.kda-deaths {
+  color: #fca5a5;
+}
+
+.kda-assists {
+  color: #7dd3fc;
+}
+
+.kda-caps {
+  color: #6ee7b7;
+  margin-left: 4px;
+}
+
+.kda-sep {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.overlay-battle-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+}
+
+.overlay-mode-mini {
+  color: var(--accent-cyan);
+  font-family: var(--font-sans);
+  font-weight: 600;
+}
+
+.overlay-battle-veh {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.overlay-battle-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 2px;
+  border-top: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.mono-mini {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.local-batch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  background: rgba(12, 18, 28, 0.75);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.local-batch-bar .select-sm {
+  flex: 1;
+  min-width: 180px;
+  padding: 5px 8px;
+  font-size: 12px;
 }
 
 /* Responsive fallback for narrower windows */
