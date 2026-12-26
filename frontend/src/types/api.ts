@@ -99,6 +99,19 @@ export interface CameraPoint {
   oz?: number; // Dagor world offset Z (+North)
 }
 
+export interface ShotEvent {
+  t: number;
+  et?: number;   // > 0 for MG / autocannon bursts
+  u: string;     // player uid
+  k: 'shot' | 'burst' | 'hit' | string;
+  st?: 'apfsds' | 'apds' | 'heat' | 'hesh' | 'he' | 'ap' | 'smoke' | 'mg' | string;
+  x: number;
+  y: number;
+  z: number;
+  yaw?: number;  // gun aim yaw (rad)
+  pit?: number;  // gun aim pitch (rad, + = up)
+}
+
 export interface BattleEvent {
   t: number;
   type: 'kill' | 'death' | 'capture' | 'spawn' | 'chat' | string;
@@ -189,6 +202,7 @@ export interface BattleRecord {
   players: PlayerSummary[];
   tracks: Record<string, TrackPoint[]>;
   cameras?: Record<string, CameraPoint[]>;
+  shots?: ShotEvent[];
   events: BattleEvent[];
   projectiles?: ProjectileTrack[];
   telemetry_quality: TelemetryQuality;

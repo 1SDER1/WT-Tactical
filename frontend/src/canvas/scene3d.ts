@@ -4382,6 +4382,213 @@ export class TacticalScene3D {
       }
     }
 
+    // Real MPI non-kill gunfire, cannon tracers, MG/autocannon bursts & armor hit sparks
+    if (filters.showShotLines && filters.showGunShots && battle.shots && battle.shots.length > 0) {
+      for (let i = 0; i < battle.shots.length; i++) {
+        const s = battle.shots[i];
+        const age = currentTime - s.t;
+        if (age < 0) continue;
+
+        const maxLife = s.k === 'burst' ? Math.max(0.5, (s.et ?? s.t + 0.5) - s.t + 0.6) : s.k === 'hit' ? 0.55 : 1.65;
+        if (age > maxLife) continue;
+
+        const actorPlayer = playersByUid.get(s.u);
+        if (focusActive) {
+          if (!isFocusUid(s.u)) continue;
+        } else {
+          if (filters.hiddenPlayerUids[s.u]) continue;
+          if (actorPlayer && s.u !== targetUid) {
+            const isActorAlly = actorPlayer.team === targetTeam;
+            if (isActorAlly && !filters.showAllies) continue;
+            if (!isActorAlly && !filters.showEnemies) continue;
+          }
+        }
+
+        const isAir = Boolean(
+          actorPlayer?.vehicle_class && isAirVehicleClass(normalizeVehicleClass(actorPlayer.vehicle_class))
+        );
+        const baseY3 = this.getEntityY3(s.x, s.y, s.z, groundBaseY, altScale, isAir);
+
+        if (s.k === 'hit') {
+          const fade = clamp(1 - age / 0.5, 0, 1);
+          const hy3 = baseY3 + (isAir ? 0 : 2.1);
+          this.glowPointBatch.addPoint(s.x, hy3, -s.z, 1.0, 0.72, 0.25, fade * 0.95);
+          const sp = (2.2 + age * 14.0);
+          this.brightLineBatch.addSegment(s.x, hy3, -s.z, s.x + sp, hy3 + sp * 0.5, -s.z, 1.0, 0.85, 0.4, fade * 0.8);
+          this.brightLineBatch.addSegment(s.x, hy3, -s.z, s.x - sp * 0.8, hy3 + sp * 0.6, -s.z + sp * 0.4, 1.0, 0.65, 0.2, fade * 0.75);
+          this.brightLineBatch.addSegment(s.x, hy3, -s.z, s.x + sp * 0.3, hy3 + sp * 0.7, -s.z - sp * 0.8, 1.0, 0.92, 0.55, fade * 0.7);
+          continue;
+        }
+
+        const yaw = s.yaw ?? 0;
+        const pit = s.pit ?? 0;
+        const cp = Math.cos(pit);
+        const dx = Math.sin(yaw) * cp;
+        const dy = Math.sin(pit);
+        const dz3 = -Math.cos(yaw) * cp;
+        const muzzleX = s.x + dx * (isAir ? 3.2 : 4.2);
+        const muzzleY = baseY3 + (isAir ? 0 : 2.3) + dy * (isAir ? 3.2 : 4.2);
+        const muzzleZ3 = -s.z + dz3 * (isAir ? 3.2 : 4.2);
+
+        if (s.k === 'shot') {
+          // Shell-specific visual ballistics: speed (m/s), head tracer length (m), width (px), gravity, life (s), RGB
+          let speed = 900;
+          let widthPx = 2.3;
+          let grav = 9.81;
+          let life = 1.4;
+          let r = 1.0, g = 0.86, b = 0.4;
+
+          switch (s.st) {
+            case 'apfsds':
+              speed = 1350;
+              widthPx = 2.4;
+              grav = 9.81;
+              life = 1.35;
+              r = 0.68; g = 0.95; b = 1.0;
+              break;
+            case 'apds':
+              speed = 1150;
+              widthPx = 2.25;
+              grav = 9.81;
+              life = 1.35;
+              r = 0.55; g = 0.88; b = 1.0;
+              break;
+            case 'heat':
+              speed = 860;
+              widthPx = 2.65;
+              grav = 22.0;
+              life = 1.5;
+              r = 1.0; g = 0.48; b = 0.12;
+              break;
+            case 'hesh':
+            case 'he':
+              speed = 660;
+              widthPx = 2.85;
+              grav = 28.0;
+              life = 1.6;
+              r = 1.0; g = 0.3; b = 0.2;
+              break;
+            case 'smoke':
+              speed = 420;
+              widthPx = 2.6;
+              grav = 32.0;
+              life = 1.65;
+              r = 0.88; g = 0.92; b = 0.96;
+              break;
+            case 'mg':
+              speed = 680;
+              widthPx = 1.05;
+              grav = 9.81;
+              life = 0.7;
+              r = 1.0; g = 0.82; b = 0.34;
+              break;
+          }
+
+          if (age > life) continue;
+
+          // Bright muzzle flash for first 0.38s
+          if (age < 0.38) {
+            const flash = 1 - age / 0.38;
+            this.glowPointBatch.addPoint(
+              muzzleX,
+              muzzleY,
+              muzzleZ3,
+              Math.min(1, r * 0.4 + 0.6),
+              Math.min(1, g * 0.4 + 0.5),
+              Math.min(1, b * 0.3 + 0.2),
+              flash
+            );
+          }
+
+          // Full lingering parabolic wake from muzzle to flying shell head so tank cannon shots
+          // read unmistakably at BOTH close-up 1st/3rd-person AND high orbital zoom!
+          const flightT = Math.min(age, 0.85);
+          const fade = clamp(1 - age / life, 0, 1);
+          const segs = grav > 12 ? 8 : 4;
+          const dropK = Math.min(altScale, 2.0);
+          let prevX = muzzleX;
+          let prevY = muzzleY;
+          let prevZ3 = muzzleZ3;
+          for (let si = 1; si <= segs; si++) {
+            const ft = (flightT * si) / segs;
+            const d = ft * speed;
+            const drp = 0.5 * grav * ft * ft * dropK;
+            const cx = muzzleX + dx * d;
+            const cy = muzzleY + dy * d - drp;
+            const cz3 = muzzleZ3 + dz3 * d;
+            // Bright core near head, softly tapering vapor wake toward muzzle
+            const wakeAlpha = (0.28 + 0.72 * (si / segs)) * fade;
+            this.ribbonBatch.addBillboardSegment(
+              prevX,
+              prevY,
+              prevZ3,
+              cx,
+              cy,
+              cz3,
+              this.camWorldX,
+              this.camWorldY,
+              this.camWorldZ,
+              this.pixelToWorldFactor,
+              widthPx * (0.65 + 0.5 * (si / segs)),
+              r,
+              g,
+              b,
+              wakeAlpha
+            );
+            prevX = cx;
+            prevY = cy;
+            prevZ3 = cz3;
+          }
+          // Blazing shell tip
+          this.glowPointBatch.addPoint(
+            prevX,
+            prevY,
+            prevZ3,
+            Math.min(1, r + 0.2),
+            Math.min(1, g + 0.2),
+            Math.min(1, b + 0.2),
+            Math.min(1, fade * 1.25)
+          );
+        } else if (s.k === 'burst') {
+          const burstEnd = s.et ?? s.t + 0.5;
+          const active = currentTime <= burstEnd;
+          if (active) {
+            const flicker = 0.65 + 0.35 * Math.abs(Math.sin(age * 42.0));
+            this.glowPointBatch.addPoint(muzzleX, muzzleY, muzzleZ3, 1.0, 0.78, 0.32, flicker);
+          }
+          // Emit rapid tracer bolts along the firing line during the burst
+          const stepT = 0.14;
+          const firstIdx = Math.max(0, Math.floor((age - 0.65) / stepT));
+          const lastIdx = Math.floor(Math.min(age, burstEnd - s.t) / stepT);
+          for (let bi = firstIdx; bi <= lastIdx; bi++) {
+            const boltAge = age - bi * stepT;
+            if (boltAge < 0 || boltAge > 0.6) continue;
+            const speed = 640;
+            const hd = boltAge * speed;
+            const td = Math.max(0, hd - 26);
+            const bf = clamp(1 - boltAge / 0.6, 0, 1);
+            this.ribbonBatch.addBillboardSegment(
+              muzzleX + dx * td,
+              muzzleY + dy * td,
+              muzzleZ3 + dz3 * td,
+              muzzleX + dx * hd,
+              muzzleY + dy * hd,
+              muzzleZ3 + dz3 * hd,
+              this.camWorldX,
+              this.camWorldY,
+              this.camWorldZ,
+              this.pixelToWorldFactor,
+              0.78,
+              1.0,
+              0.82,
+              0.38,
+              bf * 0.62
+            );
+          }
+        }
+      }
+    }
+
     // Events
     if (filters.showEvents && battle.events && battle.events.length > 0) {
       for (const ev of battle.events) {
