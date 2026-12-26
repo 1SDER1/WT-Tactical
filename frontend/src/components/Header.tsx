@@ -6,6 +6,7 @@ interface HeaderProps {
   onOpenImport: () => void;
   onHarvestMap: () => void;
   onOpenMapUpload: () => void;
+  onOpenHelp: () => void;
   activeLevelId: string | null;
   harvestingMap: boolean;
 }
@@ -16,6 +17,7 @@ export function Header({
   onOpenImport,
   onHarvestMap,
   onOpenMapUpload,
+  onOpenHelp,
   activeLevelId,
   harvestingMap,
 }: HeaderProps) {
@@ -85,6 +87,14 @@ export function Header({
           }
         >
           Загрузить PNG карты
+        </button>
+        <button
+          type="button"
+          className="btn btn-help"
+          onClick={onOpenHelp}
+          title="Открыть руководство и список возможностей (F1 или ?)"
+        >
+          ? Помощь
         </button>
       </div>
     </header>

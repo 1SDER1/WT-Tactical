@@ -241,6 +241,16 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 	reflZoneParser := NewReflectionZoneParser()
 	projParser := NewProjectileParser()
 	liveUnitPIDByEID := map[uint64]int{}
+	type ecsUnitRecord struct {
+		eid         uint64
+		entityIndex uint32
+		firstMs     uint32
+		unitUID     uint16
+		hasUID      bool
+		vehicleName string
+		pid         int
+	}
+	ecsUnitsByEID := map[uint64]*ecsUnitRecord{}
 
 	matcherList := []packet.PacketParser{sltp, prp}
 	if ecsp != nil {
@@ -292,6 +302,31 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 							}
 							if pidVal, hasPID := packetecs2.GetObjectData[int32](&ent.Data, "unit__playerId"); hasPID && pidVal >= 0 {
 								liveUnitPIDByEID[m.EID] = int(pidVal)
+							}
+							uVal, hasUID := packetecs2.GetObjectData[int32](&ent.Data, "uid")
+							clsVal, hasCls := packetecs2.GetObjectData[string](&ent.Data, "unit__className")
+							pidVal, hasPID := packetecs2.GetObjectData[int32](&ent.Data, "unit__playerId")
+							if hasUID || hasCls || hasPID {
+								rec := ecsUnitsByEID[m.EID]
+								if rec == nil {
+									rec = &ecsUnitRecord{
+										eid:         m.EID,
+										entityIndex: uint32(m.EID) & 0x3fffff,
+										firstMs:     pk.CurrentTime,
+										pid:         -1,
+									}
+									ecsUnitsByEID[m.EID] = rec
+								}
+								if hasUID && uVal >= 0 && uVal < 2048 {
+									rec.unitUID = uint16(uVal)
+									rec.hasUID = true
+								}
+								if hasCls {
+									rec.vehicleName = cleanVehicleID(clsVal)
+								}
+								if hasPID && pidVal >= 0 {
+									rec.pid = int(pidVal)
+								}
 							}
 						}
 					}
@@ -364,15 +399,35 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		}
 	}
 
-	// 4. Build Unit UID (11-bit) & ECS EntityIndex -> Player UID + Vehicle ClassName mappings!
-	type unitOwnership struct {
-		playerUID   string
-		vehicleName string
-		entityIndex uint32
-		unitUID     uint16
+	// Build unit death timestamps (ms) from TextKillReport so destroyed corpses stop
+	// emitting live trajectory samples after death (eliminating corpse<->respawn zigzags!).
+	// Keep all kill timestamps per UID so a later respawn reusing the same 11-bit UID is never clipped.
+	unitKillsByUID := map[uint16][]uint32{}
+	if killParser != nil {
+		for _, ke := range killParser.Kills {
+			if ke.VictimUid == 0x7FF {
+				continue
+			}
+			unitKillsByUID[ke.VictimUid] = append(unitKillsByUID[ke.VictimUid], ke.CurrentTime)
+		}
+		for u16, ks := range unitKillsByUID {
+			sort.Slice(ks, func(i, j int) bool { return ks[i] < ks[j] })
+			dedup := ks[:0]
+			for _, t := range ks {
+				if len(dedup) == 0 || t-dedup[len(dedup)-1] > 1500 {
+					dedup = append(dedup, t)
+				}
+			}
+			unitKillsByUID[u16] = dedup
+		}
 	}
+
+	// 4. Build Unit UID (11-bit) & ECS EntityIndex -> Player UID + Vehicle ClassName mappings!
+	//    Track chronological spawn records per UID because War Thunder recycles 11-bit unit UIDs
+	//    across respawns (e.g. f_16a_block_10 -> f_15a or yak_130_early -> ussr_t_80u).
 	unitUIDToOwner := map[uint16]*unitOwnership{}
 	eidIdxToOwner := map[uint32]*unitOwnership{}
+	unitSpawnsByUID := map[uint16][]*unitOwnership{}
 
 	if ecsp != nil {
 		// Also invert PlayerOwnedRef (pid -> []eid) as secondary link
@@ -383,8 +438,82 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			}
 		}
 
-		// Sort entity indices deterministically so later-created real units never get
-		// randomly clobbered by Go map iteration order.
+		// First ingest chronological ECS message records so reused UIDs & deleted entities are preserved.
+		ecsRecs := make([]*ecsUnitRecord, 0, len(ecsUnitsByEID))
+		for _, rec := range ecsUnitsByEID {
+			if rec.hasUID && rec.vehicleName != "dummy_plane" {
+				ecsRecs = append(ecsRecs, rec)
+			}
+		}
+		sort.Slice(ecsRecs, func(i, j int) bool {
+			if ecsRecs[i].firstMs != ecsRecs[j].firstMs {
+				return ecsRecs[i].firstMs < ecsRecs[j].firstMs
+			}
+			if ecsRecs[i].entityIndex != ecsRecs[j].entityIndex {
+				return ecsRecs[i].entityIndex < ecsRecs[j].entityIndex
+			}
+			return ecsRecs[i].eid < ecsRecs[j].eid
+		})
+
+		addSpawn := func(own *unitOwnership) {
+			if prev := unitUIDToOwner[own.unitUID]; prev == nil || prev.vehicleName == "" || own.vehicleName != "" {
+				unitUIDToOwner[own.unitUID] = own
+			}
+			eidIdxToOwner[own.entityIndex] = own
+
+			list := unitSpawnsByUID[own.unitUID]
+			if len(list) > 0 {
+				prev := list[len(list)-1]
+				if prev.playerUID == own.playerUID {
+					hasKillBetween := false
+					for _, km := range unitKillsByUID[own.unitUID] {
+						if km >= prev.spawnMs && km <= own.spawnMs {
+							hasKillBetween = true
+							break
+						}
+					}
+					if !hasKillBetween {
+						if own.vehicleName == "" || prev.vehicleName == own.vehicleName {
+							return
+						}
+						if prev.vehicleName == "" {
+							prev.vehicleName = own.vehicleName
+							return
+						}
+					}
+				}
+			}
+			unitSpawnsByUID[own.unitUID] = append(list, own)
+		}
+
+		for _, rec := range ecsRecs {
+			var pUID string
+			if rec.pid >= 0 {
+				if mapped, ok := pidToPlayerUID[rec.pid]; ok {
+					pUID = mapped
+				}
+			}
+			if pUID == "" {
+				if pid, ok := eidIdxToPID[rec.entityIndex]; ok {
+					if mapped, ok2 := pidToPlayerUID[pid]; ok2 {
+						pUID = mapped
+					}
+				}
+			}
+			if pUID == "" {
+				continue
+			}
+			addSpawn(&unitOwnership{
+				playerUID:   pUID,
+				vehicleName: rec.vehicleName,
+				entityIndex: rec.entityIndex,
+				unitUID:     rec.unitUID,
+				spawnMs:     rec.firstMs,
+				eid:         rec.eid,
+			})
+		}
+
+		// Sort entity indices deterministically as fallback for any entity not captured in m.Parsed.
 		eidKeys := make([]uint32, 0, len(ecsp.Mgr.Entities))
 		for eidIdx := range ecsp.Mgr.Entities {
 			eidKeys = append(eidKeys, eidIdx)
@@ -392,6 +521,9 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		sort.Slice(eidKeys, func(i, j int) bool { return eidKeys[i] < eidKeys[j] })
 
 		for _, eidIdx := range eidKeys {
+			if eidIdxToOwner[eidIdx] != nil {
+				continue
+			}
 			ent := ecsp.Mgr.Entities[eidIdx]
 			if ent == nil {
 				continue
@@ -431,26 +563,31 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 				entityIndex: eidIdx,
 				unitUID:     u16,
 			}
-			// Never overwrite a named unit with an empty-className stub on the same UID
 			if prev := unitUIDToOwner[u16]; prev == nil || prev.vehicleName == "" || clsName != "" {
 				unitUIDToOwner[u16] = own
 			}
 			eidIdxToOwner[eidIdx] = own
+			if len(unitSpawnsByUID[u16]) == 0 {
+				unitSpawnsByUID[u16] = []*unitOwnership{own}
+			}
 		}
 	}
 
-	// Build unit death timestamps (ms) from TextKillReport so destroyed corpses stop
-	// emitting live trajectory samples after death (eliminating corpse<->respawn zigzags!).
-	unitKilledAtMs := map[uint16]uint32{}
-	if killParser != nil {
-		for _, ke := range killParser.Kills {
-			if ke.VictimUid == 0x7FF {
-				continue
-			}
-			if prev, exists := unitKilledAtMs[ke.VictimUid]; !exists || ke.CurrentTime < prev {
-				unitKilledAtMs[ke.VictimUid] = ke.CurrentTime
+	resolveUnitOwnerAt := func(u16 uint16, timeMs uint32) *unitOwnership {
+		spawns := unitSpawnsByUID[u16]
+		if len(spawns) == 0 {
+			return unitUIDToOwner[u16]
+		}
+		var best *unitOwnership
+		for _, sp := range spawns {
+			if sp.spawnMs <= timeMs+1000 {
+				best = sp
 			}
 		}
+		if best != nil {
+			return best
+		}
+		return spawns[0]
 	}
 
 	// 5. Index camera look angles & aircraft ordnance releases by playerUID!
@@ -506,56 +643,26 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 	}
 
 	// 6. Assemble per-player trajectories cleanly per spawned unit (no corpse<->respawn overlap,
-	//    and strict GMSync=ground vs FMSync=air vehicle class consistency!).
-	type unitLife struct {
-		unitUID     uint16
-		isAir       bool
-		vehicleName string
-		firstMs     uint32
-		killedAtMs  uint32
-		wasKilled   bool
-		samples     []UnitSample
-	}
+	//    handling 11-bit UID reuse across spawns, and strict GMSync=ground vs FMSync=air consistency!).
 	playerLives := map[string][]*unitLife{}
 	collectLives := func(sampleMap map[uint16][]UnitSample, isAir bool) {
 		for u16, list := range sampleMap {
 			if len(list) == 0 {
 				continue
 			}
-			own := unitUIDToOwner[u16]
-			if own == nil {
+			spawns := unitSpawnsByUID[u16]
+			if len(spawns) == 0 {
 				continue
 			}
-			// Clip samples after unit destruction so dead wrecks never overlap later respawns
-			killMs, wasKilled := unitKilledAtMs[u16]
-			filtered := make([]UnitSample, 0, len(list))
-			for _, s := range list {
-				if wasKilled && s.TimeMs > killMs+400 {
-					break
-				}
-				filtered = append(filtered, s)
+			for _, lf := range splitUnitSamplesBySpawns(u16, list, isAir, spawns, unitKillsByUID[u16]) {
+				playerLives[lf.playerUID] = append(playerLives[lf.playerUID], lf)
 			}
-			if len(filtered) == 0 {
-				continue
-			}
-			sort.Slice(filtered, func(i, j int) bool { return filtered[i].TimeMs < filtered[j].TimeMs })
-			playerLives[own.playerUID] = append(playerLives[own.playerUID], &unitLife{
-				unitUID:     u16,
-				isAir:       isAir,
-				vehicleName: own.vehicleName,
-				firstMs:     filtered[0].TimeMs,
-				killedAtMs:  killMs,
-				wasKilled:   wasKilled,
-				samples:     filtered,
-			})
 		}
 	}
 	collectLives(gmParser.Samples, false)
 	collectLives(fmParser.Samples, true)
 
-	isAirClass := func(vc string) bool {
-		return vc == "fighter" || vc == "attacker" || vc == "bomber" || vc == "helicopter"
-	}
+	isAirClass := isAirVehicleClass
 
 	resolveLifeClass := func(vehName string, isAir bool, ps *model.PlayerSummary) string {
 		if vehName != "" && vehName != "dummy_plane" {
@@ -745,12 +852,12 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			tSec := float32(ke.CurrentTime) / 1000.0
 			var killerUID, killerName, victimUID, victimName string
 
-			if own := unitUIDToOwner[ke.KillerUid]; own != nil {
+			if own := resolveUnitOwnerAt(ke.KillerUid, ke.CurrentTime); own != nil {
 				killerUID = own.playerUID
 			} else if mapped, ok := pidToPlayerUID[int(ke.KillerPid)]; ok {
 				killerUID = mapped
 			}
-			if own := unitUIDToOwner[ke.VictimUid]; own != nil {
+			if own := resolveUnitOwnerAt(ke.VictimUid, ke.CurrentTime); own != nil {
 				victimUID = own.playerUID
 			}
 			if ps := playersByUID[killerUID]; ps != nil {
@@ -985,12 +1092,106 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			HasProjectiles: len(projectiles) > 0,
 			ChunksCount:    len(rawChunks),
 			MissingChunks:  missing,
-			ParserEngine:   "wrpl_v3_full",
+			ParserEngine:   "wrpl_v3_fm2",
 			ParserNotes:    notes,
 			ReplayVersion:  uint32(first.Header.Version),
 			PacketCount:    packetCount,
 		},
 	}, nil
+}
+
+type unitOwnership struct {
+	playerUID   string
+	vehicleName string
+	entityIndex uint32
+	unitUID     uint16
+	spawnMs     uint32
+	eid         uint64
+}
+
+type unitLife struct {
+	playerUID   string
+	unitUID     uint16
+	isAir       bool
+	vehicleName string
+	firstMs     uint32
+	killedAtMs  uint32
+	wasKilled   bool
+	samples     []UnitSample
+}
+
+func isAirVehicleClass(vc string) bool {
+	return vc == "fighter" || vc == "attacker" || vc == "bomber" || vc == "helicopter"
+}
+
+// splitUnitSamplesBySpawns splits telemetry samples for a single 11-bit unit UID across
+// chronological ECS spawns so reused UIDs keep their own vehicle class and kill clipping.
+func splitUnitSamplesBySpawns(u16 uint16, list []UnitSample, isAir bool, spawns []*unitOwnership, killTimes []uint32) []*unitLife {
+	if len(list) == 0 || len(spawns) == 0 {
+		return nil
+	}
+	sorted := make([]UnitSample, len(list))
+	copy(sorted, list)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].TimeMs < sorted[j].TimeMs })
+
+	grouped := make([][]UnitSample, len(spawns))
+	spIdx := 0
+	for _, s := range sorted {
+		for spIdx+1 < len(spawns) && s.TimeMs >= spawns[spIdx+1].spawnMs {
+			spIdx++
+		}
+		sp := spawns[spIdx]
+		if sp.vehicleName != "" && isAir != isAirVehicleClass(ClassifyVehicle(sp.vehicleName)) {
+			continue
+		}
+		grouped[spIdx] = append(grouped[spIdx], s)
+	}
+
+	var lives []*unitLife
+	for i, sp := range spawns {
+		grp := grouped[i]
+		if len(grp) == 0 {
+			continue
+		}
+		var nextSpawnMs uint32 = math.MaxUint32
+		if i+1 < len(spawns) {
+			nextSpawnMs = spawns[i+1].spawnMs
+		}
+		var winStart uint32
+		if i > 0 && sp.spawnMs > 500 {
+			winStart = sp.spawnMs - 500
+		}
+		var killMs uint32
+		wasKilled := false
+		for _, km := range killTimes {
+			if km >= winStart && km < nextSpawnMs {
+				killMs = km
+				wasKilled = true
+				break
+			}
+		}
+		filtered := make([]UnitSample, 0, len(grp))
+		for _, s := range grp {
+			if wasKilled && s.TimeMs > killMs+400 {
+				break
+			}
+			filtered = append(filtered, s)
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		lives = append(lives, &unitLife{
+			playerUID:   sp.playerUID,
+			unitUID:     u16,
+			isAir:       isAir,
+			vehicleName: sp.vehicleName,
+			firstMs:     filtered[0].TimeMs,
+			killedAtMs:  killMs,
+			wasKilled:   wasKilled,
+			samples:     filtered,
+		})
+	}
+	return lives
 }
 
 func matchKillProjectile(projectiles []model.ProjectileTrack, used map[string]bool, killerUID string, evT, ex, ez float32, hasVictimCoord bool) *model.ProjectileTrack {

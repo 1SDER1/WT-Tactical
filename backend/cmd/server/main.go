@@ -124,7 +124,7 @@ func importOrUpgradeCachedReplays(absData string, st *store.Store, mapMgr *maps.
 		}
 		sid := strings.ToLower(e.Name())
 		existing, exists := existingByID[sid]
-		if exists && existing.TelemetryQuality.ParserEngine == "wrpl_v3_full" {
+		if exists && existing.TelemetryQuality.ParserEngine == "wrpl_v3_fm2" {
 			continue
 		}
 

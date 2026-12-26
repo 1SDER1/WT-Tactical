@@ -10,6 +10,21 @@ import {
   shortSessionId,
 } from '../utils/format';
 
+type BattleSortKey =
+  | 'date_desc'
+  | 'date_asc'
+  | 'duration_desc'
+  | 'duration_asc'
+  | 'server_first'
+  | 'local_first';
+type SourceFilter = 'all' | 'server' | 'local';
+
+function getSourceRank(b: BattleMeta, mode: 'server_first' | 'local_first'): number {
+  if (b.source === 'demo') return 2;
+  if (mode === 'server_first') return b.is_server_replay ? 0 : 1;
+  return !b.is_server_replay ? 0 : 1;
+}
+
 interface BattleSidebarProps {
   mode: AppMode;
   battles: BattleMeta[];
@@ -54,6 +69,8 @@ export function BattleSidebar({
   downloadingServerId,
 }: BattleSidebarProps) {
   const [hideDemo, setHideDemo] = useState(false);
+  const [sortBy, setSortBy] = useState<BattleSortKey>('date_desc');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
 
   const uniqueLevels = useMemo(() => {
     const counts = new Map<string, number>();
@@ -64,15 +81,28 @@ export function BattleSidebar({
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }, [battles, hideDemo]);
 
-  const demoCount = useMemo(
-    () => battles.filter((b) => b.source === 'demo').length,
-    [battles]
-  );
+  const { demoCount, serverCount, localCount } = useMemo(() => {
+    let demo = 0;
+    let server = 0;
+    let local = 0;
+    for (const b of battles) {
+      if (b.source === 'demo') {
+        demo++;
+      } else if (b.is_server_replay) {
+        server++;
+      } else {
+        local++;
+      }
+    }
+    return { demoCount: demo, serverCount: server, localCount: local };
+  }, [battles]);
 
   const filteredBattles = useMemo(() => {
     const q = searchPlayer.trim().toLowerCase();
-    return battles.filter((b) => {
+    const filtered = battles.filter((b) => {
       if (hideDemo && b.source === 'demo') return false;
+      if (sourceFilter === 'server' && (!b.is_server_replay || b.source === 'demo')) return false;
+      if (sourceFilter === 'local' && (b.is_server_replay || b.source === 'demo')) return false;
       if (filterLevelId && b.level_id !== filterLevelId) return false;
       if (filterBattleType && !b.battle_type.toLowerCase().includes(filterBattleType)) {
         return false;
@@ -85,7 +115,40 @@ export function BattleSidebar({
       }
       return true;
     });
-  }, [battles, hideDemo, searchPlayer, filterLevelId, filterBattleType]);
+
+    return filtered.sort((a, b) => {
+      switch (sortBy) {
+        case 'date_desc':
+          return (b.start_time || 0) - (a.start_time || 0) || a.session_id.localeCompare(b.session_id);
+        case 'date_asc':
+          return (a.start_time || 0) - (b.start_time || 0) || a.session_id.localeCompare(b.session_id);
+        case 'duration_desc':
+          return (
+            (b.duration_sec || 0) - (a.duration_sec || 0) ||
+            (b.start_time || 0) - (a.start_time || 0) ||
+            a.session_id.localeCompare(b.session_id)
+          );
+        case 'duration_asc':
+          return (
+            (a.duration_sec || 0) - (b.duration_sec || 0) ||
+            (b.start_time || 0) - (a.start_time || 0) ||
+            a.session_id.localeCompare(b.session_id)
+          );
+        case 'server_first':
+          return (
+            getSourceRank(a, 'server_first') - getSourceRank(b, 'server_first') ||
+            (b.start_time || 0) - (a.start_time || 0) ||
+            a.session_id.localeCompare(b.session_id)
+          );
+        case 'local_first':
+          return (
+            getSourceRank(a, 'local_first') - getSourceRank(b, 'local_first') ||
+            (b.start_time || 0) - (a.start_time || 0) ||
+            a.session_id.localeCompare(b.session_id)
+          );
+      }
+    });
+  }, [battles, hideDemo, sourceFilter, sortBy, searchPlayer, filterLevelId, filterBattleType]);
 
   const activeMapForBulk = filterLevelId || overlayLevelId || uniqueLevels[0]?.[0] || '';
   const selectedSet = useMemo(() => new Set(overlaySelectedIds), [overlaySelectedIds]);
@@ -132,6 +195,50 @@ export function BattleSidebar({
             <option value="arcade">АБ (Arcade)</option>
             <option value="simulator">СБ (Simulator)</option>
           </select>
+        </div>
+
+        <div className="sidebar-sort-row">
+          <span className="sidebar-sort-label">Сортировка:</span>
+          <select
+            className="select input-sm"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value as BattleSortKey)}
+            aria-label="Сортировка библиотеки боёв"
+          >
+            <option value="date_desc">Дата боя: новые</option>
+            <option value="date_asc">Дата боя: старые</option>
+            <option value="duration_desc">Время боя: дольше</option>
+            <option value="duration_asc">Время боя: короче</option>
+            <option value="server_first">Сначала серверные</option>
+            <option value="local_first">Сначала локальные</option>
+          </select>
+        </div>
+
+        <div className="segmented-3" role="group" aria-label="Фильтр по источнику реплея">
+          <button
+            type="button"
+            className={`seg-btn ${sourceFilter === 'all' ? 'active' : ''}`}
+            onClick={() => setSourceFilter('all')}
+            title={`Все бои (${battles.length})`}
+          >
+            Все
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${sourceFilter === 'server' ? 'active' : ''}`}
+            onClick={() => setSourceFilter('server')}
+            title={`Только серверные реплеи (${serverCount})`}
+          >
+            Серверные
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${sourceFilter === 'local' ? 'active' : ''}`}
+            onClick={() => setSourceFilter('local')}
+            title={`Только локальные реплеи (${localCount})`}
+          >
+            Локальные
+          </button>
         </div>
 
         <label className="sidebar-toggle-row">

@@ -1,4 +1,4 @@
-import React, { useEffect, useImperativeHandle, useRef } from 'react';
+import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type {
   AppMode,
   BattleRecord,
@@ -7,6 +7,7 @@ import type {
   OverlayFilters,
   OverlayResponse,
   SingleBattleFilters,
+  ViewMode,
 } from '../types/api';
 import {
   clamp,
@@ -25,6 +26,7 @@ import {
   findHoverTarget,
   renderTacticalMap,
 } from './renderer';
+import { TacticalScene3D } from './scene3d';
 
 export interface TacticalMapHandle {
   resetView: () => void;
@@ -35,6 +37,8 @@ export interface TacticalMapHandle {
 
 interface TacticalMapCanvasProps {
   mode: AppMode;
+  viewMode: ViewMode;
+  onViewModeChange: (viewMode: ViewMode) => void;
   mapScale: MapScale;
   onMapScaleChange: (scale: MapScale) => void;
   battle: BattleRecord | null;
@@ -62,6 +66,8 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
   function TacticalMapCanvas(props, ref) {
     const {
       mode,
+      viewMode,
+      onViewModeChange,
       mapScale,
       onMapScaleChange,
       battle,
@@ -81,6 +87,14 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
 
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const webglCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const scene3dRef = useRef<TacticalScene3D | null>(null);
+
+    const [altScale, setAltScale] = useState<number>(1);
+    const [webglError, setWebglError] = useState<string | null>(null);
+    const altScaleRef = useRef<number>(altScale);
+    altScaleRef.current = altScale;
 
     // Mutable refs read inside rAF — zero React re-renders on hot path!
     const propsRef = useRef(props);
@@ -104,6 +118,25 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       startPanX: 0,
       startPanY: 0,
     });
+    const drag3dRef = useRef<{
+      active: boolean;
+      mode: 'orbit' | 'pan';
+      button: number;
+      moved: boolean;
+      startX: number;
+      startY: number;
+      lastX: number;
+      lastY: number;
+    }>({
+      active: false,
+      mode: 'orbit',
+      button: 0,
+      moved: false,
+      startX: 0,
+      startY: 0,
+      lastX: 0,
+      lastY: 0,
+    });
     const dirtyRef = useRef<boolean>(true);
     const sizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 800, h: 600, dpr: 1 });
     const lastHitTargetsRef = useRef<HoverTarget[]>([]);
@@ -116,6 +149,17 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
 
     const markDirty = () => {
       dirtyRef.current = true;
+    };
+
+    const getActiveBounds = () => {
+      const p = propsRef.current;
+      return resolveCanvasBounds({
+        mode: p.mode,
+        mapScale: p.mapScale,
+        battle: p.battle,
+        overlay: p.overlay,
+        mapMeta: p.mapMeta,
+      }).activeBounds;
     };
 
     const zoomAtPoint = (factor: number, sx: number, sy: number) => {
@@ -152,7 +196,11 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       ref,
       () => ({
         resetView() {
-          cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+          if (propsRef.current.viewMode === '3d') {
+            scene3dRef.current?.resetCamera(getActiveBounds());
+          } else {
+            cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+          }
           markDirty();
         },
         setTime(t: number) {
@@ -163,8 +211,13 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
           return currentTimeRef.current;
         },
         zoomBy(factor: number) {
-          const { w, h } = sizeRef.current;
-          zoomAtPoint(factor, w / 2, h / 2);
+          if (propsRef.current.viewMode === '3d') {
+            scene3dRef.current?.zoomBy(factor, getActiveBounds());
+            markDirty();
+          } else {
+            const { w, h } = sizeRef.current;
+            zoomAtPoint(factor, w / 2, h / 2);
+          }
         },
       }),
       []
@@ -176,10 +229,69 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       markDirty();
     }, [battle?.session_id, overlay?.level_id, initialTime]);
 
+    // Initialize and dispose WebGL 3D scene strictly when viewMode === '3d'
+    useEffect(() => {
+      if (viewMode !== '3d') {
+        if (scene3dRef.current) {
+          scene3dRef.current.dispose();
+          scene3dRef.current = null;
+        }
+        setWebglError(null);
+        markDirty();
+        return;
+      }
+
+      const webglCanvas = webglCanvasRef.current;
+      const overlayCanvas = overlayCanvasRef.current;
+      if (!webglCanvas || !overlayCanvas) return;
+
+      let scene: TacticalScene3D | null = null;
+      try {
+        setWebglError(null);
+        scene = new TacticalScene3D(webglCanvas, overlayCanvas);
+        scene3dRef.current = scene;
+
+        const container = containerRef.current;
+        const rect = container?.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = rect ? Math.max(1, Math.floor(rect.width)) : sizeRef.current.w;
+        const h = rect ? Math.max(1, Math.floor(rect.height)) : sizeRef.current.h;
+        sizeRef.current = { w, h, dpr };
+
+        scene.resize(w, h, dpr);
+        scene.setAltScale(altScaleRef.current);
+        scene.resetCamera(getActiveBounds());
+        markDirty();
+      } catch (err) {
+        scene3dRef.current = null;
+        const details = err instanceof Error && err.message ? ` (${err.message})` : '';
+        setWebglError(
+          `Не удалось инициализировать WebGL для 3D-режима${details}. Проверьте поддержку аппаратного ускорения в браузере.`
+        );
+      }
+
+      return () => {
+        if (scene) {
+          scene.dispose();
+        }
+        scene3dRef.current = null;
+      };
+    }, [viewMode]);
+
+    // Sync altitude exaggeration scale to 3D scene
+    useEffect(() => {
+      altScaleRef.current = altScale;
+      scene3dRef.current?.setAltScale(altScale);
+      markDirty();
+    }, [altScale]);
+
     // Reset camera when map level, mode, or tank/air scale changes
     const activeLevelId = mode === 'overlay' ? overlay?.level_id : battle?.level_id;
     useEffect(() => {
       cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+      if (scene3dRef.current) {
+        scene3dRef.current.resetCamera(getActiveBounds());
+      }
       markDirty();
     }, [activeLevelId, mode, mapScale]);
 
@@ -188,6 +300,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       markDirty();
     }, [
       mode,
+      viewMode,
       mapScale,
       battle,
       overlay,
@@ -200,11 +313,10 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       playbackSpeed,
     ]);
 
-    // ResizeObserver for sharp DPI rendering
+    // ResizeObserver for sharp DPI rendering across 2D and 3D canvases
     useEffect(() => {
       const container = containerRef.current;
-      const canvas = canvasRef.current;
-      if (!container || !canvas) return;
+      if (!container) return;
 
       const updateSize = () => {
         const rect = container.getBoundingClientRect();
@@ -212,10 +324,18 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         const w = Math.max(1, Math.floor(rect.width));
         const h = Math.max(1, Math.floor(rect.height));
         sizeRef.current = { w, h, dpr };
-        canvas.width = Math.floor(w * dpr);
-        canvas.height = Math.floor(h * dpr);
-        canvas.style.width = `${w}px`;
-        canvas.style.height = `${h}px`;
+
+        if (viewMode === '2d') {
+          const canvas = canvasRef.current;
+          if (canvas) {
+            canvas.width = Math.floor(w * dpr);
+            canvas.height = Math.floor(h * dpr);
+            canvas.style.width = `${w}px`;
+            canvas.style.height = `${h}px`;
+          }
+        } else {
+          scene3dRef.current?.resize(w, h, dpr);
+        }
         markDirty();
       };
 
@@ -227,64 +347,179 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         ro.disconnect();
         window.removeEventListener('resize', updateSize);
       };
-    }, []);
+    }, [viewMode]);
 
-    // Pointer & wheel interaction listeners bound directly to canvas (zero React state updates)
+    // Pointer & wheel interaction listeners bound directly to active canvas (zero React state updates)
     useEffect(() => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
+      if (viewMode === '2d') {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+
+        const getLocalXY = (e: MouseEvent | WheelEvent): { x: number; y: number } => {
+          const rect = canvas.getBoundingClientRect();
+          return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+        };
+
+        const onWheel = (e: WheelEvent) => {
+          e.preventDefault();
+          const pos = getLocalXY(e);
+          cursorRef.current = pos;
+          const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+          zoomAtPoint(factor, pos.x, pos.y);
+        };
+
+        const onMouseDown = (e: MouseEvent) => {
+          if (e.button !== 0) return;
+          const pos = getLocalXY(e);
+          dragRef.current = {
+            active: true,
+            moved: false,
+            startX: pos.x,
+            startY: pos.y,
+            startPanX: cameraRef.current.panX,
+            startPanY: cameraRef.current.panY,
+          };
+          canvas.style.cursor = 'grabbing';
+        };
+
+        const onMouseMove = (e: MouseEvent) => {
+          const pos = getLocalXY(e);
+          cursorRef.current = pos;
+
+          const drag = dragRef.current;
+          if (drag.active) {
+            const dx = pos.x - drag.startX;
+            const dy = pos.y - drag.startY;
+            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+              drag.moved = true;
+            }
+            cameraRef.current.panX = drag.startPanX + dx;
+            cameraRef.current.panY = drag.startPanY + dy;
+          }
+          markDirty();
+        };
+
+        const onMouseUp = (e: MouseEvent) => {
+          const drag = dragRef.current;
+          const wasClick = drag.active && !drag.moved;
+          drag.active = false;
+          canvas.style.cursor = 'grab';
+
+          if (wasClick) {
+            const pos = getLocalXY(e);
+            const hit = findHoverTarget(pos.x, pos.y, lastHitTargetsRef.current);
+            if (hit && hit.jumpTime != null) {
+              currentTimeRef.current = hit.jumpTime;
+              propsRef.current.onFrameTime(hit.jumpTime);
+              propsRef.current.onJumpToTime(hit.jumpTime);
+              markDirty();
+            }
+          }
+        };
+
+        const onMouseLeave = () => {
+          cursorRef.current = null;
+          if (dragRef.current.active) {
+            dragRef.current.active = false;
+            canvas.style.cursor = 'grab';
+          }
+          markDirty();
+        };
+
+        const onDoubleClick = () => {
+          cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+          markDirty();
+        };
+
+        canvas.addEventListener('wheel', onWheel, { passive: false });
+        canvas.addEventListener('mousedown', onMouseDown);
+        window.addEventListener('mousemove', onMouseMove);
+        window.addEventListener('mouseup', onMouseUp);
+        canvas.addEventListener('mouseleave', onMouseLeave);
+        canvas.addEventListener('dblclick', onDoubleClick);
+
+        return () => {
+          dragRef.current.active = false;
+          canvas.removeEventListener('wheel', onWheel);
+          canvas.removeEventListener('mousedown', onMouseDown);
+          window.removeEventListener('mousemove', onMouseMove);
+          window.removeEventListener('mouseup', onMouseUp);
+          canvas.removeEventListener('mouseleave', onMouseLeave);
+          canvas.removeEventListener('dblclick', onDoubleClick);
+        };
+      }
+
+      const webglCanvas = webglCanvasRef.current;
+      if (!webglCanvas) return;
 
       const getLocalXY = (e: MouseEvent | WheelEvent): { x: number; y: number } => {
-        const rect = canvas.getBoundingClientRect();
+        const rect = webglCanvas.getBoundingClientRect();
         return { x: e.clientX - rect.left, y: e.clientY - rect.top };
       };
 
-      const onWheel = (e: WheelEvent) => {
+      const onContextMenu = (e: MouseEvent) => {
         e.preventDefault();
-        const pos = getLocalXY(e);
-        cursorRef.current = pos;
-        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-        zoomAtPoint(factor, pos.x, pos.y);
       };
 
       const onMouseDown = (e: MouseEvent) => {
-        if (e.button !== 0) return;
         const pos = getLocalXY(e);
-        dragRef.current = {
-          active: true,
-          moved: false,
-          startX: pos.x,
-          startY: pos.y,
-          startPanX: cameraRef.current.panX,
-          startPanY: cameraRef.current.panY,
-        };
-        canvas.style.cursor = 'grabbing';
+        if (e.button === 0 && !e.shiftKey) {
+          drag3dRef.current = {
+            active: true,
+            mode: 'orbit',
+            button: e.button,
+            moved: false,
+            startX: pos.x,
+            startY: pos.y,
+            lastX: pos.x,
+            lastY: pos.y,
+          };
+          webglCanvas.style.cursor = 'grabbing';
+        } else if (e.button === 2 || e.button === 1 || (e.button === 0 && e.shiftKey)) {
+          if (e.button === 1) e.preventDefault();
+          drag3dRef.current = {
+            active: true,
+            mode: 'pan',
+            button: e.button,
+            moved: false,
+            startX: pos.x,
+            startY: pos.y,
+            lastX: pos.x,
+            lastY: pos.y,
+          };
+          webglCanvas.style.cursor = 'move';
+        }
       };
 
       const onMouseMove = (e: MouseEvent) => {
         const pos = getLocalXY(e);
         cursorRef.current = pos;
 
-        const drag = dragRef.current;
+        const drag = drag3dRef.current;
         if (drag.active) {
-          const dx = pos.x - drag.startX;
-          const dy = pos.y - drag.startY;
-          if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+          const ddx = pos.x - drag.lastX;
+          const ddy = pos.y - drag.lastY;
+          drag.lastX = pos.x;
+          drag.lastY = pos.y;
+          if (Math.abs(pos.x - drag.startX) > 3 || Math.abs(pos.y - drag.startY) > 3) {
             drag.moved = true;
           }
-          cameraRef.current.panX = drag.startPanX + dx;
-          cameraRef.current.panY = drag.startPanY + dy;
+          if (drag.mode === 'orbit') {
+            scene3dRef.current?.orbitBy(ddx, ddy);
+          } else {
+            scene3dRef.current?.panBy(ddx, ddy, getActiveBounds());
+          }
         }
         markDirty();
       };
 
       const onMouseUp = (e: MouseEvent) => {
-        const drag = dragRef.current;
-        const wasClick = drag.active && !drag.moved;
+        const drag = drag3dRef.current;
+        const wasLeftClick = drag.active && !drag.moved && drag.button === 0;
         drag.active = false;
-        canvas.style.cursor = 'grab';
+        webglCanvas.style.cursor = 'grab';
 
-        if (wasClick) {
+        if (wasLeftClick) {
           const pos = getLocalXY(e);
           const hit = findHoverTarget(pos.x, pos.y, lastHitTargetsRef.current);
           if (hit && hit.jumpTime != null) {
@@ -296,36 +531,46 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         }
       };
 
-      const onMouseLeave = () => {
-        cursorRef.current = null;
-        if (dragRef.current.active) {
-          dragRef.current.active = false;
-          canvas.style.cursor = 'grab';
-        }
+      const onWheel = (e: WheelEvent) => {
+        e.preventDefault();
+        const pos = getLocalXY(e);
+        cursorRef.current = pos;
+        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+        scene3dRef.current?.zoomBy(factor, getActiveBounds());
         markDirty();
       };
 
       const onDoubleClick = () => {
-        cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+        scene3dRef.current?.resetCamera(getActiveBounds());
         markDirty();
       };
 
-      canvas.addEventListener('wheel', onWheel, { passive: false });
-      canvas.addEventListener('mousedown', onMouseDown);
+      const onMouseLeave = () => {
+        if (!drag3dRef.current.active) {
+          cursorRef.current = null;
+        }
+        markDirty();
+      };
+
+      webglCanvas.addEventListener('contextmenu', onContextMenu);
+      webglCanvas.addEventListener('mousedown', onMouseDown);
       window.addEventListener('mousemove', onMouseMove);
       window.addEventListener('mouseup', onMouseUp);
-      canvas.addEventListener('mouseleave', onMouseLeave);
-      canvas.addEventListener('dblclick', onDoubleClick);
+      webglCanvas.addEventListener('wheel', onWheel, { passive: false });
+      webglCanvas.addEventListener('dblclick', onDoubleClick);
+      webglCanvas.addEventListener('mouseleave', onMouseLeave);
 
       return () => {
-        canvas.removeEventListener('wheel', onWheel);
-        canvas.removeEventListener('mousedown', onMouseDown);
+        drag3dRef.current.active = false;
+        webglCanvas.removeEventListener('contextmenu', onContextMenu);
+        webglCanvas.removeEventListener('mousedown', onMouseDown);
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
-        canvas.removeEventListener('mouseleave', onMouseLeave);
-        canvas.removeEventListener('dblclick', onDoubleClick);
+        webglCanvas.removeEventListener('wheel', onWheel);
+        webglCanvas.removeEventListener('dblclick', onDoubleClick);
+        webglCanvas.removeEventListener('mouseleave', onMouseLeave);
       };
-    }, []);
+    }, [viewMode]);
 
     // Dedicated 60 FPS requestAnimationFrame loop
     useEffect(() => {
@@ -359,8 +604,24 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         }
 
         if (dirtyRef.current) {
-          const canvas = canvasRef.current;
-          if (canvas) {
+          if (p.viewMode === '3d' && scene3dRef.current) {
+            const res = scene3dRef.current.render({
+              mode: p.mode,
+              mapScale: p.mapScale,
+              battle: p.battle,
+              overlay: p.overlay,
+              singleFilters: p.singleFilters,
+              overlayFilters: p.overlayFilters,
+              currentTime: currentTimeRef.current,
+              tankMapImage: p.tankMapImage,
+              airMapImage: p.airMapImage,
+              mapMeta: p.mapMeta,
+              cursorScreen: cursorRef.current,
+              heatmapCache: heatmapCacheRef.current,
+            });
+            lastHitTargetsRef.current = res.hitTargets;
+          } else if (p.viewMode === '2d' && canvasRef.current) {
+            const canvas = canvasRef.current;
             const ctx = canvas.getContext('2d');
             if (ctx) {
               const { w, h, dpr } = sizeRef.current;
@@ -422,9 +683,16 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
 
     return (
       <div className="map-stage" ref={containerRef}>
-        <canvas ref={canvasRef} className="tactical-canvas" />
+        {viewMode === '2d' ? (
+          <canvas ref={canvasRef} className="tactical-canvas" />
+        ) : (
+          <>
+            <canvas ref={webglCanvasRef} className="tactical-canvas tactical-canvas-3d" />
+            <canvas ref={overlayCanvasRef} className="tactical-canvas-overlay" />
+          </>
+        )}
 
-        {/* Top-left HUD: Tank Scale <-> Aviation Scale switcher + Mission Header Pill */}
+        {/* Top-left HUD: Tank Scale <-> Aviation Scale switcher + 2D/3D switcher + Mission Header Pill */}
         <div className="map-hud-topleft">
           <div className="map-scale-switch" role="group" aria-label="Масштаб карты">
             <button
@@ -442,6 +710,25 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               title="Авиационный масштаб: аэродромы, вертодромы и полёты авиации"
             >
               Авиация
+            </button>
+          </div>
+
+          <div className="map-scale-switch map-view-switch" role="group" aria-label="Режим проекции">
+            <button
+              type="button"
+              className={`map-scale-btn ${viewMode === '2d' ? 'active' : ''}`}
+              onClick={() => onViewModeChange('2d')}
+              title="Плоская 2D-карта"
+            >
+              2D
+            </button>
+            <button
+              type="button"
+              className={`map-scale-btn map-scale-btn-3d ${viewMode === '3d' ? 'active' : ''}`}
+              onClick={() => onViewModeChange('3d')}
+              title="Объёмная 3D-карта с высотой техники и траекторий (клавиша 3)"
+            >
+              3D
             </button>
           </div>
 
@@ -465,8 +752,13 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
             className="map-ctrl-btn"
             title="Приблизить"
             onClick={() => {
-              const { w, h } = sizeRef.current;
-              zoomAtPoint(1.3, w / 2, h / 2);
+              if (viewMode === '3d') {
+                scene3dRef.current?.zoomBy(1.3, getActiveBounds());
+                markDirty();
+              } else {
+                const { w, h } = sizeRef.current;
+                zoomAtPoint(1.3, w / 2, h / 2);
+              }
             }}
           >
             +
@@ -476,8 +768,13 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
             className="map-ctrl-btn"
             title="Отдалить"
             onClick={() => {
-              const { w, h } = sizeRef.current;
-              zoomAtPoint(1 / 1.3, w / 2, h / 2);
+              if (viewMode === '3d') {
+                scene3dRef.current?.zoomBy(1 / 1.3, getActiveBounds());
+                markDirty();
+              } else {
+                const { w, h } = sizeRef.current;
+                zoomAtPoint(1 / 1.3, w / 2, h / 2);
+              }
             }}
           >
             −
@@ -487,7 +784,11 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
             className="map-ctrl-btn map-ctrl-reset"
             title="Сбросить масштаб и позицию (Двойной клик)"
             onClick={() => {
-              cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+              if (viewMode === '3d') {
+                scene3dRef.current?.resetCamera(getActiveBounds());
+              } else {
+                cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
+              }
               markDirty();
             }}
           >
@@ -495,9 +796,71 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
           </button>
         </div>
 
+        {/* Bottom-right floating 3D camera & altitude dock */}
+        {viewMode === '3d' && (
+          <div className="map-3d-dock">
+            <div className="map-3d-toolbar">
+              <div className="map-scale-switch" role="group" aria-label="Ракурс 3D камеры">
+                <button
+                  type="button"
+                  className="map-scale-btn"
+                  onClick={() => {
+                    scene3dRef.current?.setPreset('top', getActiveBounds());
+                    markDirty();
+                  }}
+                  title="Вид сверху"
+                >
+                  Сверху
+                </button>
+                <button
+                  type="button"
+                  className="map-scale-btn"
+                  onClick={() => {
+                    scene3dRef.current?.setPreset('iso', getActiveBounds());
+                    markDirty();
+                  }}
+                  title="Изометрический 3D ракурс"
+                >
+                  3D
+                </button>
+                <button
+                  type="button"
+                  className="map-scale-btn"
+                  onClick={() => {
+                    scene3dRef.current?.setPreset('low', getActiveBounds());
+                    markDirty();
+                  }}
+                  title="Низкий ракурс у горизонта"
+                >
+                  Горизонт
+                </button>
+              </div>
+              <div className="map-scale-switch" role="group" aria-label="Масштаб высоты">
+                {[1, 2, 3].map((scale) => (
+                  <button
+                    key={scale}
+                    type="button"
+                    className={`map-scale-btn ${altScale === scale ? 'active' : ''}`}
+                    onClick={() => setAltScale(scale)}
+                    title={`Масштаб высоты: ${scale}x`}
+                  >
+                    {`H: ${scale}x`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Client replay honest notice + 1-click Download Server Replay button */}
         {showClientWarning && battle && (
-          <div className="map-notice-pill map-notice-warn">
+          <div
+            className={
+              viewMode === '3d'
+                ? 'map-notice-pill map-notice-warn map-notice-pill-raised'
+                : 'map-notice-pill map-notice-warn'
+            }
+          >
             <span>
               Локальный реплей — враги вне зоны видимости не записываются сервером
             </span>
@@ -569,6 +932,25 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
                   ))}
                 </ul>
               )}
+          </div>
+        )}
+
+        {/* WebGL 3D error card */}
+        {viewMode === '3d' && webglError && (
+          <div className="map-empty-overlay" style={{ pointerEvents: 'auto', zIndex: 7 }}>
+            <div className="map-empty-card">
+              <h3>3D-режим недоступен</h3>
+              <p>{webglError}</p>
+              <div style={{ marginTop: 14 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onViewModeChange('2d')}
+                >
+                  Вернуться в 2D
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

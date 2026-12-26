@@ -12,6 +12,7 @@ import {
 import { TacticalMapCanvas, TacticalMapHandle } from './canvas/TacticalMapCanvas';
 import { BattleSidebar } from './components/BattleSidebar';
 import { Header } from './components/Header';
+import { HelpDrawer } from './components/HelpDrawer';
 import { ImportModal } from './components/ImportModal';
 import { MapUploadModal } from './components/MapUploadModal';
 import { RightPanel } from './components/RightPanel';
@@ -25,6 +26,7 @@ import type {
   OverlayFilters,
   OverlayResponse,
   SingleBattleFilters,
+  ViewMode,
 } from './types/api';
 import { extractServerSessionId } from './utils/format';
 
@@ -47,6 +49,7 @@ const DEFAULT_SINGLE_FILTERS: SingleBattleFilters = {
   showBarriers: true,
   showAirBases: true,
   trailMode: 'full',
+  trailSeconds: 90,
   hiddenPlayerUids: {},
 };
 
@@ -60,6 +63,7 @@ const DEFAULT_OVERLAY_FILTERS: OverlayFilters = {
   tMinMin: 0,
   tMaxMin: 25,
   trailMode: 'up_to_t',
+  trailSeconds: 90,
   showFullGhost: true,
   myActionsOnly: true,
   showEvents: true,
@@ -108,6 +112,7 @@ function findMostCommonPlayer(battles: BattleMeta[]): string {
 
 export function App() {
   const [mode, setMode] = useState<AppMode>('single');
+  const [viewMode, setViewMode] = useState<ViewMode>('2d');
   const [mapScale, setMapScale] = useState<MapScale>('tank');
   const [battles, setBattles] = useState<BattleMeta[]>([]);
   const [loadingList, setLoadingList] = useState(true);
@@ -136,6 +141,7 @@ export function App() {
   // Modals & map assets (tank + air scale)
   const [importOpen, setImportOpen] = useState(false);
   const [mapUploadOpen, setMapUploadOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [harvestingMap, setHarvestingMap] = useState(false);
   const [downloadingServerId, setDownloadingServerId] = useState<string | null>(null);
   const [mapMeta, setMapMeta] = useState<MapMetaResponse | null>(null);
@@ -209,7 +215,10 @@ export function App() {
         if (cancelled) return;
         setActiveBattle(rec);
         const defaultTarget =
-          rec.players.find((p) => p.uid === 'u_target')?.uid ?? rec.players[0]?.uid ?? '';
+          (rec.author_uid && rec.players.find((p) => p.uid === rec.author_uid)?.uid) ||
+          rec.players.find((p) => p.uid === 'u_target')?.uid ||
+          rec.players[0]?.uid ||
+          '';
         setSingleFilters((prev) => ({
           ...prev,
           targetPlayerUid: defaultTarget,
@@ -455,6 +464,11 @@ export function App() {
         !e.ctrlKey
       ) {
         mapCanvasRef.current?.resetView();
+      } else if (e.key === '3' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        setViewMode((prev) => (prev === '2d' ? '3d' : '2d'));
+      } else if (e.key === 'F1' || e.key === '?') {
+        e.preventDefault();
+        setHelpOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -648,6 +662,7 @@ export function App() {
         onOpenImport={() => setImportOpen(true)}
         onHarvestMap={() => void handleHarvestMap()}
         onOpenMapUpload={() => setMapUploadOpen(true)}
+        onOpenHelp={() => setHelpOpen(true)}
         activeLevelId={activeLevelId}
         harvestingMap={harvestingMap}
       />
@@ -698,6 +713,8 @@ export function App() {
           <TacticalMapCanvas
             ref={mapCanvasRef}
             mode={mode}
+            viewMode={viewMode}
+            onViewModeChange={setViewMode}
             mapScale={mapScale}
             onMapScaleChange={setMapScale}
             battle={activeBattle}
@@ -821,6 +838,8 @@ export function App() {
           showToast(`Миникарта ${meta.level_id} сохранена.`, 'success');
         }}
       />
+
+      <HelpDrawer open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 }

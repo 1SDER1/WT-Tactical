@@ -1707,6 +1707,15 @@ function drawProjectileTrajectory(
   });
 }
 
+function findPlayerDeathTime(points: TrackPoint[], lastIndex: number): number {
+  if (points.length === 0) return 0;
+  let i = Math.max(0, Math.min(lastIndex, points.length - 1));
+  while (i > 0 && !points[i].alive) {
+    i--;
+  }
+  return points[i].t;
+}
+
 function renderSingleBattle(
   ctx: CanvasRenderingContext2D,
   battle: BattleRecord,
@@ -1747,7 +1756,9 @@ function renderSingleBattle(
   const targetPlayer = playersByUid.get(filters.targetPlayerUid) ?? battle.players[0] ?? null;
   const targetUid = targetPlayer?.uid ?? '';
   const targetTeam = targetPlayer?.team ?? 1;
-  const tailSeconds = filters.trailMode === 'tail90' ? 90 : null;
+  const tailSeconds =
+    filters.trailMode === 'tail' ? Math.max(1, Number(filters.trailSeconds) || 90) : null;
+  const minActionTime = tailSeconds != null ? currentTime - tailSeconds : -Infinity;
 
   // Draw non-target players first, then target player on top
   const orderedPlayers = [...battle.players].sort((a, b) => {
@@ -1817,6 +1828,7 @@ function renderSingleBattle(
   if (filters.showShotLines && battle.projectiles && battle.projectiles.length > 0) {
     for (const proj of battle.projectiles) {
       if (proj.launch_t > currentTime) continue;
+      if (tailSeconds != null && Math.max(proj.launch_t, proj.end_t) < minActionTime) continue;
       if (!proj.points || proj.points.length === 0) continue;
 
       const isOwnerTarget = Boolean(proj.owner_uid && proj.owner_uid === targetUid);
@@ -1856,6 +1868,7 @@ function renderSingleBattle(
       if (ev.type !== 'kill' || !ev.has_actor_pos) continue;
       if (ev.projectile_id && renderedProjIds.has(ev.projectile_id)) continue;
       if ((ev.launch_t ?? ev.t) > currentTime) continue;
+      if (tailSeconds != null && ev.t < minActionTime) continue;
 
       const isActorTarget = Boolean(ev.actor_uid && ev.actor_uid === targetUid);
       const isVictimTarget = Boolean(ev.target_uid && ev.target_uid === targetUid);
@@ -1885,6 +1898,7 @@ function renderSingleBattle(
   if (filters.showEvents && battle.events && battle.events.length > 0) {
     for (const ev of battle.events) {
       if (ev.t > currentTime) continue;
+      if (tailSeconds != null && ev.t < minActionTime) continue;
       if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') continue;
       const [sx, sy] = worldToScreen(ev.x, ev.z, activeBounds, vp);
       const age = currentTime - ev.t;
@@ -1926,6 +1940,7 @@ function renderSingleBattle(
   if (filters.showWrecks && battle.events && battle.events.length > 0) {
     for (const ev of battle.events) {
       if (ev.t > currentTime) continue;
+      if (tailSeconds != null && ev.t < minActionTime) continue;
       if (ev.type !== 'kill' && ev.type !== 'death') continue;
       if (ev.x === 0 && ev.z === 0) continue;
 
@@ -2001,6 +2016,10 @@ function renderSingleBattle(
     const sampled = sampleTrackAtTime(pts, currentTime);
     if (!sampled) continue;
     if (!sampled.alive && !filters.showWrecks) continue;
+    if (!sampled.alive && tailSeconds != null) {
+      const deathT = findPlayerDeathTime(pts, sampled.lastIndex);
+      if (deathT < minActionTime) continue;
+    }
 
     const rawClass =
       sampled.vehicleClass ||
@@ -2147,6 +2166,9 @@ function renderOverlayMode(
 
   const tracks = overlay.player_tracks ?? [];
   const hoveredId = filters.hoveredSessionId;
+  const tailSeconds =
+    filters.trailMode === 'tail' ? Math.max(1, Number(filters.trailSeconds) || 90) : null;
+  const minActionTime = tailSeconds != null ? currentTime - tailSeconds : -Infinity;
   const sessionMeta = new Map<string, { color: string; index: number; kills: number; deaths: number }>();
   for (let idx = 0; idx < tracks.length; idx++) {
     sessionMeta.set(tracks[idx].session_id, {
@@ -2241,8 +2263,8 @@ function renderOverlayMode(
     let activePts: TrackPoint[];
     if (filters.trailMode === 'full') {
       activePts = tr.points;
-    } else if (filters.trailMode === 'tail90') {
-      const tStart = Math.max(0, currentTime - 90);
+    } else if (filters.trailMode === 'tail') {
+      const tStart = Math.max(0, currentTime - (tailSeconds ?? 90));
       activePts = tr.points.filter((pt) => pt.t >= tStart && pt.t <= currentTime);
     } else {
       activePts = tr.points.filter((pt) => pt.t <= currentTime);
@@ -2301,7 +2323,10 @@ function renderOverlayMode(
 
     // Start marker (ring)
     const first = tr.points[0];
-    if (filters.trailMode === 'full' || first.t <= currentTime) {
+    if (
+      (filters.trailMode === 'full' || first.t <= currentTime) &&
+      !(tailSeconds != null && first.t < minActionTime)
+    ) {
       const [fx, fy] = worldToScreen(first.x, first.z, activeBounds, vp);
       ctx.save();
       ctx.globalAlpha = isDimmed ? 0.22 : 0.95;
@@ -2316,78 +2341,86 @@ function renderOverlayMode(
     }
 
     if (sampled && !battleEnded) {
-      const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
-      const rawClass =
-        sampled.vehicleClass ||
-        tr.vehicle_classes?.[sampled.vehicleIdx] ||
-        tr.vehicle_classes?.[0] ||
-        'medium_tank';
-      const vc = normalizeVehicleClass(rawClass);
+      const isExpiredDead =
+        !sampled.alive &&
+        tailSeconds != null &&
+        findPlayerDeathTime(tr.points, sampled.lastIndex) < minActionTime;
+      if (!isExpiredDead) {
+        const [sx, sy] = worldToScreen(sampled.x, sampled.z, activeBounds, vp);
+        const rawClass =
+          sampled.vehicleClass ||
+          tr.vehicle_classes?.[sampled.vehicleIdx] ||
+          tr.vehicle_classes?.[0] ||
+          'medium_tank';
+        const vc = normalizeVehicleClass(rawClass);
 
-      ctx.save();
-      ctx.globalAlpha = isDimmed ? 0.25 : 1;
-      drawPlayerMarker(
-        ctx,
-        sx,
-        sy,
-        sampled.hullYaw,
-        sampled.alive,
-        color,
-        isHovered,
-        vc,
-        `#${idx + 1}`,
-        isHovered || tracks.length <= 12
-      );
-      ctx.restore();
+        ctx.save();
+        ctx.globalAlpha = isDimmed ? 0.25 : 1;
+        drawPlayerMarker(
+          ctx,
+          sx,
+          sy,
+          sampled.hullYaw,
+          sampled.alive,
+          color,
+          isHovered,
+          vc,
+          `#${idx + 1}`,
+          isHovered || tracks.length <= 12
+        );
+        ctx.restore();
 
-      const vehName = tr.vehicles?.[sampled.vehicleIdx] || tr.vehicles?.[0] || '';
-      const kdLine = `Киллы: ${tr.kills} (См: ${tr.deaths}${tr.assists ? `, Пом: ${tr.assists}` : ''}${tr.captures ? `, Захв: ${tr.captures}` : ''})`;
-      hitTargets.push({
-        kind: 'overlay_track',
-        screenX: sx,
-        screenY: sy,
-        radius: 12,
-        title: `Бой #${idx + 1} · ${shortSessionId(tr.session_id)}`,
-        lines: [
-          `${tr.player_name} · Команда ${tr.team}${tr.result === 'win' ? ' · Победа' : tr.result === 'loss' ? ' · Поражение' : ''}`,
-          kdLine,
-          vehName ? `Техника: ${formatVehicleName(vehName)}` : '',
-          `Время: ${formatTime(currentTime)} / ${formatTime(tr.duration_sec || lastPt.t)}`,
-        ].filter(Boolean),
-        accentColor: color,
-      });
+        const vehName = tr.vehicles?.[sampled.vehicleIdx] || tr.vehicles?.[0] || '';
+        const kdLine = `Киллы: ${tr.kills} (См: ${tr.deaths}${tr.assists ? `, Пом: ${tr.assists}` : ''}${tr.captures ? `, Захв: ${tr.captures}` : ''})`;
+        hitTargets.push({
+          kind: 'overlay_track',
+          screenX: sx,
+          screenY: sy,
+          radius: 12,
+          title: `Бой #${idx + 1} · ${shortSessionId(tr.session_id)}`,
+          lines: [
+            `${tr.player_name} · Команда ${tr.team}${tr.result === 'win' ? ' · Победа' : tr.result === 'loss' ? ' · Поражение' : ''}`,
+            kdLine,
+            vehName ? `Техника: ${formatVehicleName(vehName)}` : '',
+            `Время: ${formatTime(currentTime)} / ${formatTime(tr.duration_sec || lastPt.t)}`,
+          ].filter(Boolean),
+          accentColor: color,
+        });
+      }
     } else if (filters.trailMode === 'full' || battleEnded) {
-      // Finished / end diamond marker
-      const [lx, ly] = worldToScreen(lastPt.x, lastPt.z, activeBounds, vp);
-      ctx.save();
-      ctx.globalAlpha = isDimmed ? 0.18 : battleEnded && filters.trailMode !== 'full' ? 0.55 : 0.92;
-      ctx.beginPath();
-      ctx.moveTo(lx, ly - 5.5);
-      ctx.lineTo(lx + 5.5, ly);
-      ctx.lineTo(lx, ly + 5.5);
-      ctx.lineTo(lx - 5.5, ly);
-      ctx.closePath();
-      ctx.fillStyle = color;
-      ctx.fill();
-      ctx.lineWidth = 1.4;
-      ctx.strokeStyle = '#090d14';
-      ctx.stroke();
-      ctx.restore();
+      if (!(tailSeconds != null && lastPt.t < minActionTime)) {
+        // Finished / end diamond marker
+        const [lx, ly] = worldToScreen(lastPt.x, lastPt.z, activeBounds, vp);
+        ctx.save();
+        ctx.globalAlpha = isDimmed ? 0.18 : battleEnded && filters.trailMode !== 'full' ? 0.55 : 0.92;
+        ctx.beginPath();
+        ctx.moveTo(lx, ly - 5.5);
+        ctx.lineTo(lx + 5.5, ly);
+        ctx.lineTo(lx, ly + 5.5);
+        ctx.lineTo(lx - 5.5, ly);
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = '#090d14';
+        ctx.stroke();
+        ctx.restore();
 
-      hitTargets.push({
-        kind: 'overlay_track',
-        screenX: lx,
-        screenY: ly,
-        radius: 10,
-        title: `Бой #${idx + 1} · ${shortSessionId(tr.session_id)}`,
-        lines: [
-          `${tr.player_name} · Команда ${tr.team}${tr.result === 'win' ? ' · Победа' : tr.result === 'loss' ? ' · Поражение' : ''}`,
-          `Киллы: ${tr.kills} · Смерти: ${tr.deaths}${tr.captures ? ` · Захваты: ${tr.captures}` : ''}`,
-          `Длительность: ${formatTime(tr.duration_sec || lastPt.t)}`,
-        ],
-        accentColor: color,
-        jumpTime: lastPt.t,
-      });
+        hitTargets.push({
+          kind: 'overlay_track',
+          screenX: lx,
+          screenY: ly,
+          radius: 10,
+          title: `Бой #${idx + 1} · ${shortSessionId(tr.session_id)}`,
+          lines: [
+            `${tr.player_name} · Команда ${tr.team}${tr.result === 'win' ? ' · Победа' : tr.result === 'loss' ? ' · Поражение' : ''}`,
+            `Киллы: ${tr.kills} · Смерти: ${tr.deaths}${tr.captures ? ` · Захваты: ${tr.captures}` : ''}`,
+            `Длительность: ${formatTime(tr.duration_sec || lastPt.t)}`,
+          ],
+          accentColor: color,
+          jumpTime: lastPt.t,
+        });
+      }
     }
   }
 
@@ -2399,6 +2432,7 @@ function renderOverlayMode(
       if (filters.hiddenSessionIds[proj.session_id]) continue;
       if (filters.myActionsOnly && !proj.is_target_owner) continue;
       if (filters.trailMode !== 'full' && proj.launch_t > currentTime) continue;
+      if (tailSeconds != null && Math.max(proj.launch_t, proj.end_t) < minActionTime) continue;
       if (!proj.points || proj.points.length === 0) continue;
       visibleProjs.push(proj);
     }
@@ -2437,6 +2471,7 @@ function renderOverlayMode(
       const isMyDeath = Boolean(ev.is_target_victim);
       if (filters.myActionsOnly && !isMyKill && !isMyDeath) continue;
       if (filters.trailMode !== 'full' && (ev.launch_t ?? ev.t) > currentTime) continue;
+      if (tailSeconds != null && ev.t < minActionTime) continue;
       shotEvents.push(ev);
     }
 
@@ -2476,6 +2511,9 @@ function renderOverlayMode(
         continue;
       }
       if (filters.trailMode !== 'full' && ev.t > currentTime) {
+        continue;
+      }
+      if (tailSeconds != null && ev.t < minActionTime) {
         continue;
       }
 

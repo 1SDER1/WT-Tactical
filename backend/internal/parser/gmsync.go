@@ -525,7 +525,7 @@ func parseGMVehiclePos(unitBytes []byte, val1 bool, uid uint16, timeMs uint32) (
 	}, true
 }
 
-// --- FMSync Parser (Aircraft/Helicopter: PacketType == 2, patched for Dec-05-2026 v101431) ---
+// --- FMSync Parser (Aircraft/Helicopter: PacketType == 2, patched for Dec-2026 v101431) ---
 
 type FMSyncParser struct {
 	Samples  map[uint16][]UnitSample
@@ -538,15 +538,54 @@ func NewFMSyncParser() *FMSyncParser {
 	}
 }
 
+func readBitChecked(bs *danet.BitReader, maxBits int) (bool, bool) {
+	if bs.BitOffset < 0 || bs.BitOffset >= maxBits {
+		return false, false
+	}
+	b, err := bs.ReadBit()
+	if err != nil {
+		return false, false
+	}
+	return b, true
+}
+
+func readBitsChecked(bs *danet.BitReader, n int, maxBits int) ([]byte, bool) {
+	if n < 0 || bs.BitOffset < 0 || bs.BitOffset+n > maxBits {
+		return nil, false
+	}
+	b, err := bs.ReadBits(n)
+	if err != nil || (n > 0 && len(b) == 0) {
+		return nil, false
+	}
+	return b, true
+}
+
+func skipBitsChecked(bs *danet.BitReader, n int, maxBits int) bool {
+	if n < 0 || bs.BitOffset < 0 || bs.BitOffset+n > maxBits {
+		return false
+	}
+	bs.IgnoreBits(n)
+	return true
+}
+
+func skipBytesChecked(bs *danet.BitReader, n int, maxBits int) bool {
+	if n < 0 || n > (maxBits-bs.BitOffset)/8 || bs.BitOffset < 0 {
+		return false
+	}
+	bs.IgnoreBytes(n)
+	return true
+}
+
 func (p *FMSyncParser) ParsePacket(pk *packet.Packet) {
 	if pk.PacketType != 2 || len(pk.PacketPayload) < 16 {
 		return
 	}
 	bs := danet.NewBitReader(pk.PacketPayload)
+	maxBits := len(pk.PacketPayload) * 8
 	var uid uint16
-	for iter := 0; iter < 128; iter++ {
-		uidSer, err := bs.ReadBit()
-		if err != nil {
+	for iter := 0; iter < 256; iter++ {
+		uidSer, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return
 		}
 		if uidSer {
@@ -561,42 +600,48 @@ func (p *FMSyncParser) ParsePacket(pk *packet.Packet) {
 		if uid == 0x7FF {
 			return
 		}
-		noData, err := bs.ReadBit()
-		if err != nil {
+		noData, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return
 		}
 		if noData {
 			continue
 		}
-		b0, err := bs.ReadBit()
-		if err != nil {
+		b0, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return
 		}
-		b1, err := bs.ReadBit()
-		if err != nil {
+		b1, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return
 		}
 		if b0 && b1 {
 			continue
 		}
-		if _, err := bs.ReadBit(); err != nil { // fVar41LessThan0p5
+		if _, ok := readBitChecked(bs, maxBits); !ok { // fVar41LessThan0p5
 			return
 		}
-		bs.IgnoreBytes(4) // some_uint
-		if _, err := bs.ReadBit(); err != nil {
+		if !skipBytesChecked(bs, 4, maxBits) { // some_uint
 			return
 		}
-		v1, err := bs.ReadBit()
-		if err != nil {
+		if _, ok := readBitChecked(bs, maxBits); !ok { // unk4
+			return
+		}
+		v1, ok := readBitChecked(bs, maxBits) // unk5
+		if !ok {
 			return
 		}
 		if v1 {
-			bs.IgnoreBits(3)
-			cntBytes, err := bs.ReadBits(4)
-			if err != nil {
+			if !skipBitsChecked(bs, 3, maxBits) {
 				return
 			}
-			bs.IgnoreBits(int(cntBytes[0]))
+			cntBytes, ok := readBitsChecked(bs, 4, maxBits)
+			if !ok {
+				return
+			}
+			if !skipBitsChecked(bs, int(cntBytes[0]), maxBits) {
+				return
+			}
 		}
 		zigVal64, err := bs.ReadCompressed()
 		if err != nil {
@@ -625,6 +670,9 @@ func (p *FMSyncParser) ParsePacket(pk *packet.Packet) {
 			}
 		}
 
+		if bs.BitOffset+20*8 > maxBits {
+			return
+		}
 		var pos [3]float32
 		if err := binary.Read(bs, binary.LittleEndian, &pos); err != nil {
 			return
@@ -660,57 +708,104 @@ func (p *FMSyncParser) ParsePacket(pk *packet.Packet) {
 			}
 		}
 
-		// Advance past remaining aircraft fields (including Dec-05-2026 fields) so multi-aircraft packets decode cleanly
+		// Advance past remaining aircraft fields (matching wrpl-inspector packetfm + v101431 deltas)
+		// so all aircraft entries in multi-aircraft PacketType == 2 packets decode cleanly.
 		bs.AlignToByteBoundary()
-		bs.IgnoreBytes(7) // val_5 (0x38 bits)
-		someBool, err := bs.ReadBit()
-		if err != nil {
+		if !skipBytesChecked(bs, 7, maxBits) { // Unk13 (0x38 bits)
+			return
+		}
+		// v101431 (Dec-2026) delta: 1 flag bit + optional 2 bytes before EnginesData.
+		someBool, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return
 		}
 		if someBool {
-			bs.IgnoreBytes(2) // val_6
+			if !skipBytesChecked(bs, 2, maxBits) {
+				return
+			}
 		}
 		numEngines, err := bs.ReadByte()
 		if err != nil || numEngines > 0x0f {
 			return
 		}
 		for i := 0; i < int(numEngines); i++ {
-			hasPwr, err := bs.ReadBit()
-			if err != nil {
+			hasPwr, ok := readBitChecked(bs, maxBits)
+			if !ok {
 				return
 			}
-			bs.IgnoreBytes(1)
-			if hasPwr {
-				bs.IgnoreBytes(2)
+			if !skipBytesChecked(bs, 1, maxBits) {
+				return
 			}
-			hasP2, err := bs.ReadBit()
-			if err != nil {
+			if hasPwr {
+				if !skipBytesChecked(bs, 2, maxBits) {
+					return
+				}
+			}
+			hasP2, ok := readBitChecked(bs, maxBits)
+			if !ok {
 				return
 			}
 			if hasP2 {
-				bs.IgnoreBytes(1)
+				if !skipBytesChecked(bs, 1, maxBits) {
+					return
+				}
 			}
-			bs.IgnoreBytes(2)
+			if !skipBytesChecked(bs, 2, maxBits) {
+				return
+			}
 		}
 		sensorsCount, err := bs.ReadByte()
 		if err != nil || sensorsCount > 8 {
 			return
 		}
 		for i := 0; i < int(sensorsCount); i++ {
-			if !skipSensorControlState(bs) {
+			if !skipSensorControlState(bs, maxBits) {
 				return
 			}
 		}
 		if sensorsCount != 0 {
-			bs.IgnoreBytes(1)
+			if !skipBytesChecked(bs, 1, maxBits) { // SensorsUnk0
+				return
+			}
 		}
 		cmCount, err := bs.ReadByte()
 		if err != nil || cmCount > 16 {
 			return
 		}
-		bs.IgnoreBytes(int(cmCount) * 2) // CounterMeasuresControlState = 2 bytes each (best-effort)
-		// Remaining optional target designation fields may vary; if another aircraft follows we try to continue
-		return
+		if cmCount != 0 {
+			if !skipBytesChecked(bs, int(cmCount)*2+1, maxBits) { // CounterMeasuresData (2B each) + CounterMeasuresU0 (1B)
+				return
+			}
+		}
+		if !skipFMTargets(bs, maxBits) {
+			return
+		}
+		u14, ok := readBitChecked(bs, maxBits)
+		if !ok {
+			return
+		}
+		if u14 {
+			if !skipBytesChecked(bs, 4, maxBits) { // Unk15 (u16) + Unk16 (u16)
+				return
+			}
+		}
+		u17, ok := readBitChecked(bs, maxBits)
+		if !ok {
+			return
+		}
+		if u17 {
+			if bs.BitOffset+32 > maxBits {
+				return
+			}
+			u18, err := bs.ReadU32LE()
+			if err != nil {
+				return
+			}
+			if uint64(u18) > uint64(maxBits-bs.BitOffset) {
+				return
+			}
+			bs.IgnoreBits(int(u18))
+		}
 	}
 }
 
@@ -718,9 +813,85 @@ func zigzagDecode(u uint64) int {
 	return int((u >> 1) ^ -(u & 1))
 }
 
-func skipSensorControlState(bs *danet.BitReader) bool {
-	firstBool, err := bs.ReadBit()
-	if err != nil {
+func skipFMTargets(bs *danet.BitReader, maxBits int) bool {
+	cntBytes, ok := readBitsChecked(bs, 4, maxBits)
+	if !ok || cntBytes[0] > 8 {
+		return false
+	}
+	for i := 0; i < int(cntBytes[0]); i++ {
+		if !skipBytesChecked(bs, 2, maxBits) { // Unk0 + Unk1
+			return false
+		}
+		hasPos, ok := readBitChecked(bs, maxBits) // Unk2
+		if !ok {
+			return false
+		}
+		if hasPos && !skipBytesChecked(bs, 12, maxBits) { // Unk3 [3]float32
+			return false
+		}
+		hasAlt, ok := readBitChecked(bs, maxBits) // Unk4
+		if !ok {
+			return false
+		}
+		if hasAlt {
+			if !skipBytesChecked(bs, 18, maxBits) { // Unk5 [3]float32 + Unk6 [3]uint16
+				return false
+			}
+		} else {
+			if !skipBytesChecked(bs, 24, maxBits) { // Unk7 [3]float32 + Unk8 [3]float32
+				return false
+			}
+		}
+		if !skipBytesChecked(bs, 4, maxBits) { // Unk9 float32
+			return false
+		}
+		if _, ok := readBitChecked(bs, maxBits); !ok { // Unk10
+			return false
+		}
+		if _, ok := readBitChecked(bs, maxBits); !ok { // Unk11
+			return false
+		}
+		u12, ok := readBitChecked(bs, maxBits) // Unk12
+		if !ok {
+			return false
+		}
+		if u12 && !skipBytesChecked(bs, 1, maxBits) { // Unk13
+			return false
+		}
+		if _, ok := readBitChecked(bs, maxBits); !ok { // Unk14
+			return false
+		}
+		u15, ok := readBitChecked(bs, maxBits) // Unk15
+		if !ok {
+			return false
+		}
+		if _, ok := readBitChecked(bs, maxBits); !ok { // Unk16
+			return false
+		}
+		if u15 && !skipBytesChecked(bs, 1, maxBits) { // Unk17
+			return false
+		}
+		u18, ok := readBitChecked(bs, maxBits) // Unk18
+		if !ok {
+			return false
+		}
+		if u18 && !skipBytesChecked(bs, 4, maxBits) { // Unk19
+			return false
+		}
+		// v101431 (Dec-2026) delta: 1 trailing bit per target entry (0 across all 221,719 verified targets).
+		if _, ok := readBitChecked(bs, maxBits); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func skipSensorControlState(bs *danet.BitReader, maxBits int) bool {
+	firstBool, ok := readBitChecked(bs, maxBits)
+	if !ok {
+		return false
+	}
+	if bs.BitOffset+8 > maxBits {
 		return false
 	}
 	st, err := bs.ReadByte()
@@ -729,58 +900,71 @@ func skipSensorControlState(bs *danet.BitReader) bool {
 	}
 	switch st >> 4 {
 	case 1:
-		b2, err := bs.ReadBit()
-		if err != nil {
+		b2, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return false
 		}
 		if !b2 {
 			return true
 		}
+		if bs.BitOffset+16 > maxBits {
+			return false
+		}
 		bp, err := bs.ReadU16LE()
 		if err != nil {
 			return false
 		}
-		bs.IgnoreBytes(7) // some_data_1(1?) + 3*i16; approximate skip
-		if (bp & 0x8000) != 0 {
-			bs.IgnoreBytes(4)
-		}
-		bt, err := bs.ReadBit()
-		if err != nil {
+		if !skipBytesChecked(bs, 10, maxBits) { // Unk2 (f32) + Unk3 (u16) + Unk4 (u16) + Unk5 (u16)
 			return false
 		}
-		if bt {
-			bs.IgnoreBytes(1)
+		if int16(bp) < 0 {
+			if !skipBytesChecked(bs, 1, maxBits) { // Unk6[0]
+				return false
+			}
+		}
+		bt, ok := readBitChecked(bs, maxBits)
+		if !ok {
+			return false
+		}
+		if bt && !skipBytesChecked(bs, 1, maxBits) { // Unk8
+			return false
 		}
 	case 2:
 		if !firstBool {
 			return true
 		}
-		if _, err := bs.ReadBit(); err != nil {
+		if _, ok := readBitChecked(bs, maxBits); !ok {
 			return false
 		}
-		bs.IgnoreBytes(2 + 12 + 12 + 4)
+		if !skipBytesChecked(bs, 2+12+12+4, maxBits) {
+			return false
+		}
 	case 4:
-		has, err := bs.ReadBit()
-		if err != nil {
+		has, ok := readBitChecked(bs, maxBits)
+		if !ok {
 			return false
 		}
-		if has {
-			bs.IgnoreBytes(12)
+		if has && !skipBytesChecked(bs, 12, maxBits) {
+			return false
 		}
 	default:
 		return false
 	}
-	hasVec, err := bs.ReadBit()
-	if err != nil {
+	hasVec, ok := readBitChecked(bs, maxBits)
+	if !ok {
 		return false
 	}
 	if hasVec {
-		cntB, err := bs.ReadBits(6)
-		if err != nil {
+		cntB, ok := readBitsChecked(bs, 6, maxBits)
+		if !ok {
 			return false
 		}
-		bs.IgnoreBytes(int(cntB[0]) * 4)
-		bs.IgnoreBits(6)
+		if !skipBytesChecked(bs, int(cntB[0])*4, maxBits) {
+			return false
+		}
+		if !skipBitsChecked(bs, 6, maxBits) {
+			return false
+		}
 	}
 	return true
 }

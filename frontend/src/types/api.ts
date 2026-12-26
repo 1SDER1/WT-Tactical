@@ -362,7 +362,8 @@ export interface MapMetaResponse {
 }
 
 export type AppMode = 'single' | 'overlay';
-export type TrailMode = 'full' | 'tail90';
+export type ViewMode = '2d' | '3d';
+export type TrailMode = 'full' | 'tail';
 export type HeatmapLayer = 'enemies' | 'allies' | 'target' | 'off';
 
 export interface SingleBattleFilters {
@@ -378,10 +379,11 @@ export interface SingleBattleFilters {
   showBarriers: boolean;
   showAirBases: boolean;
   trailMode: TrailMode;
+  trailSeconds: number;
   hiddenPlayerUids: Record<string, boolean>;
 }
 
-export type OverlayTrailMode = 'up_to_t' | 'tail90' | 'full';
+export type OverlayTrailMode = 'up_to_t' | 'tail' | 'full';
 
 export interface OverlayFilters {
   playerName: string;
@@ -393,6 +395,7 @@ export interface OverlayFilters {
   tMinMin: number; // minutes
   tMaxMin: number; // minutes
   trailMode: OverlayTrailMode;
+  trailSeconds: number;
   showFullGhost: boolean;
   myActionsOnly: boolean;
   showEvents: boolean;

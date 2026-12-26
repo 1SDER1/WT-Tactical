@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type {
   AppMode,
   BattleRecord,
@@ -8,6 +8,7 @@ import type {
   OverlayTrailMode,
   PlayerSummary,
   SingleBattleFilters,
+  TrailMode,
 } from '../types/api';
 import {
   formatDate,
@@ -35,6 +36,75 @@ interface RightPanelProps {
   onSoloOverlayTrack: (sessionId: string) => void;
   onShowAllOverlayTracks: () => void;
   onOpenBattle: (sessionId: string) => void;
+}
+
+interface TrailSecondsControlProps {
+  inputId: string;
+  trailSeconds: number;
+  onCommit: (seconds: number) => void;
+}
+
+function TrailSecondsControl({ inputId, trailSeconds, onCommit }: TrailSecondsControlProps) {
+  const [draft, setDraft] = useState<string>(String(trailSeconds));
+
+  useEffect(() => {
+    setDraft(String(trailSeconds));
+  }, [trailSeconds]);
+
+  const clampTrailSeconds = (n: number): number => Math.min(3600, Math.max(1, Math.round(n)));
+
+  const handleChange = (raw: string) => {
+    setDraft(raw);
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      const clamped = clampTrailSeconds(parsed);
+      if (clamped !== trailSeconds) {
+        onCommit(clamped);
+      }
+    }
+  };
+
+  const handleBlur = () => {
+    const trimmed = draft.trim();
+    const parsed = Number(trimmed);
+    const next =
+      trimmed && Number.isFinite(parsed) && parsed >= 1
+        ? clampTrailSeconds(parsed)
+        : clampTrailSeconds(Number.isFinite(trailSeconds) && trailSeconds >= 1 ? trailSeconds : 90);
+    setDraft(String(next));
+    if (next !== trailSeconds) {
+      onCommit(next);
+    }
+  };
+
+  return (
+    <div className="trail-seconds-block">
+      <div className="trail-seconds-row">
+        <label className="trail-label" htmlFor={inputId}>
+          Длительность следа:
+        </label>
+        <div className="trail-seconds-input-wrap">
+          <input
+            id={inputId}
+            type="number"
+            className="input input-sm trail-seconds-input"
+            min={1}
+            max={3600}
+            step={5}
+            value={draft}
+            onChange={(e) => handleChange(e.target.value)}
+            onBlur={handleBlur}
+          />
+          <span className="trail-unit">сек</span>
+        </div>
+      </div>
+      <span className="field-hint">
+        Скрывает старые траектории, выстрелы, боеприпасы, события и трупы.
+      </span>
+    </div>
+  );
 }
 
 export function RightPanel({
@@ -393,7 +463,7 @@ export function RightPanel({
               {(
                 [
                   ['up_to_t', 'По времени'],
-                  ['tail90', 'Хвост 90с'],
+                  ['tail', 'След'],
                   ['full', 'Весь бой'],
                 ] as [OverlayTrailMode, string][]
               ).map(([tm, label]) => (
@@ -407,6 +477,14 @@ export function RightPanel({
                 </button>
               ))}
             </div>
+
+            {overlayFilters.trailMode === 'tail' && (
+              <TrailSecondsControl
+                inputId="overlay-trail-seconds"
+                trailSeconds={overlayFilters.trailSeconds}
+                onCommit={(sec) => onChangeOverlayFilters({ trailSeconds: sec })}
+              />
+            )}
 
             {overlayFilters.trailMode !== 'full' && (
               <label className="toggle-row">
@@ -780,22 +858,31 @@ export function RightPanel({
             <div className="trail-mode-row">
               <span className="trail-label">Режим следа:</span>
               <div className="segmented-2">
-                <button
-                  type="button"
-                  className={`seg-btn ${singleFilters.trailMode === 'full' ? 'active' : ''}`}
-                  onClick={() => onChangeSingleFilters({ trailMode: 'full' })}
-                >
-                  Весь
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${singleFilters.trailMode === 'tail90' ? 'active' : ''}`}
-                  onClick={() => onChangeSingleFilters({ trailMode: 'tail90' })}
-                >
-                  Хвост 90с
-                </button>
+                {(
+                  [
+                    ['full', 'Весь'],
+                    ['tail', 'След'],
+                  ] as [TrailMode, string][]
+                ).map(([tm, label]) => (
+                  <button
+                    key={tm}
+                    type="button"
+                    className={`seg-btn ${singleFilters.trailMode === tm ? 'active' : ''}`}
+                    onClick={() => onChangeSingleFilters({ trailMode: tm })}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
+
+            {singleFilters.trailMode === 'tail' && (
+              <TrailSecondsControl
+                inputId="single-trail-seconds"
+                trailSeconds={singleFilters.trailSeconds}
+                onCommit={(sec) => onChangeSingleFilters({ trailSeconds: sec })}
+              />
+            )}
           </section>
 
           {/* Per-player checklist: Allies */}
