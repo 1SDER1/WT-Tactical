@@ -69,6 +69,18 @@ type Server struct {
 	handler         http.Handler
 }
 
+func (s *Server) effectiveGameDir() string {
+	if dir := strings.TrimSpace(s.GameDir); dir != "" {
+		return dir
+	}
+	if replaysDir := strings.TrimSpace(s.LocalReplaysDir); replaysDir != "" {
+		if detected := gamemaps.DetectGameDir(filepath.Dir(replaysDir)); detected != "" {
+			return detected
+		}
+	}
+	return gamemaps.DetectGameDir("")
+}
+
 func (s *Server) resolveServerDownloadRoot() string {
 	if dir := strings.TrimSpace(s.LocalReplaysDir); dir != "" {
 		return dir
@@ -2379,7 +2391,7 @@ func (s *Server) handleGetMapHeightmap(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetGameMapsStatus(w http.ResponseWriter, _ *http.Request) {
-	dir := gamemaps.DetectGameDir(s.GameDir)
+	dir := gamemaps.DetectGameDir(s.effectiveGameDir())
 	count := gamemaps.CountLevels(dir)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"available":    dir != "" && count > 0,
@@ -2389,12 +2401,12 @@ func (s *Server) handleGetGameMapsStatus(w http.ResponseWriter, _ *http.Request)
 }
 
 func (s *Server) handleGetCDKStatus(w http.ResponseWriter, _ *http.Request) {
-	st := gamemaps.GetCDKStatus(s.GameDir)
+	st := gamemaps.GetCDKStatus(s.effectiveGameDir())
 	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleGetExporterStatus(w http.ResponseWriter, _ *http.Request) {
-	st := gamemaps.GetExporterStatus(s.GameDir, s.DataDir)
+	st := gamemaps.GetExporterStatus(s.effectiveGameDir(), s.DataDir)
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -2444,7 +2456,7 @@ func (s *Server) handleBuildLevelScene3D(w http.ResponseWriter, r *http.Request)
 	levelID := r.PathValue("level_id")
 	force := r.URL.Query().Get("force") == "1"
 	meta := s.Maps.GetMeta(levelID)
-	raw, err := gamemaps.BuildLevelScene(r.Context(), s.GameDir, s.DataDir, levelID, &meta.Bounds, force)
+	raw, err := gamemaps.BuildLevelScene(r.Context(), s.effectiveGameDir(), s.DataDir, levelID, &meta.Bounds, force)
 	if err != nil {
 		if errors.Is(err, gamemaps.ErrInvalidLevel) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -2464,7 +2476,7 @@ func (s *Server) handleBuildLevelScene3D(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleGetVehicleModelGLB(w http.ResponseWriter, r *http.Request) {
 	vehicleID := r.PathValue("vehicle_id")
-	raw, err := gamemaps.GetOrExportVehicleGLB(r.Context(), s.GameDir, s.DataDir, vehicleID)
+	raw, err := gamemaps.GetOrExportVehicleGLB(r.Context(), s.effectiveGameDir(), s.DataDir, vehicleID)
 	if err != nil {
 		if errors.Is(err, gamemaps.ErrInvalidLevel) {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -2485,7 +2497,7 @@ func (s *Server) handleGetVehicleModelGLB(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleExtractLevelHM2(w http.ResponseWriter, r *http.Request) {
 	levelID := r.PathValue("level_id")
-	st := gamemaps.GetCDKStatus(s.GameDir)
+	st := gamemaps.GetCDKStatus(s.effectiveGameDir())
 	if !st.Ready {
 		writeError(w, http.StatusPreconditionFailed, st.Note)
 		return
@@ -2511,7 +2523,7 @@ func (s *Server) handleExtractLevelHM2(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetMapGameMesh(w http.ResponseWriter, r *http.Request) {
 	levelID := r.PathValue("level_id")
-	dir := gamemaps.DetectGameDir(s.GameDir)
+	dir := gamemaps.DetectGameDir(s.effectiveGameDir())
 	if dir == "" {
 		writeError(w, http.StatusNotFound, "war thunder game directory not found (set -game-dir or WT_GAME_DIR)")
 		return

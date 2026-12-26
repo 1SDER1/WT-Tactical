@@ -5,6 +5,14 @@ import type { Quality3D, VehicleClass } from '../types/api';
 import { clamp } from '../utils/format';
 import { isAirVehicleClass } from './vehicleIcons';
 
+export interface ModelLoadProgress {
+  total: number;
+  loaded: number;
+  missing: number;
+  pending: number;
+  activeIds: string[];
+}
+
 interface RealModelTemplate {
   scene: THREE.Group;
   baseLength: number;
@@ -144,9 +152,11 @@ export class VehicleModelPool {
   private useRealModels = false;
   private realScale = true;
   private onModelReady: (() => void) | null = null;
+  private onModelProgress: ((progress: ModelLoadProgress) => void) | null = null;
   private readonly gltfLoader = new GLTFLoader();
   private readonly realModelCache = new Map<string, 'queued' | 'loading' | 'missing' | RealModelTemplate>();
   private readonly loadQueue: string[] = [];
+  private readonly activeLoadIds = new Set<string>();
   private activeLoads = 0;
   private readonly geometries = new Map<string, THREE.BufferGeometry>();
   private readonly materialSets = new Map<string, VehicleMaterialSet>();
@@ -208,14 +218,45 @@ export class VehicleModelPool {
     this.vehiclePool.clear();
   }
 
-  public setUseRealModels(enabled: boolean, onModelReady?: () => void): void {
+  public setUseRealModels(
+    enabled: boolean,
+    onModelReady?: () => void,
+    onModelProgress?: (progress: ModelLoadProgress) => void
+  ): void {
     if (onModelReady) this.onModelReady = onModelReady;
+    if (onModelProgress) this.onModelProgress = onModelProgress;
     if (this.useRealModels === enabled) return;
     this.useRealModels = enabled;
     for (const inst of this.vehiclePool.values()) {
       this.vehicleGroup.remove(inst.root);
     }
     this.vehiclePool.clear();
+  }
+
+  public getModelLoadProgress(): ModelLoadProgress {
+    let loaded = 0;
+    let missing = 0;
+    let pending = 0;
+    for (const entry of this.realModelCache.values()) {
+      if (entry === 'queued' || entry === 'loading') {
+        pending++;
+      } else if (entry === 'missing') {
+        missing++;
+      } else {
+        loaded++;
+      }
+    }
+    return {
+      total: loaded + missing + pending,
+      loaded,
+      missing,
+      pending,
+      activeIds: Array.from(this.activeLoadIds),
+    };
+  }
+
+  private emitModelProgress(): void {
+    this.onModelProgress?.(this.getModelLoadProgress());
   }
 
   public setRealScale(enabled: boolean): void {
@@ -247,6 +288,7 @@ export class VehicleModelPool {
 
     this.realModelCache.set(key, 'queued');
     this.loadQueue.push(key);
+    this.emitModelProgress();
     this.pumpLoadQueue();
     return null;
   }
@@ -257,12 +299,15 @@ export class VehicleModelPool {
       if (this.realModelCache.get(vid) !== 'queued') continue;
       this.realModelCache.set(vid, 'loading');
       this.activeLoads++;
+      this.activeLoadIds.add(vid);
+      this.emitModelProgress();
 
       const url = getVehicleModelGlbUrl(vid);
       this.gltfLoader.load(
         url,
         (gltf) => {
           this.activeLoads--;
+          this.activeLoadIds.delete(vid);
           const root = new THREE.Group();
           root.add(gltf.scene);
           const box = new THREE.Box3().setFromObject(root);
@@ -281,13 +326,16 @@ export class VehicleModelPool {
             baseHeight,
             hasTurret,
           });
+          this.emitModelProgress();
           this.onModelReady?.();
           this.pumpLoadQueue();
         },
         undefined,
         () => {
           this.activeLoads--;
+          this.activeLoadIds.delete(vid);
           this.realModelCache.set(vid, 'missing');
+          this.emitModelProgress();
           this.pumpLoadQueue();
         }
       );

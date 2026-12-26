@@ -37,7 +37,7 @@ type GameMapMesh struct {
 }
 
 // DetectGameDir returns an existing War Thunder directory (with levels/) from
-// explicit, WT_GAME_DIR, or common Windows/Linux install paths.
+// explicit, WT_GAME_DIR, or common Windows/Linux/macOS install paths.
 func DetectGameDir(explicit string) string {
 	candidates := []string{}
 	if s := strings.TrimSpace(explicit); s != "" {
@@ -47,14 +47,33 @@ func DetectGameDir(explicit string) string {
 		candidates = append(candidates, s)
 	}
 	candidates = append(candidates,
+		`E:\WarThunder`,
+		`E:\War Thunder`,
+		`E:\Games\WarThunder`,
+		`E:\Games\War Thunder`,
+		`E:\SteamLibrary\steamapps\common\War Thunder`,
+		`D:\WarThunder`,
+		`D:\War Thunder`,
 		`D:\Games\WarThunder2`,
 		`D:\Games\WarThunder`,
 		`D:\Games\War Thunder`,
+		`D:\SteamLibrary\steamapps\common\War Thunder`,
+		`C:\WarThunder`,
+		`C:\War Thunder`,
 		`C:\Games\WarThunder`,
 		`C:\Games\War Thunder`,
 		`C:\Program Files (x86)\Steam\steamapps\common\War Thunder`,
-		`D:\SteamLibrary\steamapps\common\War Thunder`,
+		`F:\WarThunder`,
+		`F:\Games\WarThunder`,
+		`F:\SteamLibrary\steamapps\common\War Thunder`,
 	)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "WarThunder"),
+			filepath.Join(home, ".local", "share", "Steam", "steamapps", "common", "War Thunder"),
+			filepath.Join(home, "Library", "Application Support", "Steam", "steamapps", "common", "War Thunder"),
+		)
+	}
 	for _, c := range candidates {
 		levels := filepath.Join(c, "levels")
 		if info, err := os.Stat(levels); err == nil && info.IsDir() {

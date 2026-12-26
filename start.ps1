@@ -49,6 +49,19 @@ function Test-CommandExists([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
+function Test-HasNewerFile([string]$ReferencePath, [System.IO.FileInfo[]]$Files) {
+    if (-not (Test-Path $ReferencePath)) {
+        return $true
+    }
+    $refTime = (Get-Item $ReferencePath).LastWriteTime
+    foreach ($f in $Files) {
+        if ($null -ne $f -and $f.LastWriteTime -gt $refTime) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Invoke-SyncMaps {
     if (-not (Test-CommandExists "python")) {
         Write-Host "[!] Python не найден — пропуск синхронизации карт и высот." -ForegroundColor Yellow
@@ -133,7 +146,22 @@ if ($Dev) {
 }
 
 # Production mode: build frontend & backend binary if needed
-$needFrontendBuild = $Rebuild -or (-not (Test-Path (Join-Path $DistDir "index.html")))
+$distIndex = Join-Path $DistDir "index.html"
+$needFrontendBuild = $Rebuild -or (-not (Test-Path $distIndex))
+if (-not $needFrontendBuild) {
+    $frontendFiles = @()
+    $frontendSrcDir = Join-Path $FrontendDir "src"
+    if (Test-Path $frontendSrcDir) {
+        $frontendFiles += Get-ChildItem -Path $frontendSrcDir -Recurse -File
+    }
+    foreach ($name in @("index.html", "package.json")) {
+        $p = Join-Path $FrontendDir $name
+        if (Test-Path $p) {
+            $frontendFiles += Get-Item $p
+        }
+    }
+    $needFrontendBuild = Test-HasNewerFile -ReferencePath $distIndex -Files $frontendFiles
+}
 if ($needFrontendBuild) {
     Push-Location $FrontendDir
     try {
@@ -151,6 +179,14 @@ if ($needFrontendBuild) {
 }
 
 $needBackendBuild = $Rebuild -or (-not (Test-Path $ServerExe))
+if (-not $needBackendBuild) {
+    $backendFiles = @(Get-ChildItem -Path $BackendDir -Recurse -File -Filter "*.go")
+    $goMod = Join-Path $BackendDir "go.mod"
+    if (Test-Path $goMod) {
+        $backendFiles += Get-Item $goMod
+    }
+    $needBackendBuild = Test-HasNewerFile -ReferencePath $ServerExe -Files $backendFiles
+}
 if ($needBackendBuild) {
     Write-Host "[*] Сборка сервера (wt-server.exe)..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path (Split-Path $ServerExe -Parent) | Out-Null

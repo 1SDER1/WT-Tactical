@@ -1,4 +1,4 @@
-import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   buildLevelScene3D,
   getExporterStatus,
@@ -47,7 +47,7 @@ import {
   findHoverTarget,
   renderTacticalMap,
 } from './renderer';
-import { TacticalScene3D, type TerrainInfo } from './scene3d';
+import { type ModelLoadProgress, TacticalScene3D, type TerrainInfo } from './scene3d';
 
 export interface TacticalMapHandle {
   resetView: () => void;
@@ -82,6 +82,13 @@ interface TacticalMapCanvasProps {
 
 const MIN_ZOOM = 0.012;
 const MAX_ZOOM = 24;
+const EMPTY_MODEL_PROGRESS: ModelLoadProgress = {
+  total: 0,
+  loaded: 0,
+  missing: 0,
+  pending: 0,
+  activeIds: [],
+};
 
 export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMapCanvasProps>(
   function TacticalMapCanvas(props, ref) {
@@ -140,9 +147,16 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       }
     });
     const [exporterStatus, setExporterStatus] = useState<ExporterStatus | null>(null);
+    const [heightmapBusy, setHeightmapBusy] = useState<boolean>(false);
     const [sceneBuildBusy, setSceneBuildBusy] = useState<boolean>(false);
+    const [sceneBuildStage, setSceneBuildStage] = useState<
+      null | 'checking' | 'exporting' | 'downloading' | 'heightmap'
+    >(null);
+    const [sceneRetryNonce, setSceneRetryNonce] = useState<number>(0);
     const [sceneMeta, setSceneMeta] = useState<GameScene3DMeta | null>(null);
     const [sceneError, setSceneError] = useState<string | null>(null);
+    const [modelLoadProgress, setModelLoadProgress] =
+      useState<ModelLoadProgress>(EMPTY_MODEL_PROGRESS);
     const [quality3d, setQuality3d] = useState<Quality3D>(() => {
       try {
         const saved = localStorage.getItem('wt_tactical_3d_quality');
@@ -252,6 +266,22 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     const markDirty = () => {
       dirtyRef.current = true;
     };
+
+    const handleModelProgress = useCallback((next: ModelLoadProgress) => {
+      setModelLoadProgress((prev) => {
+        if (
+          prev.total === next.total &&
+          prev.loaded === next.loaded &&
+          prev.missing === next.missing &&
+          prev.pending === next.pending &&
+          prev.activeIds.length === next.activeIds.length &&
+          prev.activeIds.every((id, idx) => id === next.activeIds[idx])
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    }, []);
 
     const getBoundsBundle = () => {
       const p = propsRef.current;
@@ -577,18 +607,32 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     // Reset camera to tank battlefield and clear ruler points when map level or mode changes
     const activeLevelId = mode === 'overlay' ? overlay?.level_id : battle?.level_id;
 
+    // Reset model load progress when 3D real models are inactive
+    useEffect(() => {
+      if (viewMode !== '3d' || !useRealModels || !exporterStatus?.available) {
+        setModelLoadProgress((prev) =>
+          prev.total === 0 && prev.pending === 0 ? prev : EMPTY_MODEL_PROGRESS
+        );
+      } else if (scene3dRef.current) {
+        handleModelProgress(scene3dRef.current.getModelLoadProgress());
+      }
+    }, [viewMode, useRealModels, exporterStatus?.available, handleModelProgress]);
+
     // Load pre-baked real terrain heightmap (if synced via scripts/sync_heightmaps.py) when in 3D mode
     useEffect(() => {
       if (viewMode !== '3d' || !activeLevelId) {
+        setHeightmapBusy(false);
         return;
       }
       const key = activeLevelId.toLowerCase();
       if (heightmapCacheRef.current.has(key)) {
         mapHeightmapRef.current = heightmapCacheRef.current.get(key) ?? null;
+        setHeightmapBusy(false);
         markDirty();
         return;
       }
       mapHeightmapRef.current = null;
+      setHeightmapBusy(true);
       markDirty();
 
       const ac = new AbortController();
@@ -604,8 +648,16 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         .catch(() => {
           if (ac.signal.aborted) return;
           // Do not poison cache on transient errors; telemetry heightfield remains active.
+        })
+        .finally(() => {
+          if (!ac.signal.aborted) {
+            setHeightmapBusy(false);
+          }
         });
-      return () => ac.abort();
+      return () => {
+        ac.abort();
+        setHeightmapBusy(false);
+      };
     }, [viewMode, activeLevelId]);
 
     // Check once when entering 3D mode whether wt-scene-exporter + War Thunder folder are available
@@ -636,6 +688,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         gameSceneRef.current = null;
         setSceneMeta(null);
         setSceneBuildBusy(false);
+        setSceneBuildStage(null);
         setSceneError(null);
         markDirty();
         return;
@@ -645,6 +698,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         const cached = gameSceneCacheRef.current.get(key) ?? null;
         gameSceneRef.current = cached;
         setSceneBuildBusy(false);
+        setSceneBuildStage(null);
         setSceneError(null);
         if (cached) {
           getLevelScene3DMeta(key)
@@ -661,17 +715,21 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       setSceneMeta(null);
       setSceneError(null);
       setSceneBuildBusy(true);
+      setSceneBuildStage('checking');
       markDirty();
 
       const ac = new AbortController();
       (async () => {
         try {
+          setSceneBuildStage('checking');
           let meta = await getLevelScene3DMeta(key, ac.signal);
           const wasBuiltNow = !meta;
           if (!meta) {
+            setSceneBuildStage('exporting');
             meta = await buildLevelScene3D(key);
           }
           if (ac.signal.aborted) return;
+          setSceneBuildStage('downloading');
           const wtsc = await getLevelScene3DWTSC(key, ac.signal);
           if (ac.signal.aborted) return;
           gameSceneCacheRef.current.set(key, wtsc);
@@ -680,6 +738,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
           const cachedHm = heightmapCacheRef.current.get(key);
           if (wasBuiltNow || !cachedHm || cachedHm.raw_source !== 'hm2_game') {
             try {
+              setSceneBuildStage('heightmap');
               const freshHm = await getMapHeightmap(key, ac.signal, Date.now());
               if (!ac.signal.aborted && freshHm) {
                 heightmapCacheRef.current.set(key, freshHm);
@@ -712,11 +771,18 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
             setSceneError(err instanceof Error ? err.message : 'Не удалось экспортировать 3D-карту');
           }
         } finally {
-          if (!ac.signal.aborted) setSceneBuildBusy(false);
+          if (!ac.signal.aborted) {
+            setSceneBuildBusy(false);
+            setSceneBuildStage(null);
+          }
         }
       })();
-      return () => ac.abort();
-    }, [viewMode, useGameScene, activeLevelId, exporterStatus?.available]);
+      return () => {
+        ac.abort();
+        setSceneBuildBusy(false);
+        setSceneBuildStage(null);
+      };
+    }, [viewMode, useGameScene, activeLevelId, exporterStatus?.available, sceneRetryNonce]);
     useEffect(() => {
       rulerRef.current.p1 = null;
       rulerRef.current.p2 = null;
@@ -1179,6 +1245,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               cameraMode: cameraModeRef.current,
               followPlayerUid: followPlayerUidRef.current || null,
               onModelReady: markDirty,
+              onModelProgress: handleModelProgress,
               terrain3d: terrain3dRef.current,
               models3d: models3dRef.current,
               quality3d: quality3dRef.current,
@@ -1251,6 +1318,46 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     const isDownloadingThisServer = Boolean(
       battle && downloadingServerId && downloadingServerId === battle.session_id
     );
+
+    const handleRetryScene = () => {
+      if (activeLevelId) {
+        gameSceneCacheRef.current.delete(activeLevelId.toLowerCase());
+      }
+      setSceneError(null);
+      setSceneRetryNonce((n) => n + 1);
+    };
+
+    const showExporterCheck = exporterStatus === null;
+    const showHeightmapLoading = !sceneBuildBusy && heightmapBusy;
+    const showModelsLoading = Boolean(
+      useRealModels && exporterStatus?.available && modelLoadProgress.pending > 0
+    );
+    const showSceneError = Boolean(!sceneBuildBusy && sceneError);
+    const show3dLoadingHud =
+      viewMode === '3d' &&
+      !webglError &&
+      (showExporterCheck ||
+        sceneBuildBusy ||
+        showHeightmapLoading ||
+        showModelsLoading ||
+        showSceneError);
+
+    const sceneStageLabel =
+      sceneBuildStage === 'checking'
+        ? 'Проверка кэша 3D-карты…'
+        : sceneBuildStage === 'exporting'
+          ? 'Экспорт 3D-карты и рельефа HM2…'
+          : sceneBuildStage === 'downloading'
+            ? 'Загрузка 3D-сцены карты…'
+            : sceneBuildStage === 'heightmap'
+              ? 'Обновление рельефа HM2…'
+              : 'Загрузка 3D-карты…';
+
+    const modelDone = modelLoadProgress.loaded + modelLoadProgress.missing;
+    const modelPct =
+      modelLoadProgress.total > 0
+        ? Math.min(100, Math.round((modelDone / modelLoadProgress.total) * 100))
+        : 0;
 
     return (
       <div className="map-stage" ref={containerRef}>
@@ -1334,6 +1441,82 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
             </div>
           )}
         </div>
+
+        {/* Non-blocking floating 3D loading HUD */}
+        {show3dLoadingHud && (
+          <div className="map-3d-loading-hud" role="status" aria-live="polite">
+            {showExporterCheck && (
+              <div className="map-3d-loading-card">
+                <div className="map-3d-loading-row">
+                  <span className="spinner-sm spinner-cyan" aria-hidden="true" />
+                  <span>Проверка 3D-экспортёра…</span>
+                </div>
+              </div>
+            )}
+
+            {sceneBuildBusy && (
+              <div className="map-3d-loading-card">
+                <div className="map-3d-loading-row">
+                  <span className="spinner-sm spinner-cyan" aria-hidden="true" />
+                  <span>{sceneStageLabel}</span>
+                </div>
+                {sceneBuildStage === 'exporting' && (
+                  <div className="map-3d-loading-sub">
+                    Первый экспорт карты занимает 10–60 сек, затем кэшируется
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showHeightmapLoading && (
+              <div className="map-3d-loading-card">
+                <div className="map-3d-loading-row">
+                  <span className="spinner-sm spinner-cyan" aria-hidden="true" />
+                  <span>Загрузка рельефа карты…</span>
+                </div>
+              </div>
+            )}
+
+            {showModelsLoading && (
+              <div className="map-3d-loading-card">
+                <div className="map-3d-loading-row">
+                  <span className="spinner-sm" aria-hidden="true" />
+                  <span>{`Загрузка 3D-моделей: ${modelDone} / ${modelLoadProgress.total}`}</span>
+                </div>
+                <div className="map-3d-progress-track">
+                  <div className="map-3d-progress-bar" style={{ width: `${modelPct}%` }} />
+                </div>
+                {modelLoadProgress.activeIds.length > 0 && (
+                  <div className="map-3d-loading-sub">
+                    {modelLoadProgress.activeIds.map(formatVehicleName).join(', ')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showSceneError && sceneError && (
+              <div className="map-3d-loading-card map-3d-loading-error">
+                <div className="map-3d-loading-row">
+                  <span>{`Ошибка 3D-карты: ${sceneError}`}</span>
+                </div>
+                <div className="map-3d-error-actions">
+                  <button type="button" className="map-3d-retry-btn" onClick={handleRetryScene}>
+                    Повторить
+                  </button>
+                  <button
+                    type="button"
+                    className="map-3d-dismiss-btn"
+                    onClick={() => setSceneError(null)}
+                    title="Скрыть уведомление"
+                    aria-label="Скрыть уведомление"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Top-right floating zoom & reset controls */}
         <div className="map-floating-controls">
@@ -1558,7 +1741,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
                   <>
                     <button
                       type="button"
-                      className={`map-scale-btn ${useGameScene ? 'active' : ''}`}
+                      className={`map-scale-btn ${useGameScene ? 'active' : ''} ${sceneBuildBusy ? 'map-scale-btn-loading' : ''}`}
                       onClick={() => setUseGameScene((v) => !v)}
                       title={
                         sceneError
@@ -1568,19 +1751,31 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
                             : `Экспортировать реальные 3D-здания и деревья из ${exporterStatus.game_dir} (кэшируется один раз на карту)`
                       }
                     >
-                      {sceneBuildBusy
-                        ? 'Экспорт…'
-                        : sceneMeta && useGameScene
-                          ? `Карта (${Math.round(sceneMeta.instances_count / 1000)}k)`
-                          : 'Карта'}
+                      {sceneBuildBusy ? (
+                        <>
+                          <span className="spinner-xs" aria-hidden="true" />
+                          <span>{sceneBuildStage === 'exporting' ? 'Экспорт…' : 'Загрузка…'}</span>
+                        </>
+                      ) : sceneMeta && useGameScene ? (
+                        `Карта (${Math.round(sceneMeta.instances_count / 1000)}k)`
+                      ) : (
+                        'Карта'
+                      )}
                     </button>
                     <button
                       type="button"
-                      className={`map-scale-btn ${useRealModels ? 'active' : ''}`}
+                      className={`map-scale-btn ${useRealModels ? 'active' : ''} ${useRealModels && modelLoadProgress.pending > 0 ? 'map-scale-btn-loading' : ''}`}
                       onClick={() => setUseRealModels((v) => !v)}
                       title={`Загружать настоящие 3D-модели техники (.glb с текстурами и башней) из ${exporterStatus.game_dir}`}
                     >
-                      Модели
+                      {useRealModels && modelLoadProgress.pending > 0 ? (
+                        <>
+                          <span className="spinner-xs" aria-hidden="true" />
+                          <span>{`Модели ${modelDone}/${modelLoadProgress.total}`}</span>
+                        </>
+                      ) : (
+                        'Модели'
+                      )}
                     </button>
                   </>
                 )}

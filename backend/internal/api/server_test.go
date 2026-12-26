@@ -1644,3 +1644,86 @@ func TestServerReplayDownloadToLocalReplaysDirAndList(t *testing.T) {
 		t.Fatalf("expected 400 for dir without 0000.wrpl, got %d body=%s", rrEmpty.Code, rrEmpty.Body.String())
 	}
 }
+
+func TestEffectiveGameDirAndStatusHandlers(t *testing.T) {
+	srv := newTestServer(t, "")
+	wtDir := filepath.Join(t.TempDir(), "WarThunder")
+	levelsDir := filepath.Join(wtDir, "levels")
+	replaysDir := filepath.Join(wtDir, "Replays")
+	if err := os.MkdirAll(levelsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(replaysDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(levelsDir, "avg_poland.bin"), []byte("DBLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. When GameDir is empty and LocalReplaysDir is <wtDir>/Replays, effectiveGameDir detects <wtDir>.
+	srv.GameDir = ""
+	srv.LocalReplaysDir = replaysDir
+	if got := srv.effectiveGameDir(); got != wtDir {
+		t.Fatalf("effectiveGameDir() = %q, want %q", got, wtDir)
+	}
+
+	// 2. GameMapsStatus, ExporterStatus, and CDKStatus use effectiveGameDir().
+	rrGame := httptest.NewRecorder()
+	srv.ServeHTTP(rrGame, httptest.NewRequest(http.MethodGet, "/api/maps/game-status", nil))
+	if rrGame.Code != http.StatusOK {
+		t.Fatalf("game-status code=%d body=%s", rrGame.Code, rrGame.Body.String())
+	}
+	var gameResp struct {
+		Available   bool   `json:"available"`
+		Dir         string `json:"dir"`
+		LevelsCount int    `json:"levels_count"`
+	}
+	if err := json.Unmarshal(rrGame.Body.Bytes(), &gameResp); err != nil {
+		t.Fatalf("unmarshal game-status: %v", err)
+	}
+	if !gameResp.Available || gameResp.Dir != wtDir || gameResp.LevelsCount != 1 {
+		t.Fatalf("unexpected game-status: %+v (want dir=%q)", gameResp, wtDir)
+	}
+
+	rrExp := httptest.NewRecorder()
+	srv.ServeHTTP(rrExp, httptest.NewRequest(http.MethodGet, "/api/maps/exporter-status", nil))
+	if rrExp.Code != http.StatusOK {
+		t.Fatalf("exporter-status code=%d body=%s", rrExp.Code, rrExp.Body.String())
+	}
+	var expResp struct {
+		GameDir     string `json:"game_dir"`
+		LevelsCount int    `json:"levels_count"`
+	}
+	if err := json.Unmarshal(rrExp.Body.Bytes(), &expResp); err != nil {
+		t.Fatalf("unmarshal exporter-status: %v", err)
+	}
+	if expResp.GameDir != wtDir || expResp.LevelsCount != 1 {
+		t.Fatalf("unexpected exporter-status: %+v (want game_dir=%q)", expResp, wtDir)
+	}
+
+	rrCDK := httptest.NewRecorder()
+	srv.ServeHTTP(rrCDK, httptest.NewRequest(http.MethodGet, "/api/maps/cdk-status", nil))
+	if rrCDK.Code != http.StatusOK {
+		t.Fatalf("cdk-status code=%d body=%s", rrCDK.Code, rrCDK.Body.String())
+	}
+	var cdkResp struct {
+		GameDir     string `json:"game_dir"`
+		LevelsCount int    `json:"levels_count"`
+	}
+	if err := json.Unmarshal(rrCDK.Body.Bytes(), &cdkResp); err != nil {
+		t.Fatalf("unmarshal cdk-status: %v", err)
+	}
+	if cdkResp.GameDir != wtDir || cdkResp.LevelsCount != 1 {
+		t.Fatalf("unexpected cdk-status: %+v (want game_dir=%q)", cdkResp, wtDir)
+	}
+
+	// 3. Explicit GameDir takes priority over LocalReplaysDir.
+	explicitWT := filepath.Join(t.TempDir(), "ExplicitWT")
+	if err := os.MkdirAll(filepath.Join(explicitWT, "levels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv.GameDir = explicitWT
+	if got := srv.effectiveGameDir(); got != explicitWT {
+		t.Fatalf("effectiveGameDir() with explicit GameDir = %q, want %q", got, explicitWT)
+	}
+}

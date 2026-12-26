@@ -69,7 +69,9 @@ import {
   fitSunShadowToBounds,
   heightfieldFromMapData,
 } from './terrain3d';
-import { VehicleModelPool } from './vehicleModels3d';
+import { type ModelLoadProgress, VehicleModelPool } from './vehicleModels3d';
+
+export type { ModelLoadProgress };
 
 export type Camera3DPreset = 'iso' | 'top' | 'low';
 
@@ -104,6 +106,7 @@ export interface Render3DState {
   cameraMode?: Camera3DMode;
   followPlayerUid?: string | null;
   onModelReady?: () => void;
+  onModelProgress?: (progress: ModelLoadProgress) => void;
   terrain3d?: boolean;
   models3d?: boolean;
   quality3d?: Quality3D;
@@ -6149,7 +6152,11 @@ export class TacticalScene3D {
     this.reliefEnabled = state.terrain3d ?? true;
     this.models3dEnabled = state.models3d ?? true;
     this.modelPool.setRealScale(state.realScale ?? true);
-    this.modelPool.setUseRealModels(Boolean(state.useRealModels), state.onModelReady);
+    this.modelPool.setUseRealModels(
+      Boolean(state.useRealModels),
+      state.onModelReady,
+      state.onModelProgress
+    );
     const nextQuality: Quality3D = state.quality3d ?? 'high';
     if (nextQuality !== this.quality3d) {
       this.quality3d = nextQuality;
@@ -6417,6 +6424,10 @@ export class TacticalScene3D {
     );
 
     return { hitTargets };
+  }
+
+  public getModelLoadProgress(): ModelLoadProgress {
+    return this.modelPool.getModelLoadProgress();
   }
 
   public dispose(): void {

@@ -3,6 +3,8 @@ package gamemaps
 import (
 	"encoding/binary"
 	"math"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -85,5 +87,33 @@ func TestParseVANDMeshSingleTriangle(t *testing.T) {
 func TestExtractLevelNavMeshRejectsTraversal(t *testing.T) {
 	if _, err := ExtractLevelNavMesh(`D:\Games\WarThunder2`, "../etc/passwd"); err != ErrInvalidLevel {
 		t.Fatalf("expected ErrInvalidLevel, got %v", err)
+	}
+}
+
+func TestDetectGameDirPriority(t *testing.T) {
+	explicitDir := filepath.Join(t.TempDir(), "explicit_wt")
+	envDir := filepath.Join(t.TempDir(), "env_wt")
+	invalidDir := filepath.Join(t.TempDir(), "missing_levels")
+
+	if err := os.MkdirAll(filepath.Join(explicitDir, "levels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(envDir, "levels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(invalidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("WT_GAME_DIR", envDir)
+
+	if got := DetectGameDir(explicitDir); got != explicitDir {
+		t.Fatalf("expected explicit dir %q, got %q", explicitDir, got)
+	}
+	if got := DetectGameDir(invalidDir); got != envDir {
+		t.Fatalf("expected fallback to WT_GAME_DIR %q when explicit lacks levels/, got %q", envDir, got)
+	}
+	if got := DetectGameDir(""); got != envDir {
+		t.Fatalf("expected WT_GAME_DIR %q when explicit is empty, got %q", envDir, got)
 	}
 }
