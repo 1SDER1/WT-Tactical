@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 
@@ -37,13 +38,15 @@ type CameraLookSample struct {
 // gun aim vector, camera offset, view mode (3rd/gunner sight/binocs/commander),
 // and exact optical zoom factor (cot(hFOV/2)).
 type CameraAnglesVarintParser struct {
-	ByExtUID map[uint64][]CameraLookSample
-	Total    int
+	ByExtUID     map[uint64][]CameraLookSample
+	LocalSamples []CameraLookSample // Author player camera from 0x035843D0 (present in client_local .wrpl!)
+	Total        int
 }
 
 func NewCameraAnglesVarintParser() *CameraAnglesVarintParser {
 	return &CameraAnglesVarintParser{
-		ByExtUID: make(map[uint64][]CameraLookSample, 64),
+		ByExtUID:     make(map[uint64][]CameraLookSample, 64),
+		LocalSamples: make([]CameraLookSample, 0, 512),
 	}
 }
 
@@ -62,11 +65,114 @@ func mapRawCameraMode(raw uint16) uint8 {
 	}
 }
 
+func (p *CameraAnglesVarintParser) parseLocal0358(pk *packet.Packet) {
+	pl := pk.PacketPayload
+	if len(pl) < 64 {
+		return
+	}
+	var q [4]float32
+	var posOff [3]float32
+	var rawZoom float32
+	var gun [3]float32
+	_ = binary.Read(bytes.NewReader(pl[8:24]), binary.LittleEndian, &q)
+	_ = binary.Read(bytes.NewReader(pl[24:36]), binary.LittleEndian, &posOff)
+	_ = binary.Read(bytes.NewReader(pl[36:40]), binary.LittleEndian, &rawZoom)
+	_ = binary.Read(bytes.NewReader(pl[52:64]), binary.LittleEndian, &gun)
+
+	n := math.Sqrt(float64(q[0]*q[0] + q[1]*q[1] + q[2]*q[2] + q[3]*q[3]))
+	if n < 0.9 || n > 1.1 || math.IsNaN(n) {
+		return
+	}
+	inv := float32(1.0 / n)
+	q0, q1, q2, q3 := q[0]*inv, q[1]*inv, q[2]*inv, q[3]*inv
+	fx := 2 * (q3*q1 + q2*q0)
+	fy := 2 * (q1*q2 - q3*q0)
+	fz := 2*(q2*q2+q3*q3) - 1
+	horiz := math.Sqrt(float64(fx*fx + fz*fz))
+	if horiz < 1e-6 && math.Abs(float64(fy)) < 1e-6 {
+		return
+	}
+	lookYaw := float32(math.Atan2(float64(fx), float64(fz)))
+	lookPitch := float32(math.Atan2(float64(fy), horiz))
+
+	var gunYaw, gunPitch float32
+	validGun := false
+	gn := math.Sqrt(float64(gun[0]*gun[0] + gun[1]*gun[1] + gun[2]*gun[2]))
+	if gn > 0.9 && gn < 1.1 && !math.IsNaN(gn) {
+		gh := math.Sqrt(float64(gun[0]*gun[0] + gun[2]*gun[2]))
+		if gh > 1e-6 || math.Abs(float64(gun[1])) > 1e-6 {
+			gunYaw = float32(math.Atan2(float64(gun[0]), float64(gun[2])))
+			gunPitch = float32(math.Atan2(float64(gun[1]), gh))
+			validGun = true
+		}
+	}
+
+	zoom := float32(1.19)
+	if !math.IsNaN(float64(rawZoom)) && !math.IsInf(float64(rawZoom), 0) && rawZoom >= 0.4 && rawZoom <= 100.0 {
+		zoom = rawZoom
+	}
+
+	var ox, oy, oz float32
+	dist2 := posOff[0]*posOff[0] + posOff[1]*posOff[1] + posOff[2]*posOff[2]
+	if !math.IsNaN(float64(dist2)) && !math.IsInf(float64(dist2), 0) && dist2 <= 35.0*35.0 {
+		ox, oy, oz = posOff[0], posOff[1], posOff[2]
+	}
+
+	mode := CamModeThird
+	if zoom >= 2.2 && dist2 < 3.6*3.6 {
+		if oy >= 2.7 {
+			mode = CamModeBinocs
+		} else {
+			mode = CamModeGunner
+		}
+	}
+
+	// Adaptive sampling: ~5 Hz normally, instant on mode/zoom switch or fast pan
+	if len(p.LocalSamples) > 0 {
+		prev := p.LocalSamples[len(p.LocalSamples)-1]
+		if pk.CurrentTime >= prev.TimeMs {
+			dt := pk.CurrentTime - prev.TimeMs
+			modeChanged := mode != prev.Mode
+			zoomChanged := absF32(zoom-prev.Zoom) > 0.35
+			fastPan := shortestAngleDeltaF32(prev.LookYaw, lookYaw) > 0.06 || absF32(lookPitch-prev.LookPitch) > 0.04
+			if !modeChanged && !zoomChanged {
+				minDt := uint32(180)
+				if fastPan {
+					minDt = 90
+				}
+				if dt < minDt {
+					return
+				}
+			}
+		}
+	}
+
+	p.LocalSamples = append(p.LocalSamples, CameraLookSample{
+		TimeMs:    pk.CurrentTime,
+		LookYaw:   lookYaw,
+		LookPitch: lookPitch,
+		GunYaw:    gunYaw,
+		GunPitch:  gunPitch,
+		HasGun:    validGun,
+		Mode:      mode,
+		Zoom:      zoom,
+		OffX:      ox,
+		OffY:      oy,
+		OffZ:      oz,
+	})
+	p.Total++
+}
+
 func (p *CameraAnglesVarintParser) ParsePacket(pk *packet.Packet) {
 	if pk.PacketType != 4 || len(pk.PacketPayload) < 12 {
 		return
 	}
 	pl := pk.PacketPayload
+	// Local client replay author camera (03 58 43 d0, 70B, ~25 Hz)
+	if pl[0] == 0x03 && pl[1] == 0x58 && pl[2] == 0x43 && pl[3] == 0xd0 {
+		p.parseLocal0358(pk)
+		return
+	}
 	// Match GM (0x0FFF -> ff 0f) or FMW aircraft (0x07FF -> ff 07)
 	if pl[0] != 0xff || (pl[1] != 0x0f && pl[1] != 0x07) {
 		return

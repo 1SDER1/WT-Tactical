@@ -43,7 +43,7 @@ func getECSHashMaps() (*packetecs2.ComponentHashMaps, error) {
 }
 
 // CurrentParserEngine identifies the active full-fidelity WRPL decoder version.
-const CurrentParserEngine = "wrpl_v3_fm4_cam"
+const CurrentParserEngine = "wrpl_v3_fm9_localcam"
 
 const wrplV2HeaderSize = 1234 // 0x4D2 exact size of wrpl.WRPLHeader
 
@@ -245,6 +245,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 	sltp := &packetslot.PacketSlotParser{}
 	camParser := NewCameraAnglesVarintParser()
 	airRelParser := NewAirReleaseParser()
+	shotParser := NewShotMPIParser()
 	prp := packetmovement.NewPositionRetainerParser()
 	var killParser *packetkill.PacketKillParser
 	if ecsp != nil {
@@ -341,6 +342,11 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 								if hasPID && pidVal >= 0 {
 									rec.pid = int(pidVal)
 								}
+								if pk.PacketType == 6 && shotParser.AmmoByEID[m.EID] == "" {
+									if st := ClassifyShellTypeFromPayload(pk.PacketPayload); st != "" {
+										shotParser.AmmoByEID[m.EID] = st
+									}
+								}
 							}
 						}
 					}
@@ -349,6 +355,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			projParser.ParsePacket(&pk)
 			camParser.ParsePacket(&pk)
 			airRelParser.ParsePacket(&pk)
+			shotParser.ParsePacket(&pk)
 			gmParser.ParsePacket(&pk)
 			fmParser.ParsePacket(&pk)
 			reflZoneParser.ParsePacket(&pk)
@@ -655,6 +662,30 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			})
 		}
 	}
+	// Attach local client replay author camera (0x035843D0) when present!
+	if len(camParser.LocalSamples) > 0 && authorUID != "" && len(playerCameras[authorUID]) == 0 {
+		for _, c := range camParser.LocalSamples {
+			tSec := float32(c.TimeMs) / 1000.0
+			turretYaw := c.LookYaw
+			if c.HasGun {
+				turretYaw = c.GunYaw
+			}
+			playerLooks[authorUID] = append(playerLooks[authorUID], lookSample{tSec: tSec, yaw: turretYaw})
+			playerCameras[authorUID] = append(playerCameras[authorUID], model.CameraPoint{
+				T:         tSec,
+				LookYaw:   roundAngle3(c.LookYaw),
+				LookPitch: roundAngle3(c.LookPitch),
+				GunYaw:    roundAngle3(c.GunYaw),
+				GunPitch:  roundAngle3(c.GunPitch),
+				HasGun:    c.HasGun,
+				Mode:      c.Mode,
+				Zoom:      round2(c.Zoom),
+				OffX:      round2(c.OffX),
+				OffY:      round2(c.OffY),
+				OffZ:      round2(c.OffZ),
+			})
+		}
+	}
 	for uid := range playerLooks {
 		sort.Slice(playerLooks[uid], func(i, j int) bool {
 			return playerLooks[uid][i].tSec < playerLooks[uid][j].tSec
@@ -868,6 +899,174 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			tracks[pUID] = dedup
 		} else {
 			delete(tracks, pUID)
+		}
+	}
+
+	// Build real non-kill shot, autocannon/MG burst, and armor-hit events (MPI 0xF0B1/0xD046/0xF01B/0xF01C/0xF144)
+	var shots []model.ShotEvent
+	if len(shotParser.Events) > 0 {
+		openBurstByUID := map[string]float32{}
+		lastShotTByUID := map[string]float32{}
+		lastHitTByUID := map[string]float32{}
+		sampleCam := func(pUID string, tSec float32) (yaw, pitch float32, ok bool) {
+			cams := playerCameras[pUID]
+			if len(cams) == 0 {
+				return 0, 0, false
+			}
+			// Binary search nearest camera sample
+			lo, hi := 0, len(cams)-1
+			for lo < hi {
+				mid := (lo + hi) >> 1
+				if cams[mid].T < tSec {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			best := cams[lo]
+			if lo > 0 && abs32(cams[lo-1].T-tSec) < abs32(best.T-tSec) {
+				best = cams[lo-1]
+			}
+			if abs32(best.T-tSec) > 3.5 {
+				return 0, 0, false
+			}
+			if best.HasGun {
+				return best.GunYaw, best.GunPitch, true
+			}
+			return best.LookYaw, best.LookPitch, true
+		}
+
+		for _, ev := range shotParser.Events {
+			own := resolveExtUIDOwner(ev.ExtUID)
+			if own == nil {
+				continue
+			}
+			pUID := own.playerUID
+			shellType := shotParser.AmmoByEID[ev.ExtUID]
+			if shellType == "" && own.eid != 0 {
+				shellType = shotParser.AmmoByEID[own.eid]
+			}
+			if shellType == "" {
+				// Honest fallback when spawn packet didn't include a readable ammo token
+				if ps := playersByUID[pUID]; ps != nil {
+					vc := strings.ToLower(ps.VehicleClass)
+					switch {
+					case vc == "spaa":
+						shellType = "mg"
+					case vc == "spg":
+						shellType = "he"
+					case vc == "light_tank" || vc == "medium_tank" || vc == "heavy_tank":
+						if br := VehicleBR(own.vehicleName, normalizeBattleType(first.Header.Difficulty, battleTypeStr), true); br >= 7.7 {
+							shellType = "apfsds"
+						} else {
+							shellType = "ap"
+						}
+					default:
+						shellType = "ap"
+					}
+				}
+			}
+			tSec := float32(ev.TimeMs) / 1000.0
+			switch ev.Kind {
+			case "fire_start":
+				if _, exists := openBurstByUID[pUID]; !exists {
+					openBurstByUID[pUID] = tSec
+				}
+			case "fire_stop":
+				startT, exists := openBurstByUID[pUID]
+				if !exists {
+					continue
+				}
+				delete(openBurstByUID, pUID)
+				endT := tSec
+				if endT <= startT {
+					endT = startT + 0.35
+				}
+				if endT-startT > 4.0 {
+					endT = startT + 4.0
+				}
+				tx, ty, tz, _, ok := SampleTrackState(tracks[pUID], startT)
+				if !ok {
+					continue
+				}
+				gy, gp, hasAim := sampleCam(pUID, startT)
+				if !hasAim {
+					// Fallback for client_local replays (no 0xF0CC): use track look_yaw / hull_yaw
+					if _, _, _, _, hy, ly, okYaw := sampleTrackAngles(tracks[pUID], startT); okYaw {
+						gy = ly
+						gp = 0
+						_ = hy
+						hasAim = true
+					}
+				}
+				if !hasAim {
+					continue
+				}
+				shots = append(shots, model.ShotEvent{
+					T:         startT,
+					EndT:      endT,
+					UID:       pUID,
+					Kind:      "burst",
+					ShellType: "mg",
+					X:         tx,
+					Y:         ty,
+					Z:         tz,
+					Yaw:       roundAngle3(gy),
+					Pitch:     roundAngle3(gp),
+				})
+			case "shot", "reload":
+				if prev, ok := lastShotTByUID[pUID]; ok && tSec-prev < 0.45 {
+					continue
+				}
+				lastShotTByUID[pUID] = tSec
+				tx, ty, tz, _, ok := SampleTrackState(tracks[pUID], tSec)
+				if !ok {
+					continue
+				}
+				gy, gp, hasAim := sampleCam(pUID, tSec)
+				if !hasAim {
+					if _, _, _, _, _, ly, okYaw := sampleTrackAngles(tracks[pUID], tSec); okYaw {
+						gy = ly
+						gp = 0
+						hasAim = true
+					}
+				}
+				if !hasAim {
+					continue
+				}
+				shots = append(shots, model.ShotEvent{
+					T:         tSec,
+					UID:       pUID,
+					Kind:      "shot",
+					ShellType: shellType,
+					X:         tx,
+					Y:         ty,
+					Z:         tz,
+					Yaw:       roundAngle3(gy),
+					Pitch:     roundAngle3(gp),
+				})
+			case "hit":
+				if prev, ok := lastHitTByUID[pUID]; ok && tSec-prev < 0.25 {
+					continue
+				}
+				lastHitTByUID[pUID] = tSec
+				tx, ty, tz, _, ok := SampleTrackState(tracks[pUID], tSec)
+				if !ok {
+					continue
+				}
+				shots = append(shots, model.ShotEvent{
+					T:    tSec,
+					UID:  pUID,
+					Kind: "hit",
+					X:    tx,
+					Y:    ty,
+					Z:    tz,
+				})
+			}
+		}
+		// Cap extreme battles to keep JSON snappy
+		if len(shots) > 4000 {
+			shots = shots[:4000]
 		}
 	}
 
@@ -1152,6 +1351,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		Players:        players,
 		Tracks:         tracks,
 		Cameras:        playerCameras,
+		Shots:          shots,
 		Events:         events,
 		Projectiles:    projectiles,
 		TelemetryQuality: model.TelemetryQuality{
@@ -1192,6 +1392,34 @@ type unitLife struct {
 	killedAtMs  uint32
 	wasKilled   bool
 	samples     []UnitSample
+}
+
+func sampleTrackAngles(pts []model.TrackPoint, tSec float32) (x, y, z float32, vc string, hullYaw, lookYaw float32, ok bool) {
+	if len(pts) == 0 {
+		return 0, 0, 0, "", 0, 0, false
+	}
+	lo, hi := 0, len(pts)-1
+	for lo < hi {
+		mid := (lo + hi) >> 1
+		if pts[mid].T < tSec {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	best := pts[lo]
+	if lo > 0 && abs32(pts[lo-1].T-tSec) < abs32(best.T-tSec) {
+		best = pts[lo-1]
+	}
+	if best.HullYaw != nil {
+		hullYaw = *best.HullYaw
+	}
+	if best.LookYaw != nil {
+		lookYaw = *best.LookYaw
+	} else {
+		lookYaw = hullYaw
+	}
+	return best.X, best.Y, best.Z, best.VehicleClass, hullYaw, lookYaw, true
 }
 
 func isAirVehicleClass(vc string) bool {

@@ -35,10 +35,11 @@ type BattleRecord struct {
 	Airfields        []Airfield              `json:"airfields,omitempty"`
 	Helipads         []Helipad               `json:"helipads,omitempty"`
 	ZoneStates       []ZoneStateChange       `json:"zone_states,omitempty"` // Dynamic capture ownership timeline (0=neutral white, 1=blue, 2=red)
-	Players          []PlayerSummary         `json:"players"`
-	Tracks           map[string][]TrackPoint `json:"tracks"`            // keyed by player uid
+	Players          []PlayerSummary          `json:"players"`
+	Tracks           map[string][]TrackPoint  `json:"tracks"`            // keyed by player uid
 	Cameras          map[string][]CameraPoint `json:"cameras,omitempty"` // real player look/gun/sight telemetry from 0xF0CC
-	Events           []BattleEvent           `json:"events"`
+	Shots            []ShotEvent              `json:"shots,omitempty"`   // real MPI shot/burst/hit events (0xF0B1/0xD046/0xF01B/0xF01C/0xF144)
+	Events           []BattleEvent            `json:"events"`
 	Projectiles      []ProjectileTrack       `json:"projectiles,omitempty"`
 	TelemetryQuality TelemetryQuality        `json:"telemetry_quality"`
 }
@@ -163,6 +164,24 @@ type CameraPoint struct {
 	OffZ      float32 `json:"oz,omitempty"` // Dagor world-meter offset (+Z North)
 }
 
+// ShotEvent records a real gunfire, cannon shot, autocannon/MG burst, or non-fatal hit
+// decoded from War Thunder MPI packets (0xF0B1, 0xD046, 0xF01B, 0xF01C, 0xF144).
+// Used in 3D mode to draw honest muzzle flashes, fast tracers along gun_yaw/gun_pitch,
+// and armor hit sparks.
+type ShotEvent struct {
+	T         float32 `json:"t"`
+	EndT      float32 `json:"et,omitempty"` // > 0 for MG/autocannon bursts
+	UID       string  `json:"u"`
+	Kind      string  `json:"k"`            // "shot" | "burst" | "hit"
+	ShellType string  `json:"st,omitempty"` // "apfsds" | "apds" | "heat" | "hesh" | "he" | "ap" | "smoke" | "mg"
+	X         float32 `json:"x"`
+	Y         float32 `json:"y"`
+	Z         float32 `json:"z"`
+	Yaw       float32 `json:"yaw,omitempty"` // gun aim yaw (rad)
+	Pitch     float32 `json:"pit,omitempty"` // gun aim pitch (rad, + = up)
+}
+
+// BattleEvent records a timestamped tactical event such as kill, death, capture, spawn, or chat.
 type BattleEvent struct {
 	T           float32 `json:"t"`
 	Type        string  `json:"type"` // "kill" | "death" | "capture" | "spawn" | "chat"
