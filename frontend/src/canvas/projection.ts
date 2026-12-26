@@ -1,4 +1,4 @@
-import type { Airfield, BattleRecord, Helipad, MapBounds, MapMetaResponse, MapScale, OverlayResponse, TrackPoint } from '../types/api';
+import type { Airfield, BattleRecord, CameraPoint, Helipad, MapBounds, MapMetaResponse, MapScale, OverlayResponse, TrackPoint } from '../types/api';
 
 export interface CameraState {
   zoom: number;
@@ -127,10 +127,12 @@ export function resolveCanvasBounds(params: {
   overlay: OverlayResponse | null;
   mapMeta?: MapMetaResponse | null;
 }): { activeBounds: MapBounds; tankBounds: MapBounds; airBounds: MapBounds } {
+  const metaHasAuthoritativeBounds =
+    Boolean(params.mapMeta && params.mapMeta.source !== 'default' && isValidBounds(params.mapMeta.bounds));
   const rawTank =
     params.mode === 'overlay'
-      ? params.overlay?.bounds ?? params.mapMeta?.bounds
-      : params.battle?.bounds ?? params.mapMeta?.bounds;
+      ? (metaHasAuthoritativeBounds ? params.mapMeta?.bounds : params.overlay?.bounds ?? params.mapMeta?.bounds)
+      : (metaHasAuthoritativeBounds ? params.mapMeta?.bounds : params.battle?.bounds ?? params.mapMeta?.bounds);
   const tankBounds = sanitizeBounds(rawTank);
 
   const explicitAir =
@@ -260,6 +262,8 @@ export interface SampledTrackState {
   y: number;
   z: number;
   hullYaw: number | null;
+  hullPitch: number | null;
+  hullRoll: number | null;
   lookYaw: number | null;
   alive: boolean;
   vehicleIdx: number;
@@ -283,6 +287,8 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
       y: last.y,
       z: last.z,
       hullYaw: last.hull_yaw ?? null,
+      hullPitch: last.hull_pitch ?? null,
+      hullRoll: last.hull_roll ?? null,
       lookYaw: last.look_yaw ?? null,
       alive: last.alive && t <= last.t + 15,
       vehicleIdx: last.v,
@@ -313,6 +319,8 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
       y: a.y,
       z: a.z,
       hullYaw: a.hull_yaw ?? null,
+      hullPitch: a.hull_pitch ?? null,
+      hullRoll: a.hull_roll ?? null,
       lookYaw: a.look_yaw ?? null,
       alive: a.alive,
       vehicleIdx: a.v,
@@ -336,6 +344,8 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
       y: a.y,
       z: a.z,
       hullYaw: a.hull_yaw ?? null,
+      hullPitch: a.hull_pitch ?? null,
+      hullRoll: a.hull_roll ?? null,
       lookYaw: a.look_yaw ?? null,
       alive: a.alive,
       vehicleIdx: a.v,
@@ -349,6 +359,14 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
     a.hull_yaw != null && b.hull_yaw != null
       ? lerpAngle(a.hull_yaw, b.hull_yaw, frac)
       : a.hull_yaw ?? b.hull_yaw ?? null;
+  const hullPitch =
+    a.hull_pitch != null && b.hull_pitch != null
+      ? a.hull_pitch + (b.hull_pitch - a.hull_pitch) * frac
+      : a.hull_pitch ?? b.hull_pitch ?? null;
+  const hullRoll =
+    a.hull_roll != null && b.hull_roll != null
+      ? lerpAngle(a.hull_roll, b.hull_roll, frac)
+      : a.hull_roll ?? b.hull_roll ?? null;
   const lookYaw =
     a.look_yaw != null && b.look_yaw != null
       ? lerpAngle(a.look_yaw, b.look_yaw, frac)
@@ -359,11 +377,88 @@ export function sampleTrackAtTime(points: TrackPoint[], t: number): SampledTrack
     y: a.y + (b.y - a.y) * frac,
     z: a.z + dz * frac,
     hullYaw,
+    hullPitch,
+    hullRoll,
     lookYaw,
     alive: a.alive,
     vehicleIdx: a.v,
     vehicleClass: a.vc,
     lastIndex: lo,
+  };
+}
+
+export interface SampledCameraState {
+  lookYaw: number;
+  lookPitch: number;
+  gunYaw: number;
+  gunPitch: number;
+  hasGun: boolean;
+  mode: number; // 0=3rd, 1=gunner, 2=binocs, 3=commander, 4=optic pod
+  zoom: number; // cot(hFOV/2)
+  offX: number;
+  offY: number;
+  offZ: number;
+}
+
+/**
+ * O(log N) interpolation of a player's real in-game camera (from 0xF0CC).
+ * Smoothly interpolates pan/zoom within the same camera mode, and snaps cleanly
+ * on instant view transitions (3rd-person <-> gunner sight <-> binoculars).
+ */
+export function sampleCameraAtTime(points: CameraPoint[], t: number): SampledCameraState | null {
+  const n = points.length;
+  if (n === 0) return null;
+
+  const pack = (p: CameraPoint): SampledCameraState => ({
+    lookYaw: p.ly,
+    lookPitch: p.lp,
+    gunYaw: p.hg ? (p.gy ?? p.ly) : p.ly,
+    gunPitch: p.hg ? (p.gp ?? p.lp) : p.lp,
+    hasGun: Boolean(p.hg),
+    mode: p.m ?? 0,
+    zoom: p.z && p.z > 0.3 ? p.z : 1.19,
+    offX: p.ox ?? 0,
+    offY: p.oy ?? 0,
+    offZ: p.oz ?? 0,
+  });
+
+  if (t <= points[0].t) return pack(points[0]);
+  if (t >= points[n - 1].t) return pack(points[n - 1]);
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi - 1) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid].t <= t) lo = mid;
+    else hi = mid;
+  }
+
+  const a = points[lo];
+  const b = points[lo + 1];
+  const dt = b.t - a.t;
+  const modeA = a.m ?? 0;
+  const modeB = b.m ?? 0;
+  if (dt <= 0.0001 || dt > 4.0 || modeA !== modeB) {
+    return pack(a);
+  }
+
+  const frac = (t - a.t) / dt;
+  const hasGun = Boolean(a.hg && b.hg);
+  const zA = a.z && a.z > 0.3 ? a.z : 1.19;
+  const zB = b.z && b.z > 0.3 ? b.z : 1.19;
+  return {
+    lookYaw: lerpAngle(a.ly, b.ly, frac),
+    lookPitch: a.lp + (b.lp - a.lp) * frac,
+    gunYaw: hasGun ? lerpAngle(a.gy ?? a.ly, b.gy ?? b.ly, frac) : lerpAngle(a.ly, b.ly, frac),
+    gunPitch: hasGun
+      ? (a.gp ?? a.lp) + ((b.gp ?? b.lp) - (a.gp ?? a.lp)) * frac
+      : a.lp + (b.lp - a.lp) * frac,
+    hasGun,
+    mode: modeA,
+    zoom: zA + (zB - zA) * frac,
+    offX: (a.ox ?? 0) + ((b.ox ?? 0) - (a.ox ?? 0)) * frac,
+    offY: (a.oy ?? 0) + ((b.oy ?? 0) - (a.oy ?? 0)) * frac,
+    offZ: (a.oz ?? 0) + ((b.oz ?? 0) - (a.oz ?? 0)) * frac,
   };
 }
 

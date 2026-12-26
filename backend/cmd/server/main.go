@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wt-replay-analyzer/internal/api"
+	"wt-replay-analyzer/internal/gamemaps"
 	"wt-replay-analyzer/internal/maps"
 	"wt-replay-analyzer/internal/model"
 	"wt-replay-analyzer/internal/parser"
@@ -26,6 +27,7 @@ func main() {
 	staticDir := flag.String("static", "../frontend/dist", "Static frontend build directory for SPA serving")
 	seedDemo := flag.Bool("seed-demo", true, "Seed realistic demo battles automatically when the battle store is empty")
 	importCached := flag.Bool("import-cached", true, "Auto-import or upgrade cached raw server replays in data/raw/<hex16>/")
+	gameDir := flag.String("game-dir", "", "Optional path to War Thunder install folder (auto-detected if empty)")
 	flag.Parse()
 
 	absData, err := filepath.Abs(*dataDir)
@@ -94,6 +96,11 @@ func main() {
 	}
 
 	srv := api.NewServer(st, mapMgr, absData, absStatic)
+	if *gameDir != "" {
+		srv.GameDir = *gameDir
+	} else {
+		srv.GameDir = gamemaps.DetectGameDir("")
+	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -111,6 +118,11 @@ func main() {
 	}
 	log.Printf("WT Tactical API v%s listening on %s", api.APIVersion, *addr)
 	log.Printf("  data dir   : %s (%d battles, %d maps)", absData, battleCount, mapCount)
+	if srv.GameDir != "" {
+		log.Printf("  game dir   : %s (%d level bins)", srv.GameDir, gamemaps.CountLevels(srv.GameDir))
+	} else {
+		log.Printf("  game dir   : not detected (set -game-dir or WT_GAME_DIR)")
+	}
 	log.Printf("  static dir : %s", staticStatus)
 	log.Printf("  health     : %s", healthURL)
 

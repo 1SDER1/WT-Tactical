@@ -1,6 +1,14 @@
 import type {
   BattleMeta,
   BattleRecord,
+  CDKStatus,
+  ExporterStatus,
+  GameMapMesh,
+  GameMapsStatus,
+  GameScene3DData,
+  GameScene3DInstance,
+  GameScene3DMeta,
+  GameScene3DModel,
   HealthResponse,
   ImportDemoResponse,
   ImportFilesResponse,
@@ -10,6 +18,7 @@ import type {
   ImportUrlResponse,
   ListBattlesResponse,
   LocalReplaysResponse,
+  MapHeightmapResponse,
   MapMetaResponse,
   OverlayRequest,
   OverlayResponse,
@@ -166,6 +175,211 @@ export async function getMapMeta(levelId: string, missionFile?: string): Promise
     `/api/maps/${encodeURIComponent(levelId)}/meta${qs ? `?${qs}` : ''}`
   );
   return parseJsonOrThrow<MapMetaResponse>(res);
+}
+
+export async function getMapHeightmap(
+  levelId: string,
+  signal?: AbortSignal,
+  cacheBust?: number
+): Promise<MapHeightmapResponse | null> {
+  const qs = cacheBust ? `?v=${cacheBust}` : '';
+  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/heightmap${qs}`, { signal });
+  if (res.status === 404) return null;
+  return parseJsonOrThrow<MapHeightmapResponse>(res);
+}
+
+export async function getGameMapsStatus(signal?: AbortSignal): Promise<GameMapsStatus> {
+  const res = await fetch('/api/maps/game-status', { signal });
+  return parseJsonOrThrow<GameMapsStatus>(res);
+}
+
+export async function getCDKStatus(signal?: AbortSignal): Promise<CDKStatus> {
+  const res = await fetch('/api/maps/cdk-status', { signal });
+  return parseJsonOrThrow<CDKStatus>(res);
+}
+
+export async function extractLevelHM2(levelId: string): Promise<MapHeightmapResponse> {
+  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/extract-hm2`, {
+    method: 'POST',
+  });
+  return parseJsonOrThrow<MapHeightmapResponse>(res);
+}
+
+export async function getExporterStatus(signal?: AbortSignal): Promise<ExporterStatus> {
+  const res = await fetch('/api/maps/exporter-status', { signal });
+  return parseJsonOrThrow<ExporterStatus>(res);
+}
+
+export async function getLevelScene3DMeta(
+  levelId: string,
+  signal?: AbortSignal
+): Promise<GameScene3DMeta | null> {
+  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/scene3d/meta`, { signal });
+  if (res.status === 404) return null;
+  return parseJsonOrThrow<GameScene3DMeta>(res);
+}
+
+export async function buildLevelScene3D(levelId: string, force = false): Promise<GameScene3DMeta> {
+  const q = force ? '?force=1' : '';
+  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/scene3d/build${q}`, {
+    method: 'POST',
+  });
+  return parseJsonOrThrow<GameScene3DMeta>(res);
+}
+
+export async function getLevelScene3DWTSC(
+  levelId: string,
+  signal?: AbortSignal
+): Promise<GameScene3DData | null> {
+  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/scene3d/wtsc`, { signal });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`Ошибка загрузки 3D-сцены (HTTP ${res.status})`);
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength < 24) throw new Error('Повреждённый буфер WTSC');
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  const magic =
+    String.fromCharCode(bytes[0]) +
+    String.fromCharCode(bytes[1]) +
+    String.fromCharCode(bytes[2]) +
+    String.fromCharCode(bytes[3]);
+  if (magic !== 'WTSC') throw new Error('Неверный формат сцены (ожидался WTSC)');
+
+  let off = 4;
+  const _ver = view.getUint32(off, true);
+  off += 4;
+  void _ver;
+  const waterLevelVal = view.getFloat32(off, true);
+  off += 4;
+  const hasWater = view.getUint32(off, true) !== 0;
+  off += 4;
+  const modelCount = view.getUint32(off, true);
+  off += 4;
+  const instanceCount = view.getUint32(off, true);
+  off += 4;
+
+  const decoder = new TextDecoder('utf-8');
+  const models: GameScene3DModel[] = new Array(modelCount);
+  for (let m = 0; m < modelCount; m++) {
+    const nameLen = view.getUint16(off, true);
+    off += 2;
+    const name = decoder.decode(bytes.subarray(off, off + nameLen));
+    off += nameLen;
+    const vCount = view.getUint32(off, true);
+    off += 4;
+    const iCount = view.getUint32(off, true);
+    off += 4;
+
+    const posLen = vCount * 3;
+    const positions = new Float32Array(posLen);
+    for (let i = 0; i < posLen; i++) {
+      positions[i] = view.getFloat32(off, true);
+      off += 4;
+    }
+    const normals = new Float32Array(posLen);
+    for (let i = 0; i < posLen; i++) {
+      normals[i] = view.getFloat32(off, true);
+      off += 4;
+    }
+    const colors = bytes.slice(off, off + posLen);
+    off += posLen;
+    const indices = new Uint32Array(iCount);
+    for (let i = 0; i < iCount; i++) {
+      indices[i] = view.getUint32(off, true);
+      off += 4;
+    }
+    models[m] = { name, positions, normals, colors, indices };
+  }
+
+  const instances: GameScene3DInstance[] = new Array(instanceCount);
+  for (let i = 0; i < instanceCount; i++) {
+    const modelIdx = view.getUint32(off, true);
+    off += 4;
+    const tx = view.getFloat32(off, true);
+    off += 4;
+    const ty = view.getFloat32(off, true);
+    off += 4;
+    const tz = view.getFloat32(off, true);
+    off += 4;
+    const qx = view.getFloat32(off, true);
+    off += 4;
+    const qy = view.getFloat32(off, true);
+    off += 4;
+    const qz = view.getFloat32(off, true);
+    off += 4;
+    const qw = view.getFloat32(off, true);
+    off += 4;
+    const sx = view.getFloat32(off, true);
+    off += 4;
+    const sy = view.getFloat32(off, true);
+    off += 4;
+    const sz = view.getFloat32(off, true);
+    off += 4;
+    instances[i] = { modelIdx, tx, ty, tz, qx, qy, qz, qw, sx, sy, sz };
+  }
+
+  return {
+    level_id: levelId.toLowerCase(),
+    waterLevel: hasWater ? waterLevelVal : null,
+    models,
+    instances,
+  };
+}
+
+export function getVehicleModelGlbUrl(vehicleId: string): string {
+  return `/api/vehicles/${encodeURIComponent(vehicleId.toLowerCase())}/model.glb`;
+}
+
+export async function getGameMapMesh(
+  levelId: string,
+  signal?: AbortSignal
+): Promise<GameMapMesh | null> {
+  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/game-mesh`, { signal });
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    throw new Error(`Ошибка загрузки 3D-карты из игры (HTTP ${res.status})`);
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength < 36) {
+    throw new Error('Повреждённый бинарный ответ WTGM');
+  }
+  const view = new DataView(buf);
+  const magic =
+    String.fromCharCode(view.getUint8(0)) +
+    String.fromCharCode(view.getUint8(1)) +
+    String.fromCharCode(view.getUint8(2)) +
+    String.fromCharCode(view.getUint8(3));
+  if (magic !== 'WTGM') {
+    throw new Error('Неверный формат 3D-карты (ожидался WTGM)');
+  }
+  const bmin: [number, number, number] = [
+    view.getFloat32(8, true),
+    view.getFloat32(12, true),
+    view.getFloat32(16, true),
+  ];
+  const bmax: [number, number, number] = [
+    view.getFloat32(20, true),
+    view.getFloat32(24, true),
+    view.getFloat32(28, true),
+  ];
+  const triCount = view.getUint32(32, true);
+  const posFloatCount = triCount * 9;
+  const posByteLen = posFloatCount * 4;
+  if (36 + posByteLen + triCount > buf.byteLength) {
+    throw new Error('Обрезанный буфер геометрии WTGM');
+  }
+  const positions = new Float32Array(buf, 36, posFloatCount);
+  const areas = new Uint8Array(buf, 36 + posByteLen, triCount);
+  return {
+    level_id: levelId.toLowerCase(),
+    bmin,
+    bmax,
+    triCount,
+    positions,
+    areas,
+  };
 }
 
 export function getMapImageUrl(

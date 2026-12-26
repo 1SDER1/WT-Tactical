@@ -27,9 +27,10 @@ const (
 )
 
 var (
-	ErrImageNotFound = errors.New("map image not found")
-	ErrInvalidLevel  = errors.New("invalid level_id")
-	validLevelRegex  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
+	ErrImageNotFound     = errors.New("map image not found")
+	ErrHeightmapNotFound = errors.New("map heightmap not found")
+	ErrInvalidLevel      = errors.New("invalid level_id")
+	validLevelRegex      = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,80}$`)
 )
 
 // MapAssetMeta describes minimap imagery, world-meter bounds, static zones, barriers, and airfields.
@@ -100,6 +101,7 @@ type Manager struct {
 	dataDir          string
 	mapsDir          string
 	webpDir          string
+	heightmapsDir    string
 	catalogDir       string
 	levels           map[string]*levelCatalogEntry
 	missions         map[string]*missionCatalogEntry
@@ -122,6 +124,7 @@ func New(dataDir string) (*Manager, error) {
 		dataDir:         dataDir,
 		mapsDir:         mapsDir,
 		webpDir:         filepath.Join(dataDir, "maps_webp"),
+		heightmapsDir:   filepath.Join(dataDir, "heightmaps"),
 		catalogDir:      filepath.Join(dataDir, "catalog"),
 		levels:          make(map[string]*levelCatalogEntry),
 		missions:        make(map[string]*missionCatalogEntry),
@@ -1101,4 +1104,28 @@ func clonePolygons(in [][][2]float64) [][][2]float64 {
 		out[i] = cp
 	}
 	return out
+}
+
+// GetHeightmapJSON returns the JSON terrain heightmap for levelID.
+// Priority 1: high-res HM2 heightmap exported directly from War Thunder level .bin
+//             under data/scenes3d/<level_id>/heightmap.json (exact game vertical datum).
+// Priority 2: pre-baked WT-MAP-ANALYZE contour heightmap under data/heightmaps/<level_id>.json.
+func (m *Manager) GetHeightmapJSON(levelID string) ([]byte, error) {
+	lvl := sanitizeLevelID(levelID)
+	if !validLevelRegex.MatchString(lvl) {
+		return nil, ErrInvalidLevel
+	}
+	hm2Path := filepath.Join(m.dataDir, "scenes3d", lvl, "heightmap.json")
+	if raw, err := os.ReadFile(hm2Path); err == nil && len(raw) > 32 {
+		return raw, nil
+	}
+	path := filepath.Join(m.heightmapsDir, lvl+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrHeightmapNotFound
+		}
+		return nil, fmt.Errorf("read heightmap %s: %w", lvl, err)
+	}
+	return raw, nil
 }

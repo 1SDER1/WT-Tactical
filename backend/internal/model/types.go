@@ -36,7 +36,8 @@ type BattleRecord struct {
 	Helipads         []Helipad               `json:"helipads,omitempty"`
 	ZoneStates       []ZoneStateChange       `json:"zone_states,omitempty"` // Dynamic capture ownership timeline (0=neutral white, 1=blue, 2=red)
 	Players          []PlayerSummary         `json:"players"`
-	Tracks           map[string][]TrackPoint `json:"tracks"` // keyed by player uid
+	Tracks           map[string][]TrackPoint `json:"tracks"`            // keyed by player uid
+	Cameras          map[string][]CameraPoint `json:"cameras,omitempty"` // real player look/gun/sight telemetry from 0xF0CC
 	Events           []BattleEvent           `json:"events"`
 	Projectiles      []ProjectileTrack       `json:"projectiles,omitempty"`
 	TelemetryQuality TelemetryQuality        `json:"telemetry_quality"`
@@ -137,10 +138,29 @@ type TrackPoint struct {
 	Y            float32  `json:"y"`                      // Altitude meters (+Y)
 	Z            float32  `json:"z"`                      // World meters North (+Z)
 	HullYaw      *float32 `json:"hull_yaw,omitempty"`     // Radians, 0 = North (+Z), clockwise
+	HullPitch    *float32 `json:"hull_pitch,omitempty"`   // Radians [-pi/2..+pi/2], + = nose up
+	HullRoll     *float32 `json:"hull_roll,omitempty"`    // Radians [-pi..+pi], + = right side down, +-pi = upside down
 	LookYaw      *float32 `json:"look_yaw,omitempty"`     // Radians, turret/camera aim azimuth
 	Alive        bool     `json:"alive"`
 	VehicleIdx   uint8    `json:"v"`
 	VehicleClass string   `json:"vc,omitempty"` // Optional class override (e.g. when player spawns aircraft/heli!)
+}
+
+// CameraPoint records a player's real in-game camera orientation, gun aim vector,
+// view mode (3rd-person, gunner sight, binoculars, commander optic), zoom factor,
+// and 3D offset from the vehicle (decoded from MPI 0xF0CC).
+type CameraPoint struct {
+	T         float32 `json:"t"`            // Seconds from battle start
+	LookYaw   float32 `json:"ly"`           // Radians (0 = +Z North, +pi/2 = +X East)
+	LookPitch float32 `json:"lp"`           // Radians (+ = looking UP, - = looking DOWN)
+	GunYaw    float32 `json:"gy,omitempty"` // Radians, actual gun barrel azimuth
+	GunPitch  float32 `json:"gp,omitempty"` // Radians (+ = aiming UP, - = aiming DOWN)
+	HasGun    bool    `json:"hg,omitempty"`
+	Mode      uint8   `json:"m,omitempty"`  // 0=3rd person, 1=gunner sight, 2=binoculars, 3=commander sight, 4=optic pod
+	Zoom      float32 `json:"z,omitempty"`  // cot(hFOV/2): ~1.19 (3rd), ~6-31 (gunner sight), ~9.28 (binocs)
+	OffX      float32 `json:"ox,omitempty"` // Dagor world-meter offset from vehicle (+X East)
+	OffY      float32 `json:"oy,omitempty"` // Dagor world-meter offset (+Y Up)
+	OffZ      float32 `json:"oz,omitempty"` // Dagor world-meter offset (+Z North)
 }
 
 type BattleEvent struct {

@@ -3,6 +3,7 @@ data/
 
 # Go binaries, test executables & build artifacts
 backend/bin/
+tools/wt-scene-exporter/target/
 *.exe
 *.test
 *.out

@@ -1029,63 +1029,59 @@ body,
 
 .map-3d-dock {
   position: absolute;
-  bottom: 14px;
-  right: 14px;
+  bottom: 12px;
+  right: 12px;
   z-index: 6;
-  display: inline-flex;
+  max-width: calc(100% - 68px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  pointer-events: none;
+}
+
+.map-3d-row {
+  display: flex;
   align-items: center;
-  flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 6px;
-}
-
-.map-3d-toolbar {
-  display: inline-flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+  pointer-events: none;
 }
 
-.map-3d-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  background: rgba(9, 14, 22, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  border-radius: 6px;
-  padding: 2px 3px;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.36);
+.map-3d-row > * {
+  pointer-events: auto;
 }
 
-.map-3d-label {
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--text-muted);
-  padding: 0 5px;
-  user-select: none;
+.map-3d-dock .map-scale-btn {
+  font-size: 11px;
+  padding: 3px 8px;
+  white-space: nowrap;
 }
 
-.map-3d-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
+.map-3d-dock .map-scale-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.map-3d-select {
+  background: rgba(9, 14, 22, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  border-radius: 7px;
+  color: var(--text-primary);
   font-family: inherit;
   font-size: 11px;
   font-weight: 600;
-  padding: 4px 7px;
-  border-radius: 4px;
+  padding: 3px 7px;
+  height: 25px;
+  max-width: 175px;
   cursor: pointer;
-  transition: background 0.14s, color 0.14s;
+  outline: none;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
 }
 
-.map-3d-btn:hover {
-  background: rgba(148, 163, 184, 0.14);
-  color: var(--text-primary);
-}
-
-.map-3d-btn.active {
-  background: rgba(56, 189, 248, 0.2);
-  color: #7dd3fc;
+.map-3d-select:focus {
+  border-color: var(--accent-cyan);
 }
 
 .map-header-pill {
@@ -1143,7 +1139,7 @@ body,
 }
 
 .map-notice-pill-raised {
-  bottom: 58px;
+  bottom: 82px;
   max-width: calc(100% - 32px);
 }
 

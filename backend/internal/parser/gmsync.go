@@ -234,12 +234,37 @@ func (h *deltaHistory) readDelta(bs *danet.BitReader) ([]byte, bool, error) {
 // --- GMSync Parser (Ground vehicles & ships: 0xF074 server / 0xF073 client) ---
 
 type UnitSample struct {
-	TimeMs    uint32
-	UID       uint16
-	X, Y, Z   float32
-	HullYaw   float32
-	HasHull   bool
-	IsAir     bool
+	TimeMs      uint32
+	UID         uint16
+	X, Y, Z     float32
+	HullYaw     float32
+	HullPitch   float32 // Radians [-pi/2..+pi/2], + = nose up
+	HullRoll    float32 // Radians [-pi..+pi], + = right side down, +-pi = upside down
+	HasHull     bool
+	HasAttitude bool
+	IsAir       bool
+}
+
+func roundAngle3(v float32) float32 {
+	return float32(math.Round(float64(v)*1000.0) / 1000.0)
+}
+
+func absF32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func shortestAngleDeltaF32(a, b float32) float32 {
+	d := float64(b - a)
+	for d > math.Pi {
+		d -= 2 * math.Pi
+	}
+	for d < -math.Pi {
+		d += 2 * math.Pi
+	}
+	return float32(math.Abs(d))
 }
 
 type GMSyncParser struct {
@@ -428,9 +453,22 @@ func (p *GMSyncParser) ParsePacket(pk *packet.Packet) {
 
 func (p *GMSyncParser) recordSample(s UnitSample) {
 	list := p.Samples[s.UID]
-	// Downsample to ~1 Hz per unit to keep BattleRecord fast and crisp (60 FPS Canvas)
-	if len(list) > 0 && s.TimeMs >= list[len(list)-1].TimeMs && s.TimeMs-list[len(list)-1].TimeMs < 850 {
-		return
+	// Adaptive sampling: ~2.2 Hz (450 ms) during steady driving, boosting to ~8 Hz (120 ms)
+	// during jumps, steep slopes, rapid pitching/rolling, or flips so 3D physics look smooth!
+	if len(list) > 0 {
+		prev := list[len(list)-1]
+		if s.TimeMs >= prev.TimeMs {
+			dt := s.TimeMs - prev.TimeMs
+			minInterval := uint32(450)
+			if s.HasAttitude && (absF32(s.HullPitch) > 0.22 || absF32(s.HullRoll) > 0.28 ||
+				(prev.HasAttitude && (absF32(s.HullPitch-prev.HullPitch) > 0.07 || shortestAngleDeltaF32(prev.HullRoll, s.HullRoll) > 0.08)) ||
+				absF32(s.Y-prev.Y) > 0.55) {
+				minInterval = 120
+			}
+			if dt < minInterval {
+				return
+			}
+		}
 	}
 	p.Samples[s.UID] = append(list, s)
 	p.TotalPts++
@@ -456,8 +494,9 @@ func parseGMVehiclePos(unitBytes []byte, val1 bool, uid uint16, timeMs uint32) (
 		return UnitSample{}, false
 	}
 
-	var hullYaw float32
+	var hullYaw, hullPitch, hullRoll float32
 	hasHull := false
+	hasAttitude := false
 	if val1 {
 		bs.IgnoreBytes(16) // 4 floats
 		hasExtra, err := bs.ReadBit()
@@ -472,9 +511,15 @@ func parseGMVehiclePos(unitBytes []byte, val1 bool, uid uint16, timeMs uint32) (
 		if err := binary.Read(bs, binary.LittleEndian, &vals); err != nil {
 			return UnitSample{}, false
 		}
-		// Dagor euler_16 heading uses 0 = +X (East), clockwise; convert to world-meter 0 = +Z (North), +pi/2 = +X (East).
+		// Dagor euler_16:
+		//   vals[0]: heading [-pi..+pi], 0 = +X (East), clockwise -> world 0 = +Z (North), +pi/2 = +X (East)
+		//   vals[1]: attitude (pitch) [-pi/2..+pi/2], + = nose up
+		//   vals[2]: bank (roll) [-pi..+pi], + = left side down -> negate so + = right side down, +-pi = upside down
 		hullYaw = normalizeYawRad(float32(vals[0])/32767.0*float32(math.Pi) + float32(math.Pi/2))
+		hullPitch = float32(vals[1]) / 32767.0 * float32(math.Pi/2)
+		hullRoll = normalizeYawRad(-float32(vals[2]) / 32767.0 * float32(math.Pi))
 		hasHull = true
+		hasAttitude = true
 	}
 
 	if _, err := bs.ReadBit(); err != nil { // bool2
@@ -514,14 +559,17 @@ func parseGMVehiclePos(unitBytes []byte, val1 bool, uid uint16, timeMs uint32) (
 		return UnitSample{}, false
 	}
 	return UnitSample{
-		TimeMs:  timeMs,
-		UID:     uid,
-		X:       x,
-		Y:       y,
-		Z:       z,
-		HullYaw: hullYaw,
-		HasHull: hasHull,
-		IsAir:   false,
+		TimeMs:      timeMs,
+		UID:         uid,
+		X:           x,
+		Y:           y,
+		Z:           z,
+		HullYaw:     hullYaw,
+		HullPitch:   hullPitch,
+		HullRoll:    hullRoll,
+		HasHull:     hasHull,
+		HasAttitude: hasAttitude,
+		IsAir:       false,
 	}, true
 }
 
@@ -685,26 +733,51 @@ func (p *FMSyncParser) ParsePacket(pk *packet.Packet) {
 			return
 		}
 
-		// Unpack heading from packed_euler bits [28:19] + sign bit 31.
-		// Dagor heading uses 0 = +X (East), clockwise; convert to world-meter 0 = +Z (North), +pi/2 = +X (East).
+		// Unpack full 3-axis Dagor euler from packed_euler:
+		//   heading:  bits [28:19] + sign bit 31 -> [-pi..+pi]
+		//   attitude: bits [18:10] + sign bit 30 -> [-pi/2..+pi/2] (+ = nose up)
+		//   bank:     bits [9:0]   + sign bit 29 -> [-pi..+pi] (negated so + = right wing down)
 		rawHeading := float32((packedEuler>>19)&0x3FF) * float32(math.Pi) / 1023.0
 		if (packedEuler & (1 << 31)) != 0 {
 			rawHeading = -rawHeading
 		}
 		headingMag := normalizeYawRad(rawHeading + float32(math.Pi/2))
 
+		rawAttitude := float32((packedEuler>>10)&0x1FF) * float32(math.Pi/2) / 511.0
+		if (packedEuler & (1 << 30)) != 0 {
+			rawAttitude = -rawAttitude
+		}
+		rawBank := float32(packedEuler&0x3FF) * float32(math.Pi) / 1023.0
+		if (packedEuler & (1 << 29)) != 0 {
+			rawBank = -rawBank
+		}
+		rollRad := normalizeYawRad(-rawBank)
+
 		if isFiniteCoord(float64(pos[0]), float64(pos[1]), float64(pos[2])) {
 			list := p.Samples[uid]
-			if len(list) == 0 || pk.CurrentTime < list[len(list)-1].TimeMs || pk.CurrentTime-list[len(list)-1].TimeMs >= 850 {
+			shouldRecord := len(list) == 0 || pk.CurrentTime < list[len(list)-1].TimeMs
+			if !shouldRecord {
+				prev := list[len(list)-1]
+				dt := pk.CurrentTime - prev.TimeMs
+				minInterval := uint32(450)
+				if absF32(rawAttitude-prev.HullPitch) > 0.1 || shortestAngleDeltaF32(prev.HullRoll, rollRad) > 0.14 {
+					minInterval = 150
+				}
+				shouldRecord = dt >= minInterval
+			}
+			if shouldRecord {
 				p.Samples[uid] = append(list, UnitSample{
-					TimeMs:  pk.CurrentTime,
-					UID:     uid,
-					X:       pos[0],
-					Y:       pos[1],
-					Z:       pos[2],
-					HullYaw: headingMag,
-					HasHull: true,
-					IsAir:   true,
+					TimeMs:      pk.CurrentTime,
+					UID:         uid,
+					X:           pos[0],
+					Y:           pos[1],
+					Z:           pos[2],
+					HullYaw:     headingMag,
+					HullPitch:   rawAttitude,
+					HullRoll:    rollRad,
+					HasHull:     true,
+					HasAttitude: true,
+					IsAir:       true,
 				})
 				p.TotalPts++
 			}

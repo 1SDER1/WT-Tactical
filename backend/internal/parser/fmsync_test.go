@@ -333,3 +333,65 @@ func TestSplitUnitSamplesBySpawnsReusedUID(t *testing.T) {
 		t.Fatalf("expected 1 yak_130_early air life with 1 sample, got %+v", airLives)
 	}
 }
+
+func TestGMSyncEulerPitchRollDecoding(t *testing.T) {
+	// Encode v1=0, b1=1, vals=[0, +16384 (+45 deg nose up), -16384 (+90 deg right side down)], bool2=0, bool3=1, pos=(10, 5.5, 20)
+	var w bitWriter
+	w.writeByte(0)
+	w.writeBit(true)
+	w.writeU16LE(0)
+	w.writeU16LE(uint16(16384))
+	neg := int16(-16384)
+	w.writeU16LE(uint16(neg))
+	w.writeBit(false) // bool2
+	w.writeBit(true)  // bool3 (float32 pos)
+	w.writeF32LE(10.0)
+	w.writeF32LE(5.5)
+	w.writeF32LE(20.0)
+	w.alignToByte()
+
+	s, ok := parseGMVehiclePos(w.data, false, 42, 1200)
+	if !ok || !s.HasAttitude {
+		t.Fatalf("expected valid sample with attitude, got ok=%v %+v", ok, s)
+	}
+	wantPitch := float32(16384) / 32767.0 * float32(math.Pi/2)
+	wantRoll := float32(16384) / 32767.0 * float32(math.Pi)
+	if math.Abs(float64(s.HullPitch-wantPitch)) > 1e-4 {
+		t.Fatalf("pitch got %v, want %v", s.HullPitch, wantPitch)
+	}
+	if math.Abs(float64(s.HullRoll-wantRoll)) > 1e-4 {
+		t.Fatalf("roll got %v, want %v", s.HullRoll, wantRoll)
+	}
+}
+
+func TestFMSyncEulerPitchRollDecoding(t *testing.T) {
+	// heading=+256, attitude=+255 (+45 deg climb), bank=-512 (sign bit 29 set -> roll = +pi/2 right bank)
+	packed := (uint32(256) << 19) | (uint32(255) << 10) | (uint32(1) << 29) | uint32(512)
+	var w bitWriter
+	writeHeaderUID(&w, true, 100)
+	writeFMPosHeader(&w, 10.0, 500.0, 20.0, packed)
+	w.writeBit(false)
+	w.writeByte(0)
+	w.writeByte(0)
+	w.writeByte(0)
+	w.writeBits(0, 4)
+	w.writeBit(false)
+	w.writeBit(false)
+	writeHeaderUID(&w, true, 0x7FF)
+	w.alignToByte()
+
+	p := NewFMSyncParser()
+	p.ParsePacket(&packet.Packet{CurrentTime: 5000, PacketType: 2, PacketPayload: w.data})
+	got := p.Samples[100]
+	if len(got) != 1 || !got[0].HasAttitude {
+		t.Fatalf("expected 1 FM sample with attitude, got %+v", got)
+	}
+	wantPitch := float32(255) * float32(math.Pi/2) / 511.0
+	wantRoll := float32(512) * float32(math.Pi) / 1023.0
+	if math.Abs(float64(got[0].HullPitch-wantPitch)) > 1e-4 {
+		t.Fatalf("FM pitch got %v, want %v", got[0].HullPitch, wantPitch)
+	}
+	if math.Abs(float64(got[0].HullRoll-wantRoll)) > 1e-4 {
+		t.Fatalf("FM roll got %v, want %v", got[0].HullRoll, wantRoll)
+	}
+}
