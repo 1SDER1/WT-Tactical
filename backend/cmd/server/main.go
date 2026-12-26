@@ -25,7 +25,6 @@ func main() {
 	addr := flag.String("addr", ":8090", "HTTP listen address")
 	dataDir := flag.String("data", "../data", "Local data directory for battles, raw chunks, and cached maps")
 	staticDir := flag.String("static", "../frontend/dist", "Static frontend build directory for SPA serving")
-	seedDemo := flag.Bool("seed-demo", true, "Seed realistic demo battles automatically when the battle store is empty")
 	importCached := flag.Bool("import-cached", true, "Auto-import or upgrade cached raw server replays in data/raw/<hex16>/")
 	gameDir := flag.String("game-dir", "", "Optional path to War Thunder install folder (auto-detected if empty)")
 	flag.Parse()
@@ -74,13 +73,6 @@ func main() {
 
 	// 3b. Backfill BR, MissionVariant, CapturePointsCount, PlayerVehicles, and HasAir on stored battles
 	backfillMissingBattleMetadata(st, mapMgr)
-
-	// 4. Seed demo battles only if store is still empty
-	if *seedDemo {
-		if err := st.EnsureSeedDemo("PlayerOne"); err != nil {
-			log.Fatalf("seed demo battles: %v", err)
-		}
-	}
 
 	absStatic := ""
 	staticStatus := "disabled"

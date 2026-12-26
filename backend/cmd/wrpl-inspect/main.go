@@ -54,26 +54,6 @@ func main() {
 		rec.Source = "server_cdn"
 		printJSON(rec)
 
-	case "demo":
-		player := "PlayerOne"
-		if len(os.Args) >= 3 {
-			player = os.Args[2]
-		}
-		battles := parser.GenerateDemoBattles(player)
-		summary := make([]map[string]any, 0, len(battles))
-		for _, b := range battles {
-			summary = append(summary, map[string]any{
-				"session_id":   b.SessionID,
-				"level_id":     b.LevelID,
-				"mission_file": b.MissionFile,
-				"players":      len(b.Players),
-				"events":       len(b.Events),
-				"track_points": len(b.Tracks["u_target"]),
-				"duration_sec": b.DurationSec,
-			})
-		}
-		printJSON(summary)
-
 	default:
 		printUsage()
 		os.Exit(1)
@@ -85,7 +65,6 @@ func printUsage() {
 	fmt.Println("Commands:")
 	fmt.Println("  wrpl-inspect parse <file.wrpl | folder | archive.zip>")
 	fmt.Println("  wrpl-inspect fetch <replay-url-or-session-id> [cache-dir]")
-	fmt.Println("  wrpl-inspect demo [player-name]")
 }
 
 func printJSON(v any) {

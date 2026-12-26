@@ -67,7 +67,9 @@ import {
   createSceneLights,
   createSkyDomeMesh,
   fitSunShadowToBounds,
+  getTankTerrainSegments,
   heightfieldFromMapData,
+  sampleTerrainDisplayY3,
 } from './terrain3d';
 import { type ModelLoadProgress, VehicleModelPool } from './vehicleModels3d';
 
@@ -1506,6 +1508,7 @@ export class TacticalScene3D {
   private heatmapCanvasRef: HTMLCanvasElement | null = null;
   private heatmapBoundsKey = '';
   private heatmapReliefSig = '';
+  private barrierTexture: THREE.CanvasTexture | null = null;
   private readonly scratchNormal = new THREE.Vector3(0, 1, 0);
 
   // Cached textures
@@ -2720,7 +2723,9 @@ export class TacticalScene3D {
       params.showBarriers ? 'B' : '',
       params.showAirBases ? 'A' : '',
       params.altScale.toFixed(2),
-      useRelief ? `rel:${this.activeHeightfield.reliefSpan.toFixed(1)}` : 'flat',
+      useRelief
+        ? `rel:${this.activeHeightfield.rawSource}:${this.activeHeightfield.sampleCount}:${this.activeHeightfield.minHeight.toFixed(1)}:${this.activeHeightfield.maxHeight.toFixed(1)}:${this.activeHeightfield.reliefSpan.toFixed(1)}`
+        : 'flat',
       this.models3dEnabled ? 'm3d' : 'm2d',
       this.quality3d,
       params.tankBounds.map_min.join(','),
@@ -2741,72 +2746,307 @@ export class TacticalScene3D {
       this.infraGroup.remove(child);
       disposeObjectSubtree(child);
     }
+    if (this.barrierTexture) {
+      this.barrierTexture.dispose();
+      this.barrierTexture = null;
+    }
 
-    // Mission barriers fill (battle_areas exterior + exclude_areas interior)
+    // Mission barriers (battle_areas exterior + exclude_areas interior) draped onto terrain
     if (params.showBarriers) {
-      if (params.battleAreas && params.battleAreas.length > 0) {
-        const t = params.tankBounds;
-        const rectShape = new THREE.Shape();
-        rectShape.moveTo(t.map_min[0], t.map_min[1]);
-        rectShape.lineTo(t.map_max[0], t.map_min[1]);
-        rectShape.lineTo(t.map_max[0], t.map_max[1]);
-        rectShape.lineTo(t.map_min[0], t.map_max[1]);
-        rectShape.closePath();
-
-        let holesAdded = 0;
+      const validBattlePolys: THREE.Vector2[][] = [];
+      if (params.battleAreas) {
         for (const poly of params.battleAreas) {
           const pts = sanitizePolygon2D(poly);
-          if (pts.length < 3) continue;
-          if (!THREE.ShapeUtils.isClockWise(pts)) pts.reverse();
-          const hole = new THREE.Path(pts);
-          rectShape.holes.push(hole);
-          holesAdded++;
+          if (pts.length >= 3) validBattlePolys.push(pts);
         }
-
-        if (holesAdded > 0) {
-          try {
-            const geom = new THREE.ShapeGeometry(rectShape);
-            const mat = new THREE.MeshBasicMaterial({
-              color: 0xef4444,
-              transparent: true,
-              opacity: 0.13,
-              depthWrite: false,
-              side: THREE.DoubleSide,
-            });
-            const mesh = new THREE.Mesh(geom, mat);
-            mesh.rotation.x = -Math.PI / 2;
-            mesh.position.y = Y_BARRIER_FILL;
-            mesh.renderOrder = 4;
-            this.infraGroup.add(mesh);
-          } catch {
-            // Skip malformed mission polygon fill; border lines are still rendered.
-          }
+      }
+      const validExcludePolys: THREE.Vector2[][] = [];
+      if (params.excludeAreas) {
+        for (const poly of params.excludeAreas) {
+          const pts = sanitizePolygon2D(poly);
+          if (pts.length >= 3) validExcludePolys.push(pts);
         }
       }
 
-      if (params.excludeAreas && params.excludeAreas.length > 0) {
-        for (const poly of params.excludeAreas) {
-          const pts = sanitizePolygon2D(poly);
-          if (pts.length < 3) continue;
-          if (THREE.ShapeUtils.isClockWise(pts)) pts.reverse();
-          try {
-            const shape = new THREE.Shape(pts);
-            const geom = new THREE.ShapeGeometry(shape);
-            const mat = new THREE.MeshBasicMaterial({
-              color: 0xef4444,
-              transparent: true,
-              opacity: 0.22,
-              depthWrite: false,
-              side: THREE.DoubleSide,
-            });
-            const mesh = new THREE.Mesh(geom, mat);
-            mesh.rotation.x = -Math.PI / 2;
-            mesh.position.y = Y_BARRIER_FILL + 0.04;
-            mesh.renderOrder = 4;
-            this.infraGroup.add(mesh);
-          } catch {
-            // Ignore degenerate polygon fill.
+      if (validBattlePolys.length > 0 || validExcludePolys.length > 0) {
+        const tBounds = sanitizeBounds(params.tankBounds);
+        const minX = tBounds.map_min[0];
+        const maxZ = tBounds.map_max[1];
+        const spanX = Math.max(10, tBounds.map_max[0] - tBounds.map_min[0]);
+        const spanZ = Math.max(10, tBounds.map_max[1] - tBounds.map_min[1]);
+        const cx = (tBounds.map_min[0] + tBounds.map_max[0]) * 0.5;
+        const cz = (tBounds.map_min[1] + tBounds.map_max[1]) * 0.5;
+        const hf = this.activeHeightfield;
+        const segs = getTankTerrainSegments(hf, this.quality3d, useRelief);
+        const cellSize = Math.min(spanX, spanZ) / Math.max(1, segs);
+        const tankSpan = Math.max(100, spanX, spanZ);
+
+        // 1) Terrain-draped CanvasTexture fill with diagonal hatch pattern
+        const canvasSize = 1024;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvasSize;
+        canvas.height = canvasSize;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const toPx = (wx: number) => ((wx - minX) / spanX) * canvasSize;
+          const toPy = (wz: number) => ((maxZ - wz) / spanZ) * canvasSize;
+          const makeHatch = (strokeStyle: string): CanvasPattern | null => {
+            const pSize = 16;
+            const pCanvas = document.createElement('canvas');
+            pCanvas.width = pSize;
+            pCanvas.height = pSize;
+            const pCtx = pCanvas.getContext('2d');
+            if (!pCtx) return null;
+            pCtx.strokeStyle = strokeStyle;
+            pCtx.lineWidth = 1.25;
+            pCtx.beginPath();
+            pCtx.moveTo(-pSize, pSize);
+            pCtx.lineTo(pSize, -pSize);
+            pCtx.moveTo(0, pSize);
+            pCtx.lineTo(pSize, 0);
+            pCtx.moveTo(0, pSize * 2);
+            pCtx.lineTo(pSize * 2, 0);
+            pCtx.stroke();
+            return ctx.createPattern(pCanvas, 'repeat');
+          };
+
+          if (validBattlePolys.length > 0) {
+            ctx.beginPath();
+            ctx.rect(0, 0, canvasSize, canvasSize);
+            for (const pts of validBattlePolys) {
+              for (let i = 0; i < pts.length; i++) {
+                const px = toPx(pts[i].x);
+                const py = toPy(pts[i].y);
+                if (i === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+              }
+              ctx.closePath();
+            }
+            ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+            ctx.fill('evenodd');
+            const battleHatch = makeHatch('rgba(248, 113, 113, 0.14)');
+            if (battleHatch) {
+              ctx.fillStyle = battleHatch;
+              ctx.fill('evenodd');
+            }
           }
+
+          if (validExcludePolys.length > 0) {
+            const excludeHatch = makeHatch('rgba(248, 113, 113, 0.22)');
+            for (const pts of validExcludePolys) {
+              ctx.beginPath();
+              for (let i = 0; i < pts.length; i++) {
+                const px = toPx(pts[i].x);
+                const py = toPy(pts[i].y);
+                if (i === 0) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+              }
+              ctx.closePath();
+              ctx.fillStyle = 'rgba(239, 68, 68, 0.24)';
+              ctx.fill();
+              if (excludeHatch) {
+                ctx.fillStyle = excludeHatch;
+                ctx.fill();
+              }
+            }
+          }
+
+          const tex = new THREE.CanvasTexture(canvas);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+          tex.needsUpdate = true;
+          this.barrierTexture = tex;
+
+          const geom = new THREE.PlaneGeometry(spanX, spanZ, segs, segs);
+          if (useRelief) {
+            const pos = geom.attributes.position as THREE.BufferAttribute;
+            for (let i = 0; i < pos.count; i++) {
+              const worldX = cx + pos.getX(i);
+              const worldZ = cz + pos.getY(i);
+              pos.setZ(
+                i,
+                sampleTerrainDisplayY3(hf, worldX, worldZ, params.altScale, this.quality3d, true) + 0.35
+              );
+            }
+            pos.needsUpdate = true;
+          }
+          const mat = new THREE.MeshBasicMaterial({
+            map: tex,
+            transparent: true,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
+          });
+          const mesh = new THREE.Mesh(geom, mat);
+          mesh.rotation.x = -Math.PI / 2;
+          mesh.position.set(cx, useRelief ? 0 : Y_BARRIER_FILL, -cz);
+          mesh.renderOrder = 4;
+          this.infraGroup.add(mesh);
+        }
+
+        // 2a) Translucent vertical gradient ribbon wall hugging terrain contour
+        const wallH = clamp(tankSpan * 0.006, 6, 16) * clamp(params.altScale, 0.8, 2.5);
+        const wallMaxStep = Math.max(8, Math.min(20, cellSize * 0.5));
+        const wallPos: number[] = [];
+        const wallCol: number[] = [];
+
+        const emitBarrierWall = (polys: THREE.Vector2[][], hex: string, bottomAlpha: number) => {
+          const [r, g, b] = hexToLinearRGB(hex);
+          for (const pts of polys) {
+            for (let i = 0; i < pts.length; i++) {
+              const a = pts[i];
+              const bPt = pts[(i + 1) % pts.length];
+              const dx = bPt.x - a.x;
+              const dz = bPt.y - a.y;
+              const edgeLen = Math.hypot(dx, dz);
+              if (edgeLen < 1e-3) continue;
+              const subSegs = useRelief ? Math.max(1, Math.ceil(edgeLen / wallMaxStep)) : 1;
+
+              let x0 = a.x;
+              let z0 = a.y;
+              let sy0 = useRelief
+                ? sampleTerrainDisplayY3(hf, x0, z0, params.altScale, this.quality3d, true)
+                : Y_BARRIER_FILL;
+              let y0b = useRelief ? sy0 - 0.6 : Y_BARRIER_FILL;
+              let y0t = sy0 + wallH;
+
+              for (let s = 1; s <= subSegs; s++) {
+                const t = s / subSegs;
+                const x1 = a.x + dx * t;
+                const z1 = a.y + dz * t;
+                const sy1 = useRelief
+                  ? sampleTerrainDisplayY3(hf, x1, z1, params.altScale, this.quality3d, true)
+                  : Y_BARRIER_FILL;
+                const y1b = useRelief ? sy1 - 0.6 : Y_BARRIER_FILL;
+                const y1t = sy1 + wallH;
+
+                wallPos.push(
+                  x0, y0b, -z0,
+                  x1, y1b, -z1,
+                  x1, y1t, -z1,
+                  x0, y0b, -z0,
+                  x1, y1t, -z1,
+                  x0, y0t, -z0
+                );
+                wallCol.push(
+                  r, g, b, bottomAlpha,
+                  r, g, b, bottomAlpha,
+                  r, g, b, 0.0,
+                  r, g, b, bottomAlpha,
+                  r, g, b, 0.0,
+                  r, g, b, 0.0
+                );
+
+                x0 = x1;
+                z0 = z1;
+                sy0 = sy1;
+                y0b = y1b;
+                y0t = y1t;
+              }
+            }
+          }
+        };
+
+        emitBarrierWall(validBattlePolys, '#f87171', 0.34);
+        emitBarrierWall(validExcludePolys, '#ef4444', 0.42);
+
+        if (wallPos.length > 0) {
+          const wallGeom = new THREE.BufferGeometry();
+          wallGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(wallPos), 3));
+          wallGeom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(wallCol), 4));
+          const wallMat = new THREE.MeshBasicMaterial({
+            vertexColors: true,
+            transparent: true,
+            depthWrite: false,
+            side: THREE.DoubleSide,
+          });
+          const wallMesh = new THREE.Mesh(wallGeom, wallMat);
+          wallMesh.renderOrder = 5;
+          this.infraGroup.add(wallMesh);
+        }
+
+        // 2b) Crisp terrain-draped dashed red outline above ridges
+        const bDash = clamp(tankSpan * 0.018, 20, 140);
+        const bGap = bDash * 0.65;
+        const dashStep = Math.max(0.5, bDash + bGap);
+        const dashMaxStep = Math.max(6, Math.min(16, cellSize * 0.45));
+        const lineOffset = Math.max(1.4, 0.9 + 0.35 * params.altScale);
+        const linePos: number[] = [];
+        const lineCol: number[] = [];
+
+        const sampleLineY = (wx: number, wz: number): number => {
+          if (!useRelief) return Y_BARRIER_FILL + 0.14;
+          const displayY = sampleTerrainDisplayY3(
+            hf,
+            wx,
+            wz,
+            params.altScale,
+            this.quality3d,
+            true
+          );
+          const bilinearY = hf.sampleY3(wx, wz, params.altScale);
+          return Math.max(displayY, bilinearY) + lineOffset;
+        };
+
+        const emitBarrierOutline = (polys: THREE.Vector2[][], hex: string, alpha: number) => {
+          const [r, g, b] = hexToLinearRGB(hex);
+          for (const pts of polys) {
+            for (let i = 0; i < pts.length; i++) {
+              const a = pts[i];
+              const bPt = pts[(i + 1) % pts.length];
+              const dx = bPt.x - a.x;
+              const dz = bPt.y - a.y;
+              const total = Math.hypot(dx, dz);
+              if (total < 1e-3) continue;
+              const inv = 1 / total;
+
+              for (let dist = 0; dist < total; dist += dashStep) {
+                const end = Math.min(total, dist + bDash);
+                const segLen = end - dist;
+                if (segLen < 1e-3) continue;
+                const subSegs = useRelief ? Math.max(1, Math.ceil(segLen / dashMaxStep)) : 1;
+
+                const tStart = dist * inv;
+                let px = a.x + dx * tStart;
+                let pz = a.y + dz * tStart;
+                let py = sampleLineY(px, pz);
+
+                for (let s = 1; s <= subSegs; s++) {
+                  const ts = (dist + (segLen * s) / subSegs) * inv;
+                  const nx = a.x + dx * ts;
+                  const nz = a.y + dz * ts;
+                  const ny = sampleLineY(nx, nz);
+
+                  linePos.push(px, py, -pz, nx, ny, -nz);
+                  lineCol.push(r, g, b, alpha, r, g, b, alpha);
+
+                  px = nx;
+                  pz = nz;
+                  py = ny;
+                }
+              }
+            }
+          }
+        };
+
+        emitBarrierOutline(validBattlePolys, '#f87171', 0.9);
+        emitBarrierOutline(validExcludePolys, '#ef4444', 0.95);
+
+        if (linePos.length > 0) {
+          const lineGeom = new THREE.BufferGeometry();
+          lineGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(linePos), 3));
+          lineGeom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(lineCol), 4));
+          const lineMat = new THREE.LineBasicMaterial({
+            vertexColors: true,
+            transparent: true,
+            depthTest: true,
+            depthWrite: false,
+          });
+          const lineObj = new THREE.LineSegments(lineGeom, lineMat);
+          lineObj.renderOrder = 6;
+          this.infraGroup.add(lineObj);
         }
       }
     }
@@ -3043,10 +3283,7 @@ export class TacticalScene3D {
 
   private emitEnvironmentLines(
     activeBounds: MapBounds,
-    tankBounds: MapBounds,
-    battleAreas: number[][][] | undefined,
-    excludeAreas: number[][][] | undefined,
-    showBarriers: boolean
+    tankBounds: MapBounds
   ): void {
     const minX = activeBounds.map_min[0];
     const maxX = activeBounds.map_max[0];
@@ -3149,43 +3386,6 @@ export class TacticalScene3D {
           ab,
           0.92
         );
-      }
-    }
-
-    // Mission barrier outlines in red
-    if (showBarriers) {
-      const [rr, rg, rb] = hexToLinearRGB('#f87171');
-      const by = Y_BARRIER_FILL + 0.14;
-      const bDash = Math.max(25, Math.min(200, spanX * 0.018));
-
-      const emitPoly = (poly: number[][], alpha: number) => {
-        const pts = sanitizePolygon2D(poly);
-        if (pts.length < 3) return;
-        for (let i = 0; i < pts.length; i++) {
-          const a = pts[i];
-          const b = pts[(i + 1) % pts.length];
-          this.envLineBatch.addDashedSegment(
-            a.x,
-            by,
-            -a.y,
-            b.x,
-            by,
-            -b.y,
-            bDash,
-            bDash * 0.65,
-            rr,
-            rg,
-            rb,
-            alpha
-          );
-        }
-      };
-
-      if (battleAreas) {
-        for (const poly of battleAreas) emitPoly(poly, 0.88);
-      }
-      if (excludeAreas) {
-        for (const poly of excludeAreas) emitPoly(poly, 0.94);
       }
     }
   }
@@ -6492,13 +6692,7 @@ export class TacticalScene3D {
     this.shadowPointBatch.reset();
     this.glowPointBatch.reset();
 
-    this.emitEnvironmentLines(
-      activeBounds,
-      tankBounds,
-      battleAreas,
-      excludeAreas,
-      showBarriers
-    );
+    this.emitEnvironmentLines(activeBounds, tankBounds);
 
     const drawables: ProjectedDrawable[] = [];
     const hitTargets: HoverTarget[] = [];
@@ -6673,6 +6867,10 @@ export class TacticalScene3D {
     if (this.heatmapTexture) {
       this.heatmapTexture.dispose();
       this.heatmapTexture = null;
+    }
+    if (this.barrierTexture) {
+      this.barrierTexture.dispose();
+      this.barrierTexture = null;
     }
     this.heatmapCanvasRef = null;
     this.heatmapMesh = null;

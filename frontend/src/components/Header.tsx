@@ -4,22 +4,14 @@ interface HeaderProps {
   mode: AppMode;
   onModeChange: (mode: AppMode) => void;
   onOpenImport: () => void;
-  onHarvestMap: () => void;
-  onOpenMapUpload: () => void;
   onOpenHelp: () => void;
-  activeLevelId: string | null;
-  harvestingMap: boolean;
 }
 
 export function Header({
   mode,
   onModeChange,
   onOpenImport,
-  onHarvestMap,
-  onOpenMapUpload,
   onOpenHelp,
-  activeLevelId,
-  harvestingMap,
 }: HeaderProps) {
   return (
     <header className="app-header">
@@ -61,32 +53,6 @@ export function Header({
       <div className="header-actions">
         <button type="button" className="btn btn-primary" onClick={onOpenImport}>
           Импорт реплея
-        </button>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={onHarvestMap}
-          disabled={!activeLevelId || harvestingMap}
-          title={
-            activeLevelId
-              ? `Захватить миникарту ${activeLevelId} с localhost:8111 запущенной игры`
-              : 'Сначала выберите бой с картой'
-          }
-        >
-          {harvestingMap ? 'Захват 8111…' : 'Захватить карту (8111)'}
-        </button>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={onOpenMapUpload}
-          disabled={!activeLevelId}
-          title={
-            activeLevelId
-              ? `Загрузить PNG/JPG миникарту для ${activeLevelId}`
-              : 'Сначала выберите бой с картой'
-          }
-        >
-          Загрузить PNG карты
         </button>
         <button
           type="button"

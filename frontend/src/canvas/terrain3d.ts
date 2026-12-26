@@ -1,6 +1,5 @@
 import * as THREE from 'three';
 import type {
-  GameMapMesh,
   GameScene3DData,
   MapBounds,
   MapHeightmapResponse,
@@ -663,6 +662,45 @@ function buildContourLinesGeometry(
 }
 
 /**
+ * Returns the PlaneGeometry segment count used by the tank terrain mesh so
+ * terrain-draped 3D overlays match the exact vertex grid.
+ */
+export function getTankTerrainSegments(
+  heightfield: TerrainHeightfield,
+  quality: Quality3D,
+  useRelief: boolean
+): number {
+  if (!useRelief) return 1;
+  if (quality === 'high') {
+    return clamp(Math.max(heightfield.cols - 1, 128), 128, 160);
+  }
+  if (quality === 'medium') {
+    return clamp(Math.max(heightfield.cols - 1, 64), 64, 96);
+  }
+  return 40;
+}
+
+/**
+ * Samples the displayed Three.js Y coordinate of the tank terrain mesh at
+ * Dagor world coordinates (x, z), matching the filter used by buildTankTerrainSlab.
+ */
+export function sampleTerrainDisplayY3(
+  heightfield: TerrainHeightfield,
+  x: number,
+  z: number,
+  altScale: number,
+  quality: Quality3D,
+  useRelief: boolean
+): number {
+  if (!useRelief) return 0;
+  const hRel =
+    quality === 'high'
+      ? heightfield.sampleHeightSmooth(x, z)
+      : heightfield.sampleHeight(x, z);
+  return hRel * altScale;
+}
+
+/**
  * Builds the 3D tank battlefield diorama slab:
  * - Lit displaced terrain mesh with map texture (when available)
  * - Solid beveled side plinth skirt down to skirtBottomY
@@ -690,13 +728,7 @@ export function buildTankTerrainSlab(params: {
 
   const group = new THREE.Group();
   const useRelief = params.reliefEnabled && params.heightfield.hasRelief;
-  const segs = useRelief
-    ? quality === 'high'
-      ? clamp(Math.max(params.heightfield.cols - 1, 128), 128, 160)
-      : quality === 'medium'
-        ? clamp(Math.max(params.heightfield.cols - 1, 64), 64, 96)
-        : 40
-    : 1;
+  const segs = getTankTerrainSegments(params.heightfield, quality, useRelief);
 
   const geom = new THREE.PlaneGeometry(spanX, spanZ, segs, segs);
   if (useRelief) {
@@ -708,8 +740,7 @@ export function buildTankTerrainSlab(params: {
       const worldX = cx + lx;
       // After rotation.x = -PI/2, local +Y becomes Three.js -Z (+Z in Dagor)
       const worldZ = cz + ly;
-      const hRel = isHigh ? hf.sampleHeightSmooth(worldX, worldZ) : hf.sampleHeight(worldX, worldZ);
-      pos.setZ(i, hRel * params.altScale);
+      pos.setZ(i, sampleTerrainDisplayY3(hf, worldX, worldZ, params.altScale, quality, true));
     }
     pos.needsUpdate = true;
     geom.computeVertexNormals();
@@ -1032,232 +1063,6 @@ export function buildGameSceneObjectsGroup(params: {
     im.instanceMatrix.needsUpdate = true;
     im.computeBoundingSphere();
     group.add(im);
-  }
-
-  return group;
-}
-
-/**
- * Extracts real interior obstacle/building boundary walls from a War Thunder
- * level's Lnav (Recast/Detour VAND) navmesh and extrudes them into a single
- * merged 3D architectural layer placed directly ON TOP of the full 3D terrain slab.
- *
- * Every edge used by exactly 1 navmesh triangle (excluding outer navmesh border
- * edges and lakes/long cliffs) corresponds to a real house, wall, boulder, or
- * obstacle straight from D:\Games\WarThunder2\levels\<map>.bin.
- */
-export function buildGameObstaclesLayer(params: {
-  mesh: GameMapMesh;
-  heightfield: TerrainHeightfield;
-  datumY: number;
-  altScale: number;
-  reliefEnabled: boolean;
-  quality: Quality3D;
-}): THREE.Group {
-  const { mesh, heightfield, datumY, altScale, reliefEnabled, quality } = params;
-  const isHigh = quality === 'high';
-  const group = new THREE.Group();
-  group.name = 'game-lnav-obstacles';
-
-  const pos = mesh.positions;
-  const tc = mesh.triCount;
-  if (tc <= 0 || pos.length < tc * 9) return group;
-
-  // Compute tight XZ bounds of the navmesh so we skip its outer playable-zone perimeter
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-  for (let i = 0; i < tc * 3; i++) {
-    const x = pos[i * 3];
-    const z = pos[i * 3 + 2];
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (z < minZ) minZ = z;
-    if (z > maxZ) maxZ = z;
-  }
-  const margin = 12;
-
-  // Count edge occurrences using quantized XZ integer keys (0.5 m resolution)
-  interface EdgeEntry {
-    count: number;
-    x0: number;
-    y0: number;
-    z0: number;
-    x1: number;
-    y1: number;
-    z1: number;
-  }
-  const edgeMap = new Map<string, EdgeEntry>();
-  const q = (v: number) => Math.round(v * 2);
-
-  const addEdge = (
-    x0: number,
-    y0: number,
-    z0: number,
-    x1: number,
-    y1: number,
-    z1: number
-  ) => {
-    const qx0 = q(x0);
-    const qz0 = q(z0);
-    const qx1 = q(x1);
-    const qz1 = q(z1);
-    const key =
-      qx0 < qx1 || (qx0 === qx1 && qz0 < qz1)
-        ? `${qx0},${qz0}|${qx1},${qz1}`
-        : `${qx1},${qz1}|${qx0},${qz0}`;
-    const existing = edgeMap.get(key);
-    if (existing) {
-      existing.count++;
-    } else {
-      edgeMap.set(key, { count: 1, x0, y0, z0, x1, y1, z1 });
-    }
-  };
-
-  for (let t = 0; t < tc; t++) {
-    const o = t * 9;
-    const ax = pos[o];
-    const ay = pos[o + 1];
-    const az = pos[o + 2];
-    const bx = pos[o + 3];
-    const by = pos[o + 4];
-    const bz = pos[o + 5];
-    const cx = pos[o + 6];
-    const cy = pos[o + 7];
-    const cz = pos[o + 8];
-    addEdge(ax, ay, az, bx, by, bz);
-    addEdge(bx, by, bz, cx, cy, cz);
-    addEdge(cx, cy, cz, ax, ay, az);
-  }
-
-  // Simple point-in-polygon check so open lake/river shorelines don't get building walls
-  const waterPolys = heightfield.water;
-  const isInsideWater = (px: number, pz: number): boolean => {
-    for (let wi = 0; wi < waterPolys.length; wi++) {
-      const poly = waterPolys[wi];
-      if (!poly || poly.length < 3) continue;
-      let inside = false;
-      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-        const xi = poly[i][0];
-        const zi = poly[i][1];
-        const xj = poly[j][0];
-        const zj = poly[j][1];
-        const intersect =
-          zi > pz !== zj > pz && px < ((xj - xi) * (pz - zi)) / (zj - zi + 1e-9) + xi;
-        if (intersect) inside = !inside;
-      }
-      if (inside) return true;
-    }
-    return false;
-  };
-
-  const useRelief = reliefEnabled && heightfield.hasRelief;
-  const wallVerts: number[] = [];
-  const wallNorms: number[] = [];
-  const topLineVerts: number[] = [];
-  const baseLineVerts: number[] = [];
-  const wallHeightBase = isHigh ? 10.5 : 8.5;
-
-  for (const e of edgeMap.values()) {
-    if (e.count !== 1) continue;
-    const segLen = Math.hypot(e.x1 - e.x0, e.z1 - e.z0);
-    if (segLen < 1.2 || segLen > 140) continue;
-
-    // Skip outermost navmesh bounding-box border
-    if (
-      (Math.abs(e.x0 - minX) < margin && Math.abs(e.x1 - minX) < margin) ||
-      (Math.abs(e.x0 - maxX) < margin && Math.abs(e.x1 - maxX) < margin) ||
-      (Math.abs(e.z0 - minZ) < margin && Math.abs(e.z1 - minZ) < margin) ||
-      (Math.abs(e.z0 - maxZ) < margin && Math.abs(e.z1 - maxZ) < margin)
-    ) {
-      continue;
-    }
-
-    const mx = (e.x0 + e.x1) * 0.5;
-    const mz = (e.z0 + e.z1) * 0.5;
-    if (waterPolys.length > 0 && isInsideWater(mx, mz)) continue;
-
-    const baseY0 = useRelief
-      ? heightfield.sampleY3(e.x0, e.z0, altScale)
-      : (e.y0 - datumY) * altScale;
-    const baseY1 = useRelief
-      ? heightfield.sampleY3(e.x1, e.z1, altScale)
-      : (e.y1 - datumY) * altScale;
-
-    // Slightly taller walls for longer building facades, shorter for compact walls/boulders
-    const h = clamp(wallHeightBase + Math.min(segLen, 30) * 0.22, 6.5, 18) * Math.min(altScale, 2.2);
-    const y0b = baseY0 - 0.5;
-    const y1b = baseY1 - 0.5;
-    const y0t = baseY0 + h;
-    const y1t = baseY1 + h;
-
-    // Outward horizontal normal (DoubleSide ensures visibility from all angles)
-    const dx = e.x1 - e.x0;
-    const dz3 = -(e.z1 - e.z0);
-    const nLen = Math.hypot(dx, dz3) || 1;
-    const nx = -dz3 / nLen;
-    const nz = dx / nLen;
-
-    wallVerts.push(
-      e.x0, y0b, -e.z0,
-      e.x1, y1b, -e.z1,
-      e.x1, y1t, -e.z1,
-      e.x0, y0b, -e.z0,
-      e.x1, y1t, -e.z1,
-      e.x0, y0t, -e.z0
-    );
-    for (let k = 0; k < 6; k++) wallNorms.push(nx, 0.15, nz);
-
-    topLineVerts.push(e.x0, y0t + 0.12, -e.z0, e.x1, y1t + 0.12, -e.z1);
-    baseLineVerts.push(e.x0, baseY0 + 0.35, -e.z0, e.x1, baseY1 + 0.35, -e.z1);
-  }
-
-  if (wallVerts.length === 0) return group;
-
-  const wallGeom = new THREE.BufferGeometry();
-  wallGeom.setAttribute('position', new THREE.Float32BufferAttribute(wallVerts, 3));
-  wallGeom.setAttribute('normal', new THREE.Float32BufferAttribute(wallNorms, 3));
-  const wallMat = new THREE.MeshStandardMaterial({
-    color: isHigh ? 0x64748b : 0x475569,
-    emissive: 0x0f2a44,
-    emissiveIntensity: isHigh ? 0.38 : 0.28,
-    roughness: isHigh ? 0.62 : 0.78,
-    metalness: isHigh ? 0.24 : 0.12,
-    transparent: true,
-    opacity: isHigh ? 0.86 : 0.78,
-    side: THREE.DoubleSide,
-  });
-  const wallMesh = new THREE.Mesh(wallGeom, wallMat);
-  wallMesh.castShadow = isHigh;
-  wallMesh.receiveShadow = isHigh;
-  wallMesh.renderOrder = 3;
-  group.add(wallMesh);
-
-  // Crisp cyan architectural roofline highlights
-  const topGeom = new THREE.BufferGeometry();
-  topGeom.setAttribute('position', new THREE.Float32BufferAttribute(topLineVerts, 3));
-  const topMat = new THREE.LineBasicMaterial({
-    color: 0x7dd3fc,
-    transparent: true,
-    opacity: isHigh ? 0.78 : 0.55,
-  });
-  const topLines = new THREE.LineSegments(topGeom, topMat);
-  topLines.renderOrder = 4;
-  group.add(topLines);
-
-  // Subtle footprint grounding line
-  if (quality !== 'low') {
-    const baseGeom = new THREE.BufferGeometry();
-    baseGeom.setAttribute('position', new THREE.Float32BufferAttribute(baseLineVerts, 3));
-    const baseMat = new THREE.LineBasicMaterial({
-      color: 0x38bdf8,
-      transparent: true,
-      opacity: 0.3,
-    });
-    const baseLines = new THREE.LineSegments(baseGeom, baseMat);
-    baseLines.renderOrder = 4;
-    group.add(baseLines);
   }
 
   return group;

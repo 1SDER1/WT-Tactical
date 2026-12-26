@@ -13,7 +13,6 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -125,7 +124,6 @@ func (s *Server) buildHandler() http.Handler {
 
 	mux.HandleFunc("POST /api/import/url", s.handleImportURL)
 	mux.HandleFunc("POST /api/import/files", s.handleImportFiles)
-	mux.HandleFunc("POST /api/import/demo", s.handleImportDemo)
 	mux.HandleFunc("GET /api/local-replays", s.handleListLocalReplays)
 	mux.HandleFunc("POST /api/local-replays/upgrade", s.handleUpgradeLocalReplays)
 	mux.HandleFunc("POST /api/import/local", s.handleImportLocal)
@@ -134,20 +132,14 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/overlay", s.handleOverlay)
 
 	mux.HandleFunc("GET /api/maps", s.handleListMaps)
-	mux.HandleFunc("GET /api/maps/game-status", s.handleGetGameMapsStatus)
-	mux.HandleFunc("GET /api/maps/cdk-status", s.handleGetCDKStatus)
 	mux.HandleFunc("GET /api/maps/exporter-status", s.handleGetExporterStatus)
-	mux.HandleFunc("POST /api/maps/harvest", s.handleHarvestMap)
 	mux.HandleFunc("GET /api/maps/{level_id}/meta", s.handleGetMapMeta)
 	mux.HandleFunc("GET /api/maps/{level_id}/image", s.handleGetMapImage)
 	mux.HandleFunc("GET /api/maps/{level_id}/heightmap", s.handleGetMapHeightmap)
-	mux.HandleFunc("POST /api/maps/{level_id}/extract-hm2", s.handleExtractLevelHM2)
-	mux.HandleFunc("GET /api/maps/{level_id}/game-mesh", s.handleGetMapGameMesh)
 	mux.HandleFunc("GET /api/maps/{level_id}/scene3d/meta", s.handleGetLevelScene3DMeta)
 	mux.HandleFunc("GET /api/maps/{level_id}/scene3d/wtsc", s.handleGetLevelScene3DWTSC)
 	mux.HandleFunc("POST /api/maps/{level_id}/scene3d/build", s.handleBuildLevelScene3D)
 	mux.HandleFunc("GET /api/vehicles/{vehicle_id}/model.glb", s.handleGetVehicleModelGLB)
-	mux.HandleFunc("POST /api/maps/{level_id}/upload", s.handleUploadMap)
 
 	// Catch-all for unknown /api/ routes vs static SPA frontend
 	mux.HandleFunc("/", s.handleRootOrStatic)
@@ -425,40 +417,6 @@ func (s *Server) handleImportFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"battle": rec.ToMeta(),
-	})
-}
-
-type importDemoRequest struct {
-	PlayerName string `json:"player_name"`
-}
-
-func (s *Server) handleImportDemo(w http.ResponseWriter, r *http.Request) {
-	var req importDemoRequest
-	if r.Body != nil {
-		if err := decodeJSONBodyOptional(r, &req); err != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
-			return
-		}
-	}
-	playerName := strings.TrimSpace(req.PlayerName)
-	if playerName == "" {
-		playerName = "PlayerOne"
-	}
-
-	demos := parser.GenerateDemoBattles(playerName)
-	metas := make([]model.BattleMeta, 0, len(demos))
-	for _, rec := range demos {
-		if s.Maps != nil {
-			s.Maps.EnrichBattle(rec)
-		}
-		if err := s.Store.Save(rec); err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save demo battle: %v", err))
-			return
-		}
-		metas = append(metas, rec.ToMeta())
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"battles": metas,
 	})
 }
 
@@ -951,7 +909,7 @@ func (s *Server) handleUpgradeLocalReplays(w http.ResponseWriter, r *http.Reques
 	}
 
 	for _, meta := range all {
-		if meta.IsServerReplay || meta.Source == "demo" {
+		if meta.IsServerReplay {
 			continue
 		}
 		checked++
@@ -2390,21 +2348,6 @@ func (s *Server) handleGetMapHeightmap(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-func (s *Server) handleGetGameMapsStatus(w http.ResponseWriter, _ *http.Request) {
-	dir := gamemaps.DetectGameDir(s.effectiveGameDir())
-	count := gamemaps.CountLevels(dir)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"available":    dir != "" && count > 0,
-		"dir":          dir,
-		"levels_count": count,
-	})
-}
-
-func (s *Server) handleGetCDKStatus(w http.ResponseWriter, _ *http.Request) {
-	st := gamemaps.GetCDKStatus(s.effectiveGameDir())
-	writeJSON(w, http.StatusOK, st)
-}
-
 func (s *Server) handleGetExporterStatus(w http.ResponseWriter, _ *http.Request) {
 	st := gamemaps.GetExporterStatus(s.effectiveGameDir(), s.DataDir)
 	writeJSON(w, http.StatusOK, st)
@@ -2493,140 +2436,6 @@ func (s *Server) handleGetVehicleModelGLB(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
-}
-
-func (s *Server) handleExtractLevelHM2(w http.ResponseWriter, r *http.Request) {
-	levelID := r.PathValue("level_id")
-	st := gamemaps.GetCDKStatus(s.effectiveGameDir())
-	if !st.Ready {
-		writeError(w, http.StatusPreconditionFailed, st.Note)
-		return
-	}
-	outPath, err := gamemaps.ExtractHM2WithCDK(r.Context(), st.GameDir, st.OodleDLL, s.DataDir, levelID)
-	if err != nil {
-		if errors.Is(err, gamemaps.ErrInvalidLevel) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	raw, err := os.ReadFile(outPath)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
-}
-
-func (s *Server) handleGetMapGameMesh(w http.ResponseWriter, r *http.Request) {
-	levelID := r.PathValue("level_id")
-	dir := gamemaps.DetectGameDir(s.effectiveGameDir())
-	if dir == "" {
-		writeError(w, http.StatusNotFound, "war thunder game directory not found (set -game-dir or WT_GAME_DIR)")
-		return
-	}
-	mesh, err := gamemaps.ExtractLevelNavMesh(dir, levelID)
-	if err != nil {
-		if errors.Is(err, gamemaps.ErrInvalidLevel) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if errors.Is(err, gamemaps.ErrLevelNotFound) || errors.Is(err, gamemaps.ErrLnavNotFound) {
-			writeError(w, http.StatusNotFound, err.Error())
-			return
-		}
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	bin := mesh.EncodeBinary()
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "public, max-age=600")
-	w.Header().Set("X-WT-Game-Mesh-Tris", strconv.Itoa(mesh.TriCount))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(bin)
-}
-
-type harvestMapRequest struct {
-	LevelID string `json:"level_id"`
-	BaseURL string `json:"base_url,omitempty"`
-}
-
-func (s *Server) handleHarvestMap(w http.ResponseWriter, r *http.Request) {
-	var req harvestMapRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
-		return
-	}
-	if strings.TrimSpace(req.LevelID) == "" {
-		writeError(w, http.StatusBadRequest, "level_id is required")
-		return
-	}
-
-	meta, err := s.Maps.HarvestFromLocalWT(r.Context(), req.LevelID, req.BaseURL)
-	if err != nil {
-		if errors.Is(err, maps.ErrInvalidLevel) {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, meta)
-}
-
-func (s *Server) handleUploadMap(w http.ResponseWriter, r *http.Request) {
-	levelID := r.PathValue("level_id")
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("parse multipart form: %v", err))
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-
-	file, hdr, err := r.FormFile("image")
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("missing multipart field 'image': %v", err))
-		return
-	}
-	defer file.Close()
-
-	imgBytes, err := io.ReadAll(io.LimitReader(file, 32<<20))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("read image: %v", err))
-		return
-	}
-
-	var boundsPtr *model.MapBounds
-	minXStr := strings.TrimSpace(r.FormValue("map_min_x"))
-	minZStr := strings.TrimSpace(r.FormValue("map_min_z"))
-	maxXStr := strings.TrimSpace(r.FormValue("map_max_x"))
-	maxZStr := strings.TrimSpace(r.FormValue("map_max_z"))
-
-	if minXStr != "" || minZStr != "" || maxXStr != "" || maxZStr != "" {
-		minX, err1 := strconv.ParseFloat(minXStr, 64)
-		minZ, err2 := strconv.ParseFloat(minZStr, 64)
-		maxX, err3 := strconv.ParseFloat(maxXStr, 64)
-		maxZ, err4 := strconv.ParseFloat(maxZStr, 64)
-		if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
-			writeError(w, http.StatusBadRequest, "map_min_x, map_min_z, map_max_x, map_max_z must all be valid numbers")
-			return
-		}
-		boundsPtr = &model.MapBounds{
-			MapMin: [2]float64{minX, minZ},
-			MapMax: [2]float64{maxX, maxZ},
-		}
-	}
-
-	meta, err := s.Maps.SaveUpload(levelID, imgBytes, filepath.Ext(hdr.Filename), boundsPtr)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, meta)
 }
 
 func (s *Server) handleRootOrStatic(w http.ResponseWriter, r *http.Request) {

@@ -8,8 +8,69 @@ import (
 	"testing"
 
 	"wt-replay-analyzer/internal/model"
-	"wt-replay-analyzer/internal/parser"
 )
+
+func makeTestBattles(targetPlayer string) []*model.BattleRecord {
+	makePoland := func(sid string, startTime int64, variant string) *model.BattleRecord {
+		return &model.BattleRecord{
+			SessionID:      sid,
+			Source:         "server_cdn",
+			IsServerReplay: true,
+			LevelID:        "avg_poland",
+			MissionFile:    "gamedata/missions/cta/tanks/poland/" + variant + ".blk",
+			BattleType:     "realistic",
+			StartTime:      startTime,
+			DurationSec:    460,
+			Players: []model.PlayerSummary{
+				{
+					UID: "u_target", Name: targetPlayer, Team: 1,
+					Vehicles: []string{"ussr_t_80u", "ussr_bmp_2m"}, VehicleClass: "medium_tank", VehicleClasses: []string{"medium_tank", "light_tank"},
+				},
+				{
+					UID: "u_ally_air", Name: "GhostFlank", Team: 1,
+					Vehicles: []string{"ussr_ka_52"}, VehicleClass: "helicopter", VehicleClasses: []string{"helicopter"},
+				},
+				{
+					UID: "u_enemy_1", Name: "TigerAce88", Team: 2,
+					Vehicles: []string{"germ_leopard_2a7v"}, VehicleClass: "medium_tank", VehicleClasses: []string{"medium_tank"},
+				},
+			},
+			Tracks: map[string][]model.TrackPoint{
+				"u_target": {
+					{T: 0, X: 2739, Y: 12, Z: 2121, Alive: true, VehicleClass: "medium_tank"},
+					{T: 120, X: 2030, Y: 12, Z: 2272, Alive: true, VehicleClass: "medium_tank"},
+				},
+			},
+		}
+	}
+
+	return []*model.BattleRecord{
+		makePoland("0000test00000001", 1734300000, "poland_dom"),
+		makePoland("0000test00000002", 1734310800, "poland_dom"),
+		makePoland("0000test00000003", 1734321600, "poland_conq1"),
+		{
+			SessionID:      "0000test00000004",
+			Source:         "server_cdn",
+			IsServerReplay: true,
+			LevelID:        "avg_normandy",
+			MissionFile:    "gamedata/missions/cta/tanks/normandy/normandy_dom.blk",
+			BattleType:     "realistic",
+			StartTime:      1734332400,
+			DurationSec:    420,
+			Players: []model.PlayerSummary{
+				{
+					UID: "u_target", Name: targetPlayer, Team: 1,
+					Vehicles: []string{"ussr_t_80u"}, VehicleClass: "medium_tank", VehicleClasses: []string{"medium_tank"},
+				},
+			},
+			Tracks: map[string][]model.TrackPoint{
+				"u_target": {
+					{T: 0, X: 2902, Y: 12, Z: 3401, Alive: true, VehicleClass: "medium_tank"},
+				},
+			},
+		},
+	}
+}
 
 func TestStoreSaveGetListDelete(t *testing.T) {
 	dir := t.TempDir()
@@ -22,23 +83,23 @@ func TestStoreSaveGetListDelete(t *testing.T) {
 		t.Fatalf("expected empty list, got %d", len(got))
 	}
 
-	demos := parser.GenerateDemoBattles("AceCommander")
-	for _, b := range demos {
+	battles := makeTestBattles("AceCommander")
+	for _, b := range battles {
 		if err := st.Save(b); err != nil {
 			t.Fatalf("Save %s: %v", b.SessionID, err)
 		}
 	}
 
 	// Verify gzip file exists on disk
-	gzPath := filepath.Join(dir, "battles", demos[0].SessionID+".json.gz")
+	gzPath := filepath.Join(dir, "battles", battles[0].SessionID+".json.gz")
 	if info, err := os.Stat(gzPath); err != nil || info.Size() == 0 {
 		t.Fatalf("expected non-empty gzip file at %s, err=%v", gzPath, err)
 	}
 
 	// Verify List is sorted newest StartTime first
 	all := st.List(ListFilter{})
-	if len(all) != len(demos) {
-		t.Fatalf("expected %d battles, got %d", len(demos), len(all))
+	if len(all) != len(battles) {
+		t.Fatalf("expected %d battles, got %d", len(battles), len(all))
 	}
 	for i := 1; i < len(all); i++ {
 		if all[i-1].StartTime < all[i].StartTime {
@@ -77,7 +138,7 @@ func TestStoreSaveGetListDelete(t *testing.T) {
 		t.Fatalf("expected 4 persisted battles on reload, got %d", len(st2.List(ListFilter{})))
 	}
 
-	got, err := st2.Get("0000demo00000001")
+	got, err := st2.Get("0000test00000001")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
@@ -86,40 +147,17 @@ func TestStoreSaveGetListDelete(t *testing.T) {
 	}
 
 	// Delete and verify removal
-	if err := st2.Delete("0000demo00000001"); err != nil {
+	if err := st2.Delete("0000test00000001"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if _, err := st2.Get("0000demo00000001"); !errors.Is(err, ErrNotFound) {
+	if _, err := st2.Get("0000test00000001"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
-	if err := st2.Delete("0000demo00000001"); !errors.Is(err, ErrNotFound) {
+	if err := st2.Delete("0000test00000001"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on second delete, got %v", err)
 	}
 	if len(st2.List(ListFilter{})) != 3 {
 		t.Fatalf("expected 3 battles after delete, got %d", len(st2.List(ListFilter{})))
-	}
-}
-
-func TestStoreEnsureSeedDemoOnlyWhenEmpty(t *testing.T) {
-	dir := t.TempDir()
-	st, err := New(dir)
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-
-	if err := st.EnsureSeedDemo("FirstSeed"); err != nil {
-		t.Fatalf("EnsureSeedDemo: %v", err)
-	}
-	if len(st.List(ListFilter{})) != 4 {
-		t.Fatalf("expected 4 seeded battles, got %d", len(st.List(ListFilter{})))
-	}
-
-	// Second call with a different player name must NOT overwrite or add
-	if err := st.EnsureSeedDemo("SecondSeed"); err != nil {
-		t.Fatalf("second EnsureSeedDemo: %v", err)
-	}
-	if len(st.List(ListFilter{Player: "SecondSeed"})) != 0 {
-		t.Fatalf("EnsureSeedDemo should not re-seed when store is non-empty")
 	}
 }
 
@@ -165,14 +203,14 @@ func TestStoreDeleteManyDeleteAllAndMetaFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	demos := parser.GenerateDemoBattles("MetaAuthor")
-	demos[0].AuthorUID = "u_target"
-	demos[0].MissionVariant = "poland_dom"
-	demos[0].MissionLabel = "Превосходство (3 точки)"
-	demos[0].CapturePointsCount = 3
-	demos[0].BattleRating = 12.7
-	demos[0].AuthorBR = 12.0
-	for _, rec := range demos {
+	battles := makeTestBattles("MetaAuthor")
+	battles[0].AuthorUID = "u_target"
+	battles[0].MissionVariant = "poland_dom"
+	battles[0].MissionLabel = "Превосходство (3 точки)"
+	battles[0].CapturePointsCount = 3
+	battles[0].BattleRating = 12.7
+	battles[0].AuthorBR = 12.0
+	for _, rec := range battles {
 		if err := st.Save(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -181,7 +219,7 @@ func TestStoreDeleteManyDeleteAllAndMetaFields(t *testing.T) {
 	list := st.List(ListFilter{})
 	var meta0 model.BattleMeta
 	for _, m := range list {
-		if m.SessionID == demos[0].SessionID {
+		if m.SessionID == battles[0].SessionID {
 			meta0 = m
 		}
 	}
@@ -193,7 +231,7 @@ func TestStoreDeleteManyDeleteAllAndMetaFields(t *testing.T) {
 	}
 
 	// DeleteMany removes matching entries and skips unknown ones cleanly.
-	delN, err := st.DeleteMany([]string{demos[0].SessionID, demos[2].SessionID, "missing_id"})
+	delN, err := st.DeleteMany([]string{battles[0].SessionID, battles[2].SessionID, "missing_id"})
 	if err != nil || delN != 2 || len(st.List(ListFilter{})) != 2 {
 		t.Fatalf("DeleteMany got (%d, %v), remaining=%d", delN, err, len(st.List(ListFilter{})))
 	}

@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"wt-replay-analyzer/internal/model"
-	"wt-replay-analyzer/internal/parser"
 )
 
 var (
@@ -315,24 +314,6 @@ func (s *Store) removeBattleFilesLocked(sessionID string, deletedSet map[string]
 			deletedSet[sessionID] = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove battle file %s: %w", p, err)
-		}
-	}
-	return nil
-}
-
-// EnsureSeedDemo populates demo battles ONLY when the store index is completely empty.
-func (s *Store) EnsureSeedDemo(defaultPlayer string) error {
-	s.mu.RLock()
-	empty := len(s.index) == 0
-	s.mu.RUnlock()
-	if !empty {
-		return nil
-	}
-
-	demos := parser.GenerateDemoBattles(defaultPlayer)
-	for _, rec := range demos {
-		if err := s.Save(rec); err != nil {
-			return err
 		}
 	}
 	return nil

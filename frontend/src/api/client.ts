@@ -1,16 +1,12 @@
 import type {
   BattleMeta,
   BattleRecord,
-  CDKStatus,
   ExporterStatus,
-  GameMapMesh,
-  GameMapsStatus,
   GameScene3DData,
   GameScene3DInstance,
   GameScene3DMeta,
   GameScene3DModel,
   HealthResponse,
-  ImportDemoResponse,
   ImportFilesResponse,
   ImportLocalBatchRequest,
   ImportLocalBatchResponse,
@@ -107,15 +103,6 @@ export async function importFiles(files: File[]): Promise<ImportFilesResponse> {
   return parseJsonOrThrow<ImportFilesResponse>(res);
 }
 
-export async function importDemo(playerName: string): Promise<ImportDemoResponse> {
-  const res = await fetch('/api/import/demo', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ player_name: playerName }),
-  });
-  return parseJsonOrThrow<ImportDemoResponse>(res);
-}
-
 export async function listLocalReplays(dir: string): Promise<LocalReplaysResponse> {
   const q = new URLSearchParams();
   if (dir.trim()) q.set('dir', dir.trim());
@@ -185,23 +172,6 @@ export async function getMapHeightmap(
   const qs = cacheBust ? `?v=${cacheBust}` : '';
   const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/heightmap${qs}`, { signal });
   if (res.status === 404) return null;
-  return parseJsonOrThrow<MapHeightmapResponse>(res);
-}
-
-export async function getGameMapsStatus(signal?: AbortSignal): Promise<GameMapsStatus> {
-  const res = await fetch('/api/maps/game-status', { signal });
-  return parseJsonOrThrow<GameMapsStatus>(res);
-}
-
-export async function getCDKStatus(signal?: AbortSignal): Promise<CDKStatus> {
-  const res = await fetch('/api/maps/cdk-status', { signal });
-  return parseJsonOrThrow<CDKStatus>(res);
-}
-
-export async function extractLevelHM2(levelId: string): Promise<MapHeightmapResponse> {
-  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/extract-hm2`, {
-    method: 'POST',
-  });
   return parseJsonOrThrow<MapHeightmapResponse>(res);
 }
 
@@ -332,56 +302,6 @@ export function getVehicleModelGlbUrl(vehicleId: string): string {
   return `/api/vehicles/${encodeURIComponent(vehicleId.toLowerCase())}/model.glb`;
 }
 
-export async function getGameMapMesh(
-  levelId: string,
-  signal?: AbortSignal
-): Promise<GameMapMesh | null> {
-  const res = await fetch(`/api/maps/${encodeURIComponent(levelId)}/game-mesh`, { signal });
-  if (res.status === 404) return null;
-  if (!res.ok) {
-    throw new Error(`Ошибка загрузки 3D-карты из игры (HTTP ${res.status})`);
-  }
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength < 36) {
-    throw new Error('Повреждённый бинарный ответ WTGM');
-  }
-  const view = new DataView(buf);
-  const magic =
-    String.fromCharCode(view.getUint8(0)) +
-    String.fromCharCode(view.getUint8(1)) +
-    String.fromCharCode(view.getUint8(2)) +
-    String.fromCharCode(view.getUint8(3));
-  if (magic !== 'WTGM') {
-    throw new Error('Неверный формат 3D-карты (ожидался WTGM)');
-  }
-  const bmin: [number, number, number] = [
-    view.getFloat32(8, true),
-    view.getFloat32(12, true),
-    view.getFloat32(16, true),
-  ];
-  const bmax: [number, number, number] = [
-    view.getFloat32(20, true),
-    view.getFloat32(24, true),
-    view.getFloat32(28, true),
-  ];
-  const triCount = view.getUint32(32, true);
-  const posFloatCount = triCount * 9;
-  const posByteLen = posFloatCount * 4;
-  if (36 + posByteLen + triCount > buf.byteLength) {
-    throw new Error('Обрезанный буфер геометрии WTGM');
-  }
-  const positions = new Float32Array(buf, 36, posFloatCount);
-  const areas = new Uint8Array(buf, 36 + posByteLen, triCount);
-  return {
-    level_id: levelId.toLowerCase(),
-    bmin,
-    bmax,
-    triCount,
-    positions,
-    areas,
-  };
-}
-
 export function getMapImageUrl(
   levelId: string,
   kind: 'tankmap' | 'map' = 'tankmap',
@@ -391,35 +311,4 @@ export function getMapImageUrl(
   q.set('kind', kind);
   if (cacheBust) q.set('v', String(cacheBust));
   return `/api/maps/${encodeURIComponent(levelId)}/image?${q.toString()}`;
-}
-
-export async function harvestMap(levelId: string): Promise<MapMetaResponse> {
-  const res = await fetch('/api/maps/harvest', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ level_id: levelId }),
-  });
-  return parseJsonOrThrow<MapMetaResponse>(res);
-}
-
-export async function uploadMapImage(params: {
-  levelId: string;
-  image: File;
-  mapMinX?: string;
-  mapMinZ?: string;
-  mapMaxX?: string;
-  mapMaxZ?: string;
-}): Promise<MapMetaResponse> {
-  const form = new FormData();
-  form.append('image', params.image);
-  if (params.mapMinX?.trim()) form.append('map_min_x', params.mapMinX.trim());
-  if (params.mapMinZ?.trim()) form.append('map_min_z', params.mapMinZ.trim());
-  if (params.mapMaxX?.trim()) form.append('map_max_x', params.mapMaxX.trim());
-  if (params.mapMaxZ?.trim()) form.append('map_max_z', params.mapMaxZ.trim());
-
-  const res = await fetch(`/api/maps/${encodeURIComponent(params.levelId)}/upload`, {
-    method: 'POST',
-    body: form,
-  });
-  return parseJsonOrThrow<MapMetaResponse>(res);
 }

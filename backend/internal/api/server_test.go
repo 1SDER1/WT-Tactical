@@ -91,24 +91,161 @@ func TestHealthAndCORS(t *testing.T) {
 	}
 }
 
-func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
+func makeAPITestBattles(targetPlayer string) []*model.BattleRecord {
+	polandBounds := model.MapBounds{
+		MapMin:    [2]float64{0, 0},
+		MapMax:    [2]float64{4096, 4096},
+		GridSteps: [2]float64{410, 410},
+	}
+	domZones := []model.MapZone{
+		{ID: "A", Kind: "capture", X: 2030, Z: 2272, Radius: 36, Team: 0},
+		{ID: "B", Kind: "capture", X: 2046, Z: 1771, Radius: 36, Team: 0},
+		{ID: "C", Kind: "capture", X: 2225, Z: 1373, Radius: 36, Team: 0},
+		{ID: "T1-1", Kind: "spawn_t1", X: 2739, Z: 2121, Radius: 80, Team: 1},
+		{ID: "T1-2", Kind: "spawn_t1", X: 3254, Z: 1587, Radius: 80, Team: 1},
+		{ID: "T2-1", Kind: "spawn_t2", X: 1323, Z: 2082, Radius: 80, Team: 2},
+		{ID: "T2-2", Kind: "spawn_t2", X: 1142, Z: 1462, Radius: 80, Team: 2},
+	}
+	conqZones := []model.MapZone{
+		{ID: "A", Kind: "capture", X: 2030, Z: 2272, Radius: 42, Team: 0},
+		{ID: "T1-1", Kind: "spawn_t1", X: 2731, Z: 2120, Radius: 80, Team: 1},
+		{ID: "T2-1", Kind: "spawn_t2", X: 1329, Z: 2082, Radius: 80, Team: 2},
+	}
+
+	makePoland := func(sid string, targetTeam int, missionFile, missionMode string, startTime int64, zones []model.MapZone, targetPts []model.TrackPoint, allyPts []model.TrackPoint, enemyPts []model.TrackPoint) *model.BattleRecord {
+		enemyTeam := 2
+		if targetTeam == 2 {
+			enemyTeam = 1
+		}
+		return &model.BattleRecord{
+			SessionID:      sid,
+			Source:         "server_cdn",
+			IsServerReplay: true,
+			LevelID:        "avg_poland",
+			MissionFile:    missionFile,
+			MissionMode:    missionMode,
+			BattleType:     "realistic",
+			StartTime:      startTime,
+			DurationSec:    460,
+			Bounds:         polandBounds,
+			Zones:          zones,
+			ZoneStates: []model.ZoneStateChange{
+				{T: 0, ZoneID: "A", Team: 0, Progress: 0},
+				{T: 195, ZoneID: "A", Team: targetTeam, Progress: 100},
+			},
+			Players: []model.PlayerSummary{
+				{UID: "u_target", Name: targetPlayer, Team: targetTeam, VehicleClass: "medium_tank", Vehicles: []string{"ussr_t_80u"}},
+				{UID: "u_ally_1", Name: "Sokol_RU", Team: targetTeam, VehicleClass: "light_tank", Vehicles: []string{"ussr_bmp_2m"}},
+				{UID: "u_ally_2", Name: "PanzerV", Team: targetTeam, VehicleClass: "heavy_tank", Vehicles: []string{"ussr_is_4m"}},
+				{UID: "u_ally_3", Name: "Kestrel99", Team: targetTeam, VehicleClass: "spg", Vehicles: []string{"ussr_2s3m"}},
+				{UID: "u_ally_4", Name: "BorschtTank", Team: targetTeam, VehicleClass: "spaa", Vehicles: []string{"ussr_zprk_2s6"}},
+				{UID: "u_ally_5", Name: "GhostFlank", Team: targetTeam, VehicleClass: "helicopter", Vehicles: []string{"ussr_ka_52"}},
+				{UID: "u_enemy_1", Name: "TigerAce88", Team: enemyTeam, VehicleClass: "medium_tank", Vehicles: []string{"germ_leopard_2a7v"}},
+				{UID: "u_enemy_2", Name: "DesertFox", Team: enemyTeam, VehicleClass: "heavy_tank", Vehicles: []string{"germ_pzkpfw_vi_ausf_b_tiger_iih"}},
+				{UID: "u_enemy_3", Name: "IronViper", Team: enemyTeam, VehicleClass: "spg", Vehicles: []string{"germ_pzh_2000"}},
+				{UID: "u_enemy_4", Name: "RedBaron", Team: enemyTeam, VehicleClass: "fighter", Vehicles: []string{"us_f_16c_block_50"}},
+				{UID: "u_enemy_5", Name: "ShadowSniper", Team: enemyTeam, VehicleClass: "spaa", Vehicles: []string{"germ_flakpz_1a2_gepard"}},
+				{UID: "u_enemy_6", Name: "NordicWolf", Team: enemyTeam, VehicleClass: "light_tank", Vehicles: []string{"sw_cv_90120"}},
+			},
+			Tracks: map[string][]model.TrackPoint{
+				"u_target":  targetPts,
+				"u_ally_1":  allyPts,
+				"u_enemy_1": enemyPts,
+			},
+			Events: []model.BattleEvent{
+				{T: 195, Type: "capture", ActorUID: "u_target", ActorName: targetPlayer, X: 2030, Z: 2272, Text: "Captured A"},
+				{T: 255, Type: "kill", ActorUID: "u_target", ActorName: targetPlayer, TargetUID: "u_enemy_1", Target: "TigerAce88", X: 1890, Z: 2310, Weapon: "125mm_3bm46"},
+			},
+		}
+	}
+
+	b1 := makePoland(
+		"0000test00000001",
+		1,
+		"gamedata/missions/cta/tanks/poland/poland_dom.blk",
+		"dom",
+		1734300000,
+		domZones,
+		[]model.TrackPoint{
+			{T: 0, X: 2739, Y: 12, Z: 2121, Alive: true, VehicleClass: "medium_tank"},
+			{T: 195, X: 2030, Y: 12, Z: 2272, Alive: true, VehicleClass: "medium_tank"},
+			{T: 340, X: 1660, Y: 12, Z: 2260, Alive: true, VehicleClass: "medium_tank"},
+		},
+		[]model.TrackPoint{
+			{T: 0, X: 2720, Y: 12, Z: 2150, Alive: true, VehicleClass: "light_tank"},
+			{T: 230, X: 1980, Y: 12, Z: 2240, Alive: true, VehicleClass: "light_tank"},
+		},
+		[]model.TrackPoint{
+			{T: 0, X: 1330, Y: 12, Z: 2090, Alive: true, VehicleClass: "medium_tank"},
+			{T: 240, X: 1980, Y: 12, Z: 2260, Alive: true, VehicleClass: "medium_tank"},
+		},
+	)
+	b2 := makePoland(
+		"0000test00000002",
+		1,
+		"gamedata/missions/cta/tanks/poland/poland_dom.blk",
+		"dom",
+		1734310800,
+		domZones,
+		[]model.TrackPoint{
+			{T: 0, X: 3254, Y: 12, Z: 1587, Alive: true, VehicleClass: "medium_tank"},
+			{T: 210, X: 2046, Y: 12, Z: 1771, Alive: true, VehicleClass: "medium_tank"},
+		},
+		[]model.TrackPoint{
+			{T: 0, X: 2720, Y: 12, Z: 2150, Alive: true, VehicleClass: "light_tank"},
+		},
+		[]model.TrackPoint{
+			{T: 0, X: 1330, Y: 12, Z: 2090, Alive: true, VehicleClass: "medium_tank"},
+		},
+	)
+	b3 := makePoland(
+		"0000test00000003",
+		2,
+		"gamedata/missions/cta/tanks/poland/poland_conq1.blk",
+		"conq",
+		1734321600,
+		conqZones,
+		[]model.TrackPoint{
+			{T: 0, X: 1323, Y: 12, Z: 2082, Alive: true, VehicleClass: "medium_tank"},
+			{T: 220, X: 2030, Y: 12, Z: 2272, Alive: true, VehicleClass: "medium_tank"},
+		},
+		[]model.TrackPoint{
+			{T: 0, X: 1376, Y: 12, Z: 2150, Alive: true, VehicleClass: "light_tank"},
+		},
+		[]model.TrackPoint{
+			{T: 0, X: 2766, Y: 12, Z: 2090, Alive: true, VehicleClass: "medium_tank"},
+		},
+	)
+	b4 := &model.BattleRecord{
+		SessionID:      "0000test00000004",
+		Source:         "server_cdn",
+		IsServerReplay: true,
+		LevelID:        "avg_normandy",
+		MissionFile:    "gamedata/missions/cta/tanks/normandy/normandy_dom.blk",
+		MissionMode:    "dom",
+		BattleType:     "realistic",
+		StartTime:      1734332400,
+		DurationSec:    420,
+		Bounds:         polandBounds,
+		Players: []model.PlayerSummary{
+			{UID: "u_target", Name: targetPlayer, Team: 1, VehicleClass: "medium_tank", Vehicles: []string{"ussr_t_80u"}},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_target": {
+				{T: 0, X: 2902, Y: 12, Z: 3401, Alive: true, VehicleClass: "medium_tank"},
+			},
+		},
+	}
+	return []*model.BattleRecord{b1, b2, b3, b4}
+}
+
+func TestBattlesCRUDAndOverlay(t *testing.T) {
 	srv := newTestServer(t, "")
 
-	// POST /api/import/demo
-	req := httptest.NewRequest(http.MethodPost, "/api/import/demo", bytes.NewBufferString(`{"player_name":"CommanderX"}`))
-	rr := httptest.NewRecorder()
-	srv.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("import demo status=%d body=%s", rr.Code, rr.Body.String())
-	}
-	var demoResp struct {
-		Battles []model.BattleMeta `json:"battles"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &demoResp); err != nil {
-		t.Fatalf("unmarshal demo: %v", err)
-	}
-	if len(demoResp.Battles) != 4 {
-		t.Fatalf("expected 4 demo battles, got %d", len(demoResp.Battles))
+	for _, rec := range makeAPITestBattles("CommanderX") {
+		if err := srv.Store.Save(rec); err != nil {
+			t.Fatalf("save test battle %s: %v", rec.SessionID, err)
+		}
 	}
 
 	// GET /api/battles?level_id=avg_poland&player=commanderx
@@ -127,7 +264,7 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	}
 
 	// GET /api/battles/{session_id}
-	reqGet := httptest.NewRequest(http.MethodGet, "/api/battles/0000demo00000001", nil)
+	reqGet := httptest.NewRequest(http.MethodGet, "/api/battles/0000test00000001", nil)
 	rrGet := httptest.NewRecorder()
 	srv.ServeHTTP(rrGet, reqGet)
 	if rrGet.Code != http.StatusOK {
@@ -135,7 +272,7 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	}
 	var rec model.BattleRecord
 	_ = json.Unmarshal(rrGet.Body.Bytes(), &rec)
-	if rec.SessionID != "0000demo00000001" || len(rec.Players) != 12 {
+	if rec.SessionID != "0000test00000001" || len(rec.Players) != 12 {
 		t.Fatalf("unexpected battle record: id=%s players=%d", rec.SessionID, len(rec.Players))
 	}
 	if rec.Bounds.MapMin[0] != 0 || rec.Bounds.MapMax[0] != 4096 || len(rec.ZoneStates) == 0 {
@@ -149,7 +286,7 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	}
 	for _, want := range []string{"medium_tank", "light_tank", "heavy_tank", "spg", "spaa", "fighter", "helicopter"} {
 		if !seenClasses[want] {
-			t.Fatalf("expected demo player with vehicle_class=%q, saw=%v", want, seenClasses)
+			t.Fatalf("expected test player with vehicle_class=%q, saw=%v", want, seenClasses)
 		}
 	}
 
@@ -191,7 +328,7 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 		t.Fatalf("expected non-zero heatmap peaks: target=%d allies=%d enemies=%d", ov.Heatmap.MaxTarget, ov.Heatmap.MaxAllies, ov.Heatmap.MaxEnemies)
 	}
 
-	// Verify North/+Z orientation: battle 1/3 target routes traverse NW quadrant (X < 2048, Z > 2048 -> row < grid/2, col < grid/2)
+	// Verify North/+Z orientation: battle 1 target route traverses NW quadrant (X < 2048, Z > 2048 -> row < grid/2, col < grid/2)
 	nwSum := 0
 	for r := 0; r < 16; r++ {
 		for c := 0; c < 16; c++ {
@@ -213,7 +350,7 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 		t.Fatalf("expected 2 Team-1 battles, got %d", ov1.BattleCount)
 	}
 
-	// Demo battle 3 is poland_conq1, so requesting it explicitly returns 1 battle.
+	// Battle 3 is poland_conq1, so requesting it explicitly returns 1 battle.
 	reqOvConq := httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{"level_id":"avg_poland","player_name":"CommanderX","mission_variant":"poland_conq1","t_min":0,"t_max":500,"heatmap_grid":16}`))
 	rrOvConq := httptest.NewRecorder()
 	srv.ServeHTTP(rrOvConq, reqOvConq)
@@ -224,13 +361,13 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	}
 
 	// DELETE /api/battles/{session_id}
-	reqDel := httptest.NewRequest(http.MethodDelete, "/api/battles/0000demo00000004", nil)
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/battles/0000test00000004", nil)
 	rrDel := httptest.NewRecorder()
 	srv.ServeHTTP(rrDel, reqDel)
 	if rrDel.Code != http.StatusOK {
 		t.Fatalf("delete battle status=%d", rrDel.Code)
 	}
-	reqGet404 := httptest.NewRequest(http.MethodGet, "/api/battles/0000demo00000004", nil)
+	reqGet404 := httptest.NewRequest(http.MethodGet, "/api/battles/0000test00000004", nil)
 	rrGet404 := httptest.NewRecorder()
 	srv.ServeHTTP(rrGet404, reqGet404)
 	if rrGet404.Code != http.StatusNotFound {
@@ -339,71 +476,47 @@ func TestMapsEndpointsAndSPAFallback(t *testing.T) {
 
 	srv := newTestServer(t, staticDir)
 
-	// Image 404 before upload
+	// Image 404 when no map exists
 	rr404 := httptest.NewRecorder()
 	srv.ServeHTTP(rr404, httptest.NewRequest(http.MethodGet, "/api/maps/avg_poland/image", nil))
 	if rr404.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 before upload, got %d", rr404.Code)
+		t.Fatalf("expected 404 when map image missing, got %d", rr404.Code)
 	}
 
-	// Upload PNG + custom bounds
-	pngBytes := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D}
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	part, _ := mw.CreateFormFile("image", "poland.png")
-	_, _ = part.Write(pngBytes)
-	_ = mw.WriteField("map_min_x", "-2048")
-	_ = mw.WriteField("map_min_z", "-2048")
-	_ = mw.WriteField("map_max_x", "2048")
-	_ = mw.WriteField("map_max_z", "2048")
-	_ = mw.Close()
-
-	reqUp := httptest.NewRequest(http.MethodPost, "/api/maps/avg_poland/upload", &body)
-	reqUp.Header.Set("Content-Type", mw.FormDataContentType())
-	rrUp := httptest.NewRecorder()
-	srv.ServeHTTP(rrUp, reqUp)
-	if rrUp.Code != http.StatusOK {
-		t.Fatalf("upload map status=%d body=%s", rrUp.Code, rrUp.Body.String())
-	}
-
-	// GET /api/maps/{level_id}/image -> 200 image/png
-	rrImg := httptest.NewRecorder()
-	srv.ServeHTTP(rrImg, httptest.NewRequest(http.MethodGet, "/api/maps/avg_poland/image", nil))
-	if rrImg.Code != http.StatusOK || rrImg.Header().Get("Content-Type") != "image/png" {
-		t.Fatalf("expected 200 image/png, got %d %s", rrImg.Code, rrImg.Header().Get("Content-Type"))
-	}
-
-	// GET /api/maps -> lists avg_poland
+	// GET /api/maps -> 200 empty list before catalogs exist
 	rrMaps := httptest.NewRecorder()
 	srv.ServeHTTP(rrMaps, httptest.NewRequest(http.MethodGet, "/api/maps", nil))
+	if rrMaps.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /api/maps, got %d", rrMaps.Code)
+	}
 	var mapsResp struct {
 		Maps []maps.MapAssetMeta `json:"maps"`
 	}
-	_ = json.Unmarshal(rrMaps.Body.Bytes(), &mapsResp)
-	if len(mapsResp.Maps) != 1 || mapsResp.Maps[0].LevelID != "avg_poland" {
-		t.Fatalf("unexpected maps list: %+v", mapsResp.Maps)
+	if err := json.Unmarshal(rrMaps.Body.Bytes(), &mapsResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(mapsResp.Maps) != 0 {
+		t.Fatalf("expected empty maps list, got %+v", mapsResp.Maps)
 	}
 
-	// POST /api/maps/harvest against mock local WT server
-	wtMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/map_info.json":
-			_, _ = w.Write([]byte(`{"valid":true,"map_min":[-1024,-1024],"map_max":[1024,1024],"grid_steps":[175,175]}`))
-		case "/map.img":
-			_, _ = w.Write(pngBytes)
-		case "/map_obj.json":
-			_, _ = w.Write([]byte(`[{"type":"capture_zone","x":0.5,"y":0.5}]`))
-		default:
-			http.NotFound(w, r)
+	// Removed endpoints must return 404
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/import/demo"},
+		{http.MethodGet, "/api/maps/game-status"},
+		{http.MethodGet, "/api/maps/cdk-status"},
+		{http.MethodPost, "/api/maps/harvest"},
+		{http.MethodPost, "/api/maps/avg_poland/upload"},
+		{http.MethodPost, "/api/maps/avg_poland/extract-hm2"},
+		{http.MethodGet, "/api/maps/avg_poland/game-mesh"},
+	} {
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for removed route %s %s, got %d", tc.method, tc.path, rr.Code)
 		}
-	}))
-	defer wtMock.Close()
-
-	reqHarv := httptest.NewRequest(http.MethodPost, "/api/maps/harvest", bytes.NewBufferString(`{"level_id":"avg_berlin","base_url":"`+wtMock.URL+`"}`))
-	rrHarv := httptest.NewRecorder()
-	srv.ServeHTTP(rrHarv, reqHarv)
-	if rrHarv.Code != http.StatusOK {
-		t.Fatalf("harvest status=%d body=%s", rrHarv.Code, rrHarv.Body.String())
 	}
 
 	// Static file serving + SPA fallback + /api/404 isolation
@@ -1184,14 +1297,6 @@ func TestUpgradeLocalReplays(t *testing.T) {
 			BattleType:       "realistic",
 			TelemetryQuality: model.TelemetryQuality{ParserEngine: "native_v1"},
 		},
-		{
-			SessionID:        "0000demo00000001",
-			Source:           "demo",
-			IsServerReplay:   false,
-			LevelID:          "avg_poland",
-			BattleType:       "realistic",
-			TelemetryQuality: model.TelemetryQuality{ParserEngine: "demo"},
-		},
 	}
 	for _, rec := range seed {
 		if err := srv.Store.Save(rec); err != nil {
@@ -1242,14 +1347,10 @@ func TestUpgradeLocalReplays(t *testing.T) {
 		}
 	}
 
-	// Server and demo battles must remain untouched
+	// Server battle must remain untouched
 	srvRec, err := srv.Store.Get("0000000000006666")
 	if err != nil || srvRec.TelemetryQuality.ParserEngine != "native_v1" || !srvRec.IsServerReplay {
 		t.Fatalf("server battle should not be upgraded: err=%v rec=%+v", err, srvRec)
-	}
-	demoRec, err := srv.Store.Get("0000demo00000001")
-	if err != nil || demoRec.TelemetryQuality.ParserEngine != "demo" || demoRec.Source != "demo" {
-		t.Fatalf("demo battle should not be upgraded: err=%v rec=%+v", err, demoRec)
 	}
 }
 
@@ -1401,7 +1502,7 @@ func TestResolveGeographicSpawnSideAndStrictVariantSeparation(t *testing.T) {
 
 func TestDeleteBattlesBulkAndAll(t *testing.T) {
 	srv := newTestServer(t, "")
-	for _, rec := range parser.GenerateDemoBattles("BulkTester") {
+	for _, rec := range makeAPITestBattles("BulkTester") {
 		if err := srv.Store.Save(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -1409,7 +1510,7 @@ func TestDeleteBattlesBulkAndAll(t *testing.T) {
 
 	// 1. Delete subset via session_ids
 	rrSub := httptest.NewRecorder()
-	srv.ServeHTTP(rrSub, httptest.NewRequest(http.MethodDelete, "/api/battles", bytes.NewBufferString(`{"session_ids":["0000demo00000001","0000demo00000003","0000nonexistent1"]}`)))
+	srv.ServeHTTP(rrSub, httptest.NewRequest(http.MethodDelete, "/api/battles", bytes.NewBufferString(`{"session_ids":["0000test00000001","0000test00000003","0000nonexistent1"]}`)))
 	if rrSub.Code != http.StatusOK {
 		t.Fatalf("bulk delete status=%d body=%s", rrSub.Code, rrSub.Body.String())
 	}
@@ -1452,7 +1553,7 @@ func TestDeleteBattlesBulkAndAll(t *testing.T) {
 	}
 
 	// 4. Empty body also triggers DeleteAll
-	if err := srv.Store.Save(parser.GenerateDemoBattles("BulkTester")[0]); err != nil {
+	if err := srv.Store.Save(makeAPITestBattles("BulkTester")[0]); err != nil {
 		t.Fatal(err)
 	}
 	rrEmpty := httptest.NewRecorder()
@@ -1667,24 +1768,7 @@ func TestEffectiveGameDirAndStatusHandlers(t *testing.T) {
 		t.Fatalf("effectiveGameDir() = %q, want %q", got, wtDir)
 	}
 
-	// 2. GameMapsStatus, ExporterStatus, and CDKStatus use effectiveGameDir().
-	rrGame := httptest.NewRecorder()
-	srv.ServeHTTP(rrGame, httptest.NewRequest(http.MethodGet, "/api/maps/game-status", nil))
-	if rrGame.Code != http.StatusOK {
-		t.Fatalf("game-status code=%d body=%s", rrGame.Code, rrGame.Body.String())
-	}
-	var gameResp struct {
-		Available   bool   `json:"available"`
-		Dir         string `json:"dir"`
-		LevelsCount int    `json:"levels_count"`
-	}
-	if err := json.Unmarshal(rrGame.Body.Bytes(), &gameResp); err != nil {
-		t.Fatalf("unmarshal game-status: %v", err)
-	}
-	if !gameResp.Available || gameResp.Dir != wtDir || gameResp.LevelsCount != 1 {
-		t.Fatalf("unexpected game-status: %+v (want dir=%q)", gameResp, wtDir)
-	}
-
+	// 2. ExporterStatus uses effectiveGameDir().
 	rrExp := httptest.NewRecorder()
 	srv.ServeHTTP(rrExp, httptest.NewRequest(http.MethodGet, "/api/maps/exporter-status", nil))
 	if rrExp.Code != http.StatusOK {
@@ -1699,22 +1783,6 @@ func TestEffectiveGameDirAndStatusHandlers(t *testing.T) {
 	}
 	if expResp.GameDir != wtDir || expResp.LevelsCount != 1 {
 		t.Fatalf("unexpected exporter-status: %+v (want game_dir=%q)", expResp, wtDir)
-	}
-
-	rrCDK := httptest.NewRecorder()
-	srv.ServeHTTP(rrCDK, httptest.NewRequest(http.MethodGet, "/api/maps/cdk-status", nil))
-	if rrCDK.Code != http.StatusOK {
-		t.Fatalf("cdk-status code=%d body=%s", rrCDK.Code, rrCDK.Body.String())
-	}
-	var cdkResp struct {
-		GameDir     string `json:"game_dir"`
-		LevelsCount int    `json:"levels_count"`
-	}
-	if err := json.Unmarshal(rrCDK.Body.Bytes(), &cdkResp); err != nil {
-		t.Fatalf("unmarshal cdk-status: %v", err)
-	}
-	if cdkResp.GameDir != wtDir || cdkResp.LevelsCount != 1 {
-		t.Fatalf("unexpected cdk-status: %+v (want game_dir=%q)", cdkResp, wtDir)
 	}
 
 	// 3. Explicit GameDir takes priority over LocalReplaysDir.

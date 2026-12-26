@@ -98,22 +98,3 @@ func TestSessionMismatchRejected(t *testing.T) {
 		t.Fatal("expected error for mismatched SessionIDs, got nil")
 	}
 }
-
-func TestDemoBattlesContract(t *testing.T) {
-	battles := GenerateDemoBattles("AceCommander")
-	if len(battles) != 4 {
-		t.Fatalf("expected 4 demo battles, got %d", len(battles))
-	}
-	polandCount := 0
-	for _, b := range battles {
-		if b.LevelID == "avg_poland" {
-			polandCount++
-		}
-		if len(b.Tracks["u_target"]) < 20 {
-			t.Errorf("battle %s has too few target track points: %d", b.SessionID, len(b.Tracks["u_target"]))
-		}
-	}
-	if polandCount != 3 {
-		t.Errorf("expected 3 battles on avg_poland for multi-battle overlay, got %d", polandCount)
-	}
-}

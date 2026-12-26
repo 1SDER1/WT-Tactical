@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   importByUrl,
-  importDemo,
   importFiles,
   importLocalBatch,
   importLocalReplay,
@@ -31,7 +30,6 @@ const DEFAULT_LOCAL_DIR = '';
 export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [activeTab, setActiveTab] = useState<ImportTab>('url');
   const [urlInput, setUrlInput] = useState('');
-  const [demoPlayer, setDemoPlayer] = useState('PlayerOne');
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [dragActive, setDragActive] = useState(false);
 
@@ -48,7 +46,7 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [localTanksOnly, setLocalTanksOnly] = useState<boolean>(true);
   const [localOnlyNew, setLocalOnlyNew] = useState<boolean>(false);
 
-  const [busyAction, setBusyAction] = useState<'url' | 'files' | 'demo' | 'local' | 'batch' | null>(null);
+  const [busyAction, setBusyAction] = useState<'url' | 'files' | 'local' | 'batch' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -226,23 +224,6 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Ошибка массового импорта реплеев');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleDemoSubmit = async () => {
-    setError(null);
-    setBusyAction('demo');
-    try {
-      const res = await importDemo(demoPlayer.trim() || 'PlayerOne');
-      onImported(
-        res.battles,
-        `Созданы демо-бои (${res.battles.length} шт.) для «${demoPlayer.trim() || 'PlayerOne'}».`
-      );
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Не удалось создать демо-бои');
     } finally {
       setBusyAction(null);
     }
@@ -626,33 +607,6 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               </div>
             </div>
           )}
-
-          {/* Compact Demo Battles section at bottom */}
-          <div className="import-block import-block-demo">
-            <div className="import-block-title">Демо-бои для проверки аналитики</div>
-            <p className="import-block-desc">
-              Создаёт 4 тестовых боя (3 на <code>avg_poland</code> для наложения и тепловой карты +
-              1 на <code>avg_normandy</code>) с треками, конусами взгляда и событиями.
-            </p>
-            <div className="import-inline-row">
-              <input
-                type="text"
-                className="input"
-                placeholder="Ник целевого игрока (например, PlayerOne)"
-                value={demoPlayer}
-                onChange={(e) => setDemoPlayer(e.target.value)}
-                disabled={busyAction !== null}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={handleDemoSubmit}
-                disabled={busyAction !== null}
-              >
-                {busyAction === 'demo' ? 'Создание…' : 'Создать DEMO'}
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     </div>

@@ -7,7 +7,6 @@ import {
   getHealth,
   getMapImageUrl,
   getMapMeta,
-  harvestMap,
   importByUrl,
   listBattles,
   upgradeLocalReplays,
@@ -17,7 +16,6 @@ import { BattleSidebar } from './components/BattleSidebar';
 import { Header } from './components/Header';
 import { HelpDrawer } from './components/HelpDrawer';
 import { ImportModal } from './components/ImportModal';
-import { MapUploadModal } from './components/MapUploadModal';
 import { RightPanel } from './components/RightPanel';
 import { TimelineBar, TimelineBarHandle } from './components/TimelineBar';
 import {
@@ -175,14 +173,11 @@ export function App() {
 
   // Modals & map assets (tank + air scale)
   const [importOpen, setImportOpen] = useState(false);
-  const [mapUploadOpen, setMapUploadOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [harvestingMap, setHarvestingMap] = useState(false);
   const [downloadingServerId, setDownloadingServerId] = useState<string | null>(null);
   const [mapMeta, setMapMeta] = useState<MapMetaResponse | null>(null);
   const [tankMapImage, setTankMapImage] = useState<HTMLImageElement | null>(null);
   const [airMapImage, setAirMapImage] = useState<HTMLImageElement | null>(null);
-  const [mapImageBust, setMapImageBust] = useState(0);
 
   // Toast notification
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -428,9 +423,6 @@ export function App() {
   const activeMissionFile =
     mode === 'single' ? activeBattle?.mission_file || undefined : undefined;
 
-  const activeBounds =
-    mode === 'overlay' ? overlayData?.bounds ?? null : activeBattle?.bounds ?? null;
-
   // Load map metadata + BOTH tankmap (ground scale) and map (aviation scale) WebP images
   useEffect(() => {
     if (!activeLevelId) {
@@ -440,7 +432,7 @@ export function App() {
       return;
     }
     let cancelled = false;
-    const bust = mapImageBust || Date.now();
+    const bust = Date.now();
 
     getMapMeta(activeLevelId, activeMissionFile)
       .then((meta) => {
@@ -484,7 +476,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeLevelId, activeMissionFile, mapImageBust]);
+  }, [activeLevelId, activeMissionFile]);
 
   // Keep TimelineBar synced with canvas currentTime when returning from overlay -> single mode
   useEffect(() => {
@@ -531,7 +523,7 @@ export function App() {
         !e.metaKey
       ) {
         mapCanvasRef.current?.toggleRuler();
-      } else if (e.key === 'Escape' && !helpOpen && !importOpen && !mapUploadOpen) {
+      } else if (e.key === 'Escape' && !helpOpen && !importOpen) {
         mapCanvasRef.current?.clearRuler();
       } else if (e.key === '3' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         setViewMode((prev) => (prev === '2d' ? '3d' : '2d'));
@@ -542,7 +534,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, activeBattle, overlayData, isPlaying, helpOpen, importOpen, mapUploadOpen]);
+  }, [mode, activeBattle, overlayData, isPlaying, helpOpen, importOpen]);
 
   const handleToggleOverlayBattle = useCallback(
     (battle: BattleMeta) => {
@@ -743,25 +735,6 @@ export function App() {
     [refreshBattles, showToast]
   );
 
-  const handleHarvestMap = useCallback(async () => {
-    if (!activeLevelId) return;
-    setHarvestingMap(true);
-    try {
-      await harvestMap(activeLevelId);
-      setMapImageBust(Date.now());
-      showToast(`Миникарта ${activeLevelId} захвачена с localhost:8111.`, 'success');
-    } catch (err) {
-      showToast(
-        err instanceof Error
-          ? err.message
-          : 'Не удалось подключиться к War Thunder (localhost:8111)',
-        'error'
-      );
-    } finally {
-      setHarvestingMap(false);
-    }
-  }, [activeLevelId, showToast]);
-
   const handleFrameTime = useCallback((t: number) => {
     timelineRef.current?.setTime(t);
   }, []);
@@ -912,11 +885,7 @@ export function App() {
         mode={mode}
         onModeChange={handleModeChange}
         onOpenImport={() => setImportOpen(true)}
-        onHarvestMap={() => void handleHarvestMap()}
-        onOpenMapUpload={() => setMapUploadOpen(true)}
         onOpenHelp={() => setHelpOpen(true)}
-        activeLevelId={activeLevelId}
-        harvestingMap={harvestingMap}
       />
 
       {toast && (
@@ -1093,17 +1062,6 @@ export function App() {
           showToast(msg, 'success');
           const first = imported[0];
           void refreshBattles(first?.session_id);
-        }}
-      />
-
-      <MapUploadModal
-        open={mapUploadOpen}
-        levelId={activeLevelId}
-        currentBounds={activeBounds}
-        onClose={() => setMapUploadOpen(false)}
-        onUploaded={(meta) => {
-          setMapImageBust(Date.now());
-          showToast(`Миникарта ${meta.level_id} сохранена.`, 'success');
         }}
       />
 

@@ -254,10 +254,6 @@ export interface ImportFilesResponse {
   battle: BattleMeta;
 }
 
-export interface ImportDemoResponse {
-  battles: BattleMeta[];
-}
-
 export interface LocalReplayInfo {
   filename: string;
   path: string;
@@ -444,22 +440,6 @@ export interface MapHeightmapResponse {
   heights_u16_b64: string;
 }
 
-export interface GameMapsStatus {
-  available: boolean;
-  dir: string;
-  levels_count: number;
-}
-
-export interface CDKStatus {
-  game_dir: string;
-  levels_count: number;
-  cdk_dir: string;
-  oodle_dll: string;
-  ready: boolean;
-  download_url: string;
-  note?: string;
-}
-
 export interface ExporterStatus {
   available: boolean;
   game_dir: string;
@@ -504,15 +484,6 @@ export interface GameScene3DData {
   waterLevel: number | null;
   models: GameScene3DModel[];
   instances: GameScene3DInstance[];
-}
-
-export interface GameMapMesh {
-  level_id: string;
-  bmin: [number, number, number];
-  bmax: [number, number, number];
-  triCount: number;
-  positions: Float32Array;
-  areas: Uint8Array;
 }
 
 export interface MapMetaResponse {
