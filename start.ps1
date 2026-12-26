@@ -3,6 +3,7 @@
     [switch]$Rebuild,
     [switch]$NoBrowser,
     [switch]$SyncMaps,
+    [switch]$SkipExporter,
     [int]$Port = 8090
 )
 
@@ -15,7 +16,34 @@ $BackendDir = Join-Path $Root "backend"
 $DataDir = Join-Path $Root "data"
 $DistDir = Join-Path $FrontendDir "dist"
 $ServerExe = Join-Path $BackendDir "bin\wt-server.exe"
+$ExporterManifest = Join-Path $Root "tools\wt-scene-exporter\Cargo.toml"
+$ExporterExe = Join-Path $Root "tools\wt-scene-exporter\target\release\wt-scene-exporter.exe"
+$ExporterFallbackExe = Join-Path $DataDir "tools\wt-scene-exporter.exe"
 $Url = "http://localhost:$Port"
+
+function Ensure-SceneExporter {
+    if ($SkipExporter -or -not (Test-Path $ExporterManifest)) {
+        return
+    }
+    $hasExporter = (Test-Path $ExporterExe) -or (Test-Path $ExporterFallbackExe)
+    if ($hasExporter -and -not $Rebuild) {
+        return
+    }
+    if (-not (Test-CommandExists "cargo")) {
+        Write-Host "[!] Rust (cargo) не найден — пропуск сборки wt-scene-exporter." -ForegroundColor Yellow
+        Write-Host "    3D-режим будет работать с процедурными моделями и картами высот." -ForegroundColor DarkGray
+        Write-Host "    Для реальных 3D-карт и техники из игры установите Rust (https://rustup.rs) и перезапустите с -Rebuild," -ForegroundColor DarkGray
+        Write-Host "    либо положите готовый wt-scene-exporter.exe в data\tools\." -ForegroundColor DarkGray
+        return
+    }
+    Write-Host "[*] Сборка 3D-экспортёра (wt-scene-exporter, wt-unpack подтянется автоматически)..." -ForegroundColor Cyan
+    & cargo build --release --manifest-path $ExporterManifest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[!] Не удалось собрать wt-scene-exporter (код $LASTEXITCODE). Запуск продолжится без него." -ForegroundColor Yellow
+    } else {
+        Write-Host "[OK] wt-scene-exporter готов." -ForegroundColor Green
+    }
+}
 
 function Test-CommandExists([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
@@ -71,6 +99,8 @@ if (-not (Test-CommandExists "npm.cmd")) {
 if ($SyncMaps) {
     Invoke-SyncMaps
 }
+
+Ensure-SceneExporter
 
 if ($Dev) {
     if (-not (Test-Path (Join-Path $FrontendDir "node_modules"))) {
