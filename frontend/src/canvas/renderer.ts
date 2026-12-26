@@ -53,6 +53,7 @@ export interface HoverTarget {
   lines: string[];
   accentColor: string;
   jumpTime?: number;
+  playerUid?: string;
   worldX?: number;
   worldY?: number;
   worldZ?: number;

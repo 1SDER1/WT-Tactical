@@ -77,10 +77,26 @@ export interface TrackPoint {
   y: number;
   z: number;
   hull_yaw?: number | null;
+  hull_pitch?: number | null;
+  hull_roll?: number | null;
   look_yaw?: number | null;
   alive: boolean;
   v: number;
   vc?: VehicleClass | string;
+}
+
+export interface CameraPoint {
+  t: number;
+  ly: number;  // look yaw rad
+  lp: number;  // look pitch rad (+ = up)
+  gy?: number; // gun yaw rad
+  gp?: number; // gun pitch rad (+ = up)
+  hg?: boolean;
+  m?: number;  // 0=3rd, 1=gunner sight, 2=binoculars, 3=commander sight, 4=optic pod
+  z?: number;  // cot(hFOV/2)
+  ox?: number; // Dagor world offset X (+East)
+  oy?: number; // Dagor world offset Y (+Up)
+  oz?: number; // Dagor world offset Z (+North)
 }
 
 export interface BattleEvent {
@@ -172,6 +188,7 @@ export interface BattleRecord {
   zone_states?: ZoneStateChange[];
   players: PlayerSummary[];
   tracks: Record<string, TrackPoint[]>;
+  cameras?: Record<string, CameraPoint[]>;
   events: BattleEvent[];
   projectiles?: ProjectileTrack[];
   telemetry_quality: TelemetryQuality;
@@ -399,6 +416,91 @@ export interface OverlayResponse {
   heatmap: OverlayHeatmap;
 }
 
+export interface MapHeightmapResponse {
+  level_id: string;
+  source: string;
+  raw_source?: string;
+  detail?: boolean;
+  cols: number;
+  rows: number;
+  bounds: MapBounds;
+  min_height: number;
+  max_height: number;
+  water?: number[][][];
+  heights_u16_b64: string;
+}
+
+export interface GameMapsStatus {
+  available: boolean;
+  dir: string;
+  levels_count: number;
+}
+
+export interface CDKStatus {
+  game_dir: string;
+  levels_count: number;
+  cdk_dir: string;
+  oodle_dll: string;
+  ready: boolean;
+  download_url: string;
+  note?: string;
+}
+
+export interface ExporterStatus {
+  available: boolean;
+  game_dir: string;
+  exporter_bin: string;
+  levels_count: number;
+}
+
+export interface GameScene3DMeta {
+  level_id: string;
+  models_count: number;
+  instances_count: number;
+  unique_triangles: number;
+  drawn_triangles: number;
+  water_level?: number | null;
+  bounds: [number, number, number, number];
+}
+
+export interface GameScene3DModel {
+  name: string;
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Uint8Array;
+  indices: Uint32Array;
+}
+
+export interface GameScene3DInstance {
+  modelIdx: number;
+  tx: number;
+  ty: number;
+  tz: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  qw: number;
+  sx: number;
+  sy: number;
+  sz: number;
+}
+
+export interface GameScene3DData {
+  level_id: string;
+  waterLevel: number | null;
+  models: GameScene3DModel[];
+  instances: GameScene3DInstance[];
+}
+
+export interface GameMapMesh {
+  level_id: string;
+  bmin: [number, number, number];
+  bmax: [number, number, number];
+  triCount: number;
+  positions: Float32Array;
+  areas: Uint8Array;
+}
+
 export interface MapMetaResponse {
   level_id: string;
   bounds: MapBounds;
@@ -419,6 +521,8 @@ export const CURRENT_PARSER_ENGINE = 'wrpl_v3_fm2';
 
 export type AppMode = 'single' | 'overlay';
 export type ViewMode = '2d' | '3d';
+export type Quality3D = 'low' | 'medium' | 'high';
+export type Camera3DMode = 'orbit' | 'free' | 'third' | 'first' | 'player';
 export type TrailMode = 'full' | 'tail';
 export type HeatmapLayer =
   | 'enemies'

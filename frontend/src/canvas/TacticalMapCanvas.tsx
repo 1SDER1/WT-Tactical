@@ -1,10 +1,23 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import {
+  buildLevelScene3D,
+  getExporterStatus,
+  getLevelScene3DMeta,
+  getLevelScene3DWTSC,
+  getMapHeightmap,
+} from '../api/client';
 import type {
   AppMode,
   BattleRecord,
+  Camera3DMode,
+  ExporterStatus,
+  GameScene3DData,
+  GameScene3DMeta,
+  MapHeightmapResponse,
   MapMetaResponse,
   OverlayFilters,
   OverlayResponse,
+  Quality3D,
   RulerPoint,
   RulerState,
   SingleBattleFilters,
@@ -19,6 +32,7 @@ import {
   formatMapNameShort,
   formatMissionMode,
   formatTime,
+  formatVehicleName,
 } from '../utils/format';
 import {
   CameraState,
@@ -33,7 +47,7 @@ import {
   findHoverTarget,
   renderTacticalMap,
 } from './renderer';
-import { TacticalScene3D } from './scene3d';
+import { TacticalScene3D, type TerrainInfo } from './scene3d';
 
 export interface TacticalMapHandle {
   resetView: () => void;
@@ -97,6 +111,54 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     const scene3dRef = useRef<TacticalScene3D | null>(null);
 
     const [altScale, setAltScale] = useState<number>(1);
+    const [terrain3d, setTerrain3d] = useState<boolean>(true);
+    const [models3d, setModels3d] = useState<boolean>(true);
+    const [realScale, setRealScale] = useState<boolean>(() => {
+      try {
+        const saved = localStorage.getItem('wt_tactical_3d_real_scale');
+        return saved === null ? true : saved === '1';
+      } catch {
+        return true;
+      }
+    });
+    const [cameraMode, setCameraMode] = useState<Camera3DMode>('orbit');
+    const [followPlayerUid, setFollowPlayerUid] = useState<string>('');
+    const [useGameScene, setUseGameScene] = useState<boolean>(() => {
+      try {
+        const saved = localStorage.getItem('wt_tactical_3d_game_scene');
+        return saved === null ? true : saved === '1';
+      } catch {
+        return true;
+      }
+    });
+    const [useRealModels, setUseRealModels] = useState<boolean>(() => {
+      try {
+        const saved = localStorage.getItem('wt_tactical_3d_real_models');
+        return saved === null ? true : saved === '1';
+      } catch {
+        return true;
+      }
+    });
+    const [exporterStatus, setExporterStatus] = useState<ExporterStatus | null>(null);
+    const [sceneBuildBusy, setSceneBuildBusy] = useState<boolean>(false);
+    const [sceneMeta, setSceneMeta] = useState<GameScene3DMeta | null>(null);
+    const [sceneError, setSceneError] = useState<string | null>(null);
+    const [quality3d, setQuality3d] = useState<Quality3D>(() => {
+      try {
+        const saved = localStorage.getItem('wt_tactical_3d_quality');
+        if (saved === 'low' || saved === 'medium' || saved === 'high') return saved;
+      } catch {
+        // ignore storage errors
+      }
+      return 'high';
+    });
+    const [terrainInfo, setTerrainInfo] = useState<TerrainInfo>({
+      hasRelief: false,
+      reliefSpan: 0,
+      sampleCount: 0,
+      sourceKind: 'flat',
+      rawSource: '',
+    });
     const [webglError, setWebglError] = useState<string | null>(null);
     const [focusHint, setFocusHint] = useState<'tank' | 'air'>('tank');
     const [rulerActive, setRulerActive] = useState<boolean>(false);
@@ -109,6 +171,30 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     });
     const altScaleRef = useRef<number>(altScale);
     altScaleRef.current = altScale;
+    const terrain3dRef = useRef<boolean>(terrain3d);
+    terrain3dRef.current = terrain3d;
+    const models3dRef = useRef<boolean>(models3d);
+    models3dRef.current = models3d;
+    const realScaleRef = useRef<boolean>(realScale);
+    realScaleRef.current = realScale;
+    const cameraModeRef = useRef<Camera3DMode>(cameraMode);
+    cameraModeRef.current = cameraMode;
+    const followPlayerUidRef = useRef<string>(followPlayerUid);
+    followPlayerUidRef.current = followPlayerUid;
+    const keysPressedRef = useRef<Set<string>>(new Set());
+    const quality3dRef = useRef<Quality3D>(quality3d);
+    quality3dRef.current = quality3d;
+    const mapHeightmapRef = useRef<MapHeightmapResponse | null>(null);
+    const heightmapCacheRef = useRef<Map<string, MapHeightmapResponse | null>>(new Map());
+    const gameSceneRef = useRef<GameScene3DData | null>(null);
+    const gameSceneCacheRef = useRef<Map<string, GameScene3DData | null>>(new Map());
+    const useGameSceneRef = useRef<boolean>(useGameScene);
+    useGameSceneRef.current = useGameScene;
+    const useRealModelsRef = useRef<boolean>(useRealModels);
+    useRealModelsRef.current = useRealModels;
+    const exporterAvailableRef = useRef<boolean>(false);
+    exporterAvailableRef.current = Boolean(exporterStatus?.available);
+    const lastTerrainSigRef = useRef<string>('');
 
     // Mutable refs read inside rAF — zero React re-renders on hot path!
     const propsRef = useRef(props);
@@ -189,7 +275,11 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       const { tankBounds, airBounds } = getBoundsBundle();
 
       if (propsRef.current.viewMode === '3d') {
-        scene3dRef.current?.focusOnBounds(target === 'air' ? airBounds : tankBounds, 'iso');
+        if (cameraModeRef.current !== 'orbit') {
+          scene3dRef.current?.resetCamera(target === 'air' ? airBounds : tankBounds);
+        } else {
+          scene3dRef.current?.focusOnBounds(target === 'air' ? airBounds : tankBounds, 'iso');
+        }
       } else if (target === 'tank') {
         cameraRef.current = { zoom: 1, panX: 0, panY: 0 };
       } else {
@@ -370,15 +460,263 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       };
     }, [viewMode]);
 
-    // Sync altitude exaggeration scale to 3D scene
+    // Sync altitude exaggeration scale & 3D toggles to 3D scene
     useEffect(() => {
       altScaleRef.current = altScale;
       scene3dRef.current?.setAltScale(altScale);
       markDirty();
     }, [altScale]);
 
+    useEffect(() => {
+      terrain3dRef.current = terrain3d;
+      models3dRef.current = models3d;
+      realScaleRef.current = realScale;
+      quality3dRef.current = quality3d;
+      useGameSceneRef.current = useGameScene;
+      useRealModelsRef.current = useRealModels;
+      try {
+        localStorage.setItem('wt_tactical_3d_quality', quality3d);
+        localStorage.setItem('wt_tactical_3d_real_scale', realScale ? '1' : '0');
+        localStorage.setItem('wt_tactical_3d_game_scene', useGameScene ? '1' : '0');
+        localStorage.setItem('wt_tactical_3d_real_models', useRealModels ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      markDirty();
+    }, [terrain3d, models3d, realScale, quality3d, useGameScene, useRealModels]);
+
+    // Sync camera mode & followed player cleanly
+    useEffect(() => {
+      cameraModeRef.current = cameraMode;
+      scene3dRef.current?.setCameraMode(cameraMode);
+      markDirty();
+    }, [cameraMode]);
+
+    useEffect(() => {
+      if (mode !== 'single' || !battle) {
+        if (cameraMode === 'third' || cameraMode === 'first' || cameraMode === 'player') {
+          setCameraMode('orbit');
+        }
+        return;
+      }
+      const hasCurrent = followPlayerUid && (battle.tracks[followPlayerUid]?.length ?? 0) > 0;
+      if (!hasCurrent) {
+        const preferred =
+          (singleFilters.targetPlayerUid && (battle.tracks[singleFilters.targetPlayerUid]?.length ?? 0) > 0
+            ? singleFilters.targetPlayerUid
+            : battle.players.find((pl) => (battle.tracks[pl.uid]?.length ?? 0) > 0)?.uid) || '';
+        setFollowPlayerUid(preferred);
+      }
+    }, [mode, battle?.session_id, singleFilters.targetPlayerUid]);
+
+    useEffect(() => {
+      followPlayerUidRef.current = followPlayerUid;
+      markDirty();
+    }, [followPlayerUid]);
+
+    // Free-fly WASD + E/Q/C + Shift/Alt keyboard input (layout-independent via e.code!)
+    useEffect(() => {
+      if (viewMode !== '3d') {
+        keysPressedRef.current.clear();
+        return;
+      }
+      const isFlyKey = (code: string) =>
+        code === 'KeyW' ||
+        code === 'KeyS' ||
+        code === 'KeyA' ||
+        code === 'KeyD' ||
+        code === 'KeyE' ||
+        code === 'KeyQ' ||
+        code === 'KeyC' ||
+        code === 'ArrowUp' ||
+        code === 'ArrowDown' ||
+        code === 'ArrowLeft' ||
+        code === 'ArrowRight' ||
+        code === 'ShiftLeft' ||
+        code === 'ShiftRight' ||
+        code === 'AltLeft' ||
+        code === 'AltRight';
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (cameraModeRef.current !== 'free') return;
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        if (isFlyKey(e.code)) {
+          keysPressedRef.current.add(e.code);
+          if (e.code.startsWith('Arrow')) e.preventDefault();
+          markDirty();
+        }
+      };
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (keysPressedRef.current.delete(e.code)) {
+          markDirty();
+        }
+      };
+      const onBlur = () => {
+        keysPressedRef.current.clear();
+      };
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', onBlur);
+      return () => {
+        keysPressedRef.current.clear();
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onKeyUp);
+        window.removeEventListener('blur', onBlur);
+      };
+    }, [viewMode]);
+
     // Reset camera to tank battlefield and clear ruler points when map level or mode changes
     const activeLevelId = mode === 'overlay' ? overlay?.level_id : battle?.level_id;
+
+    // Load pre-baked real terrain heightmap (if synced via scripts/sync_heightmaps.py) when in 3D mode
+    useEffect(() => {
+      if (viewMode !== '3d' || !activeLevelId) {
+        return;
+      }
+      const key = activeLevelId.toLowerCase();
+      if (heightmapCacheRef.current.has(key)) {
+        mapHeightmapRef.current = heightmapCacheRef.current.get(key) ?? null;
+        markDirty();
+        return;
+      }
+      mapHeightmapRef.current = null;
+      markDirty();
+
+      const ac = new AbortController();
+      getMapHeightmap(key, ac.signal)
+        .then((hm) => {
+          if (ac.signal.aborted) return;
+          heightmapCacheRef.current.set(key, hm);
+          if ((propsRef.current.mode === 'overlay' ? propsRef.current.overlay?.level_id : propsRef.current.battle?.level_id)?.toLowerCase() === key) {
+            mapHeightmapRef.current = hm;
+            markDirty();
+          }
+        })
+        .catch(() => {
+          if (ac.signal.aborted) return;
+          // Do not poison cache on transient errors; telemetry heightfield remains active.
+        });
+      return () => ac.abort();
+    }, [viewMode, activeLevelId]);
+
+    // Check once when entering 3D mode whether wt-scene-exporter + War Thunder folder are available
+    useEffect(() => {
+      if (viewMode !== '3d' || exporterStatus !== null) return;
+      const ac = new AbortController();
+      getExporterStatus(ac.signal)
+        .then((st) => {
+          if (!ac.signal.aborted) setExporterStatus(st);
+        })
+        .catch(() => {
+          if (!ac.signal.aborted) {
+            setExporterStatus({
+              available: false,
+              game_dir: '',
+              exporter_bin: '',
+              levels_count: 0,
+            });
+          }
+        });
+      return () => ac.abort();
+    }, [viewMode, exporterStatus]);
+
+    // Auto-load cached full 3D game scene (buildings/trees/rocks) when "Карта (игра)" is enabled;
+    // build on demand automatically if exporter is ready.
+    useEffect(() => {
+      if (viewMode !== '3d' || !useGameScene || !activeLevelId || !exporterStatus?.available) {
+        gameSceneRef.current = null;
+        setSceneMeta(null);
+        setSceneBuildBusy(false);
+        setSceneError(null);
+        markDirty();
+        return;
+      }
+      const key = activeLevelId.toLowerCase();
+      if (gameSceneCacheRef.current.has(key)) {
+        const cached = gameSceneCacheRef.current.get(key) ?? null;
+        gameSceneRef.current = cached;
+        setSceneBuildBusy(false);
+        setSceneError(null);
+        if (cached) {
+          getLevelScene3DMeta(key)
+            .then((m) => setSceneMeta(m))
+            .catch(() => {});
+        } else {
+          setSceneMeta(null);
+        }
+        markDirty();
+        return;
+      }
+
+      gameSceneRef.current = null;
+      setSceneMeta(null);
+      setSceneError(null);
+      setSceneBuildBusy(true);
+      markDirty();
+
+      const ac = new AbortController();
+      (async () => {
+        try {
+          let meta = await getLevelScene3DMeta(key, ac.signal);
+          const wasBuiltNow = !meta;
+          if (!meta) {
+            meta = await buildLevelScene3D(key);
+          }
+          if (ac.signal.aborted) return;
+          const wtsc = await getLevelScene3DWTSC(key, ac.signal);
+          if (ac.signal.aborted) return;
+          gameSceneCacheRef.current.set(key, wtsc);
+
+          // Upgrade heightmap to the freshly exported game HM2 heightmap (exact vertical datum!)
+          const cachedHm = heightmapCacheRef.current.get(key);
+          if (wasBuiltNow || !cachedHm || cachedHm.raw_source !== 'hm2_game') {
+            try {
+              const freshHm = await getMapHeightmap(key, ac.signal, Date.now());
+              if (!ac.signal.aborted && freshHm) {
+                heightmapCacheRef.current.set(key, freshHm);
+                const curHm = (
+                  propsRef.current.mode === 'overlay'
+                    ? propsRef.current.overlay?.level_id
+                    : propsRef.current.battle?.level_id
+                )?.toLowerCase();
+                if (curHm === key) {
+                  mapHeightmapRef.current = freshHm;
+                }
+              }
+            } catch {
+              // Keep existing heightmap if refresh fails
+            }
+          }
+
+          const cur = (
+            propsRef.current.mode === 'overlay'
+              ? propsRef.current.overlay?.level_id
+              : propsRef.current.battle?.level_id
+          )?.toLowerCase();
+          if (cur === key) {
+            gameSceneRef.current = wtsc;
+            setSceneMeta(meta);
+            markDirty();
+          }
+        } catch (err) {
+          if (!ac.signal.aborted) {
+            setSceneError(err instanceof Error ? err.message : 'Не удалось экспортировать 3D-карту');
+          }
+        } finally {
+          if (!ac.signal.aborted) setSceneBuildBusy(false);
+        }
+      })();
+      return () => ac.abort();
+    }, [viewMode, useGameScene, activeLevelId, exporterStatus?.available]);
     useEffect(() => {
       rulerRef.current.p1 = null;
       rulerRef.current.p2 = null;
@@ -702,6 +1040,18 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
 
         if (dragButton === 0) {
           const hit = findHoverTarget(pos.x, pos.y, lastHitTargetsRef.current);
+          if (
+            hit &&
+            hit.kind === 'player' &&
+            hit.playerUid &&
+            (cameraModeRef.current === 'third' ||
+              cameraModeRef.current === 'first' ||
+              cameraModeRef.current === 'player')
+          ) {
+            setFollowPlayerUid(hit.playerUid);
+            markDirty();
+            return;
+          }
           if (hit && hit.jumpTime != null) {
             currentTimeRef.current = hit.jumpTime;
             propsRef.current.onFrameTime(hit.jumpTime);
@@ -785,6 +1135,26 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
           }
         }
 
+        if (p.viewMode === '3d' && cameraModeRef.current === 'free' && scene3dRef.current) {
+          const keys = keysPressedRef.current;
+          if (keys.size > 0) {
+            const forward =
+              (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
+              (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
+            const right =
+              (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
+              (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
+            const up =
+              (keys.has('KeyE') ? 1 : 0) -
+              (keys.has('KeyQ') || keys.has('KeyC') ? 1 : 0);
+            const boost = keys.has('ShiftLeft') || keys.has('ShiftRight');
+            const slow = keys.has('AltLeft') || keys.has('AltRight');
+            if (scene3dRef.current.stepFreeCamera(dtSec, { forward, right, up, boost, slow })) {
+              dirtyRef.current = true;
+            }
+          }
+        }
+
         if (dirtyRef.current) {
           if (p.viewMode === '3d' && scene3dRef.current) {
             const res = scene3dRef.current.render({
@@ -801,8 +1171,25 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
               cursorScreen: cursorRef.current,
               heatmapCache: heatmapCacheRef.current,
               ruler: rulerRef.current,
+              mapHeightmap: mapHeightmapRef.current,
+              gameScene3D: gameSceneRef.current,
+              useGameScene: useGameSceneRef.current,
+              useRealModels: useRealModelsRef.current && exporterAvailableRef.current,
+              realScale: realScaleRef.current,
+              cameraMode: cameraModeRef.current,
+              followPlayerUid: followPlayerUidRef.current || null,
+              onModelReady: markDirty,
+              terrain3d: terrain3dRef.current,
+              models3d: models3dRef.current,
+              quality3d: quality3dRef.current,
             });
             lastHitTargetsRef.current = res.hitTargets;
+            const info = scene3dRef.current.getTerrainInfo();
+            const sig = `${info.sourceKind}:${info.hasRelief ? 1 : 0}:${Math.round(info.reliefSpan)}:${info.rawSource}`;
+            if (sig !== lastTerrainSigRef.current) {
+              lastTerrainSigRef.current = sig;
+              setTerrainInfo(info);
+            }
           } else if (p.viewMode === '2d' && canvasRef.current) {
             const canvas = canvasRef.current;
             const ctx = canvas.getContext('2d');
@@ -994,45 +1381,106 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
           </button>
         </div>
 
-        {/* Bottom-right floating 3D camera & altitude dock */}
+        {/* Bottom-right floating 3D camera & layers dock (2 clean non-overlapping rows) */}
         {viewMode === '3d' && (
           <div className="map-3d-dock">
-            <div className="map-3d-toolbar">
-              <div className="map-scale-switch" role="group" aria-label="Ракурс 3D камеры">
-                <button
-                  type="button"
-                  className="map-scale-btn"
-                  onClick={() => {
-                    scene3dRef.current?.setPreset('top', getFocusBounds());
-                    markDirty();
-                  }}
-                  title="Вид сверху"
-                >
-                  Сверху
-                </button>
-                <button
-                  type="button"
-                  className="map-scale-btn"
-                  onClick={() => {
-                    scene3dRef.current?.setPreset('iso', getFocusBounds());
-                    markDirty();
-                  }}
-                  title="Изометрический 3D ракурс"
-                >
-                  3D
-                </button>
-                <button
-                  type="button"
-                  className="map-scale-btn"
-                  onClick={() => {
-                    scene3dRef.current?.setPreset('low', getFocusBounds());
-                    markDirty();
-                  }}
-                  title="Низкий ракурс у горизонта"
-                >
-                  Горизонт
-                </button>
+            {/* Row 1: Camera mode, followed player / presets, height scale */}
+            <div className="map-3d-row">
+              <div className="map-scale-switch" role="group" aria-label="Режим 3D камеры">
+                {(
+                  [
+                    ['orbit', 'Орбита', 'Тактическая орбитальная камера'],
+                    ['free', 'Свободная', 'Свободный полёт по карте (WASD + E/Q + Shift + мышь)'],
+                    ['third', '3-е лицо', 'Камера слежения позади выбранного игрока'],
+                    ['first', '1-е лицо', 'Вид от командира / кабины с реальными наклонами и переворотами'],
+                    ['player', 'Игрок', 'Как видел игрок в бою: реальный обзор, прицел наводчика, бинокль, зум и круг наводки пушки'],
+                  ] as [Camera3DMode, string, string][]
+                ).map(([cm, label, title]) => {
+                  const disabled =
+                    (cm === 'third' || cm === 'first' || cm === 'player') && (mode !== 'single' || !battle);
+                  return (
+                    <button
+                      key={cm}
+                      type="button"
+                      disabled={disabled}
+                      className={`map-scale-btn ${cameraMode === cm ? 'active' : ''}`}
+                      onClick={() => setCameraMode(cm)}
+                      title={disabled ? 'Доступно в режиме одиночного боя' : title}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
+              {(cameraMode === 'third' || cameraMode === 'first' || cameraMode === 'player') &&
+                mode === 'single' &&
+                battle && (
+                  <select
+                    className="map-3d-select"
+                    value={followPlayerUid}
+                    onChange={(e) => setFollowPlayerUid(e.target.value)}
+                    title="Игрок для камеры от 3-го / 1-го лица (также можно кликнуть по технике на карте)"
+                  >
+                    {battle.players
+                      .filter((pl) => (battle.tracks[pl.uid]?.length ?? 0) > 0)
+                      .sort((a, b) => {
+                        const at = a.uid === singleFilters.targetPlayerUid ? 0 : 1;
+                        const bt = b.uid === singleFilters.targetPlayerUid ? 0 : 1;
+                        if (at !== bt) return at - bt;
+                        if (a.team !== b.team) return a.team - b.team;
+                        return a.name.localeCompare(b.name);
+                      })
+                      .map((pl) => {
+                        const vLabel = pl.vehicles?.[0] ? formatVehicleName(pl.vehicles[0]) : '';
+                        const tag = pl.uid === singleFilters.targetPlayerUid ? '★ ' : pl.team === 1 ? '● ' : '◆ ';
+                        return (
+                          <option key={pl.uid} value={pl.uid}>
+                            {`${tag}${pl.name}${vLabel ? ` (${vLabel})` : ''}`}
+                          </option>
+                        );
+                      })}
+                  </select>
+                )}
+              {cameraMode === 'orbit' && (
+                <div className="map-scale-switch" role="group" aria-label="Ракурс 3D камеры">
+                  <button
+                    type="button"
+                    className="map-scale-btn"
+                    onClick={() => {
+                      setCameraMode('orbit');
+                      scene3dRef.current?.setPreset('top', getFocusBounds());
+                      markDirty();
+                    }}
+                    title="Вид сверху"
+                  >
+                    Сверху
+                  </button>
+                  <button
+                    type="button"
+                    className="map-scale-btn"
+                    onClick={() => {
+                      setCameraMode('orbit');
+                      scene3dRef.current?.setPreset('iso', getFocusBounds());
+                      markDirty();
+                    }}
+                    title="Изометрический 3D ракурс"
+                  >
+                    3D
+                  </button>
+                  <button
+                    type="button"
+                    className="map-scale-btn"
+                    onClick={() => {
+                      setCameraMode('orbit');
+                      scene3dRef.current?.setPreset('low', getFocusBounds());
+                      markDirty();
+                    }}
+                    title="Низкий ракурс у горизонта"
+                  >
+                    Горизонт
+                  </button>
+                </div>
+              )}
               <div className="map-scale-switch" role="group" aria-label="Масштаб высоты">
                 {[1, 2, 3].map((scale) => (
                   <button
@@ -1042,9 +1490,100 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
                     onClick={() => setAltScale(scale)}
                     title={`Масштаб высоты: ${scale}x`}
                   >
-                    {`H: ${scale}x`}
+                    {`H:${scale}x`}
                   </button>
                 ))}
+              </div>
+            </div>
+
+            {/* Row 2: Quality & 3D layers */}
+            <div className="map-3d-row">
+              <div className="map-scale-switch" role="group" aria-label="Качество 3D">
+                {(
+                  [
+                    ['low', 'Низк.', 'Упрощённая геометрия без теней (быстро)'],
+                    ['medium', 'Сред.', 'Сбалансированный рельеф, вода и 3D-техника'],
+                    ['high', 'Выс.', 'Тени, ACES, 160×160 рельеф, детализация техники и дым остовов'],
+                  ] as [Quality3D, string, string][]
+                ).map(([q, label, title]) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className={`map-scale-btn ${quality3d === q ? 'active' : ''}`}
+                    onClick={() => setQuality3d(q)}
+                    title={`Качество 3D: ${title}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="map-scale-switch" role="group" aria-label="3D слои">
+                <button
+                  type="button"
+                  className={`map-scale-btn ${terrain3d ? 'active' : ''}`}
+                  onClick={() => setTerrain3d((v) => !v)}
+                  title={
+                    terrainInfo.hasRelief
+                      ? terrainInfo.sourceKind === 'map'
+                        ? `3D-рельеф карты (${terrainInfo.rawSource || 'WT'}, ΔH ${Math.round(terrainInfo.reliefSpan)} м)`
+                        : `3D-рельеф из телеметрии боя (ΔH ${Math.round(terrainInfo.reliefSpan)} м)`
+                      : '3D-рельеф (для этой карты данные высот плоские)'
+                  }
+                >
+                  {terrain3d && terrainInfo.hasRelief
+                    ? `Рельеф ${Math.round(terrainInfo.reliefSpan)}м`
+                    : 'Рельеф'}
+                </button>
+                <button
+                  type="button"
+                  className={`map-scale-btn ${models3d ? 'active' : ''}`}
+                  onClick={() => setModels3d((v) => !v)}
+                  title="3D-модели техники и боеприпасов (выкл — плоские 2D-иконки)"
+                >
+                  Техника
+                </button>
+                <button
+                  type="button"
+                  className={`map-scale-btn ${realScale ? 'active' : ''}`}
+                  onClick={() => setRealScale((v) => !v)}
+                  title={
+                    realScale
+                      ? 'Масштаб техники 1:1 (настоящие размеры в метрах, не меняется при зуме)'
+                      : 'Авто-масштаб техники под высоту камеры (нажмите для 1:1)'
+                  }
+                >
+                  1:1
+                </button>
+                {exporterStatus?.available && (
+                  <>
+                    <button
+                      type="button"
+                      className={`map-scale-btn ${useGameScene ? 'active' : ''}`}
+                      onClick={() => setUseGameScene((v) => !v)}
+                      title={
+                        sceneError
+                          ? `Ошибка: ${sceneError}`
+                          : sceneMeta
+                            ? `Реальные здания, мосты, скалы и деревья из ${exporterStatus.game_dir}\\levels\\${sceneMeta.level_id}.bin (${sceneMeta.models_count} моделей, ${sceneMeta.instances_count.toLocaleString('ru-RU')} объектов)`
+                            : `Экспортировать реальные 3D-здания и деревья из ${exporterStatus.game_dir} (кэшируется один раз на карту)`
+                      }
+                    >
+                      {sceneBuildBusy
+                        ? 'Экспорт…'
+                        : sceneMeta && useGameScene
+                          ? `Карта (${Math.round(sceneMeta.instances_count / 1000)}k)`
+                          : 'Карта'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`map-scale-btn ${useRealModels ? 'active' : ''}`}
+                      onClick={() => setUseRealModels((v) => !v)}
+                      title={`Загружать настоящие 3D-модели техники (.glb с текстурами и башней) из ${exporterStatus.game_dir}`}
+                    >
+                      Модели
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>

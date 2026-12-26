@@ -43,7 +43,7 @@ func getECSHashMaps() (*packetecs2.ComponentHashMaps, error) {
 }
 
 // CurrentParserEngine identifies the active full-fidelity WRPL decoder version.
-const CurrentParserEngine = "wrpl_v3_fm2"
+const CurrentParserEngine = "wrpl_v3_fm4_cam"
 
 const wrplV2HeaderSize = 1234 // 0x4D2 exact size of wrpl.WRPLHeader
 
@@ -624,6 +624,10 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		yaw  float32
 	}
 	playerLooks := map[string][]lookSample{}
+	playerCameras := map[string][]model.CameraPoint{}
+	round2 := func(v float32) float32 {
+		return float32(math.Round(float64(v)*100.0) / 100.0)
+	}
 	for rawExtUID, camList := range camParser.ByExtUID {
 		own := resolveExtUIDOwner(rawExtUID)
 		if own == nil {
@@ -631,13 +635,50 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		}
 		for _, c := range camList {
 			tSec := float32(c.TimeMs) / 1000.0
-			playerLooks[own.playerUID] = append(playerLooks[own.playerUID], lookSample{tSec: tSec, yaw: c.LookYaw})
+			turretYaw := c.LookYaw
+			if c.HasGun {
+				turretYaw = c.GunYaw
+			}
+			playerLooks[own.playerUID] = append(playerLooks[own.playerUID], lookSample{tSec: tSec, yaw: turretYaw})
+			playerCameras[own.playerUID] = append(playerCameras[own.playerUID], model.CameraPoint{
+				T:         tSec,
+				LookYaw:   roundAngle3(c.LookYaw),
+				LookPitch: roundAngle3(c.LookPitch),
+				GunYaw:    roundAngle3(c.GunYaw),
+				GunPitch:  roundAngle3(c.GunPitch),
+				HasGun:    c.HasGun,
+				Mode:      c.Mode,
+				Zoom:      round2(c.Zoom),
+				OffX:      round2(c.OffX),
+				OffY:      round2(c.OffY),
+				OffZ:      round2(c.OffZ),
+			})
 		}
 	}
 	for uid := range playerLooks {
 		sort.Slice(playerLooks[uid], func(i, j int) bool {
 			return playerLooks[uid][i].tSec < playerLooks[uid][j].tSec
 		})
+	}
+	for uid, cams := range playerCameras {
+		sort.Slice(cams, func(i, j int) bool {
+			return cams[i].T < cams[j].T
+		})
+		dedup := cams[:0]
+		for _, cp := range cams {
+			if len(dedup) > 0 {
+				prev := dedup[len(dedup)-1]
+				if cp.T-prev.T < 0.04 && cp.Mode == prev.Mode && abs32(cp.Zoom-prev.Zoom) < 0.2 {
+					continue
+				}
+			}
+			dedup = append(dedup, cp)
+		}
+		if len(dedup) > 0 {
+			playerCameras[uid] = dedup
+		} else {
+			delete(playerCameras, uid)
+		}
 	}
 
 	playerAirReleases := map[string][]float32{}
@@ -757,10 +798,16 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 					break
 				}
 				tSec := float32(s.TimeMs) / 1000.0
-				var hullPtr *float32
+				var hullPtr, pitchPtr, rollPtr *float32
 				if s.HasHull && !math.IsNaN(float64(s.HullYaw)) {
-					hy := s.HullYaw
+					hy := roundAngle3(s.HullYaw)
 					hullPtr = &hy
+				}
+				if s.HasAttitude && !math.IsNaN(float64(s.HullPitch)) && !math.IsNaN(float64(s.HullRoll)) {
+					hp := roundAngle3(s.HullPitch)
+					hr := roundAngle3(s.HullRoll)
+					pitchPtr = &hp
+					rollPtr = &hr
 				}
 				pts = append(pts, model.TrackPoint{
 					T:            tSec,
@@ -768,6 +815,8 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 					Y:            s.Y,
 					Z:            s.Z,
 					HullYaw:      hullPtr,
+					HullPitch:    pitchPtr,
+					HullRoll:     rollPtr,
 					Alive:        true,
 					VehicleIdx:   vIdx,
 					VehicleClass: vc,
@@ -788,7 +837,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		// Deduplicate near-identical timestamps ONLY within the same life (same VehicleIdx)
 		dedup := pts[:0]
 		for _, pt := range pts {
-			if len(dedup) > 0 && dedup[len(dedup)-1].VehicleIdx == pt.VehicleIdx && pt.T-dedup[len(dedup)-1].T < 0.25 {
+			if len(dedup) > 0 && dedup[len(dedup)-1].VehicleIdx == pt.VehicleIdx && pt.T-dedup[len(dedup)-1].T < 0.09 {
 				continue
 			}
 			dedup = append(dedup, pt)
@@ -1102,6 +1151,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		ZoneStates:     zoneStates,
 		Players:        players,
 		Tracks:         tracks,
+		Cameras:        playerCameras,
 		Events:         events,
 		Projectiles:    projectiles,
 		TelemetryQuality: model.TelemetryQuality{
