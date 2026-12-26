@@ -220,6 +220,106 @@ func (s *Store) Delete(sessionID string) error {
 	return nil
 }
 
+// DeleteMany removes the given session IDs (.json.gz / .json files) and rewrites index.json once under lock.
+func (s *Store) DeleteMany(sessionIDs []string) (int, error) {
+	targets := make(map[string]bool, len(sessionIDs))
+	for _, raw := range sessionIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if err := validateSessionID(id); err != nil {
+			return 0, err
+		}
+		targets[id] = true
+	}
+	if len(targets) == 0 {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	deletedSet := make(map[string]bool, len(targets))
+	remaining := make([]model.BattleMeta, 0, len(s.index))
+	indexChanged := false
+	for _, m := range s.index {
+		if targets[m.SessionID] {
+			deletedSet[m.SessionID] = true
+			indexChanged = true
+			continue
+		}
+		remaining = append(remaining, m)
+	}
+
+	for id := range targets {
+		if err := s.removeBattleFilesLocked(id, deletedSet); err != nil {
+			return len(deletedSet), err
+		}
+	}
+
+	if indexChanged {
+		s.index = remaining
+		if err := writeJSONAtomic(s.indexPath, s.index); err != nil {
+			return len(deletedSet), fmt.Errorf("update index after bulk delete: %w", err)
+		}
+	}
+	return len(deletedSet), nil
+}
+
+// DeleteAll removes every stored battle (.json.gz / .json files) and rewrites index.json once under lock.
+func (s *Store) DeleteAll() (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	allIDs := make(map[string]bool, len(s.index))
+	for _, m := range s.index {
+		allIDs[m.SessionID] = true
+	}
+	if entries, err := os.ReadDir(s.battlesDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			switch {
+			case strings.HasSuffix(name, ".json.gz"):
+				allIDs[strings.TrimSuffix(name, ".json.gz")] = true
+			case strings.HasSuffix(name, ".json"):
+				allIDs[strings.TrimSuffix(name, ".json")] = true
+			}
+		}
+	}
+
+	deletedSet := make(map[string]bool, len(allIDs))
+	for id := range allIDs {
+		if err := s.removeBattleFilesLocked(id, deletedSet); err != nil {
+			return len(deletedSet), err
+		}
+	}
+
+	s.index = make([]model.BattleMeta, 0)
+	if err := writeJSONAtomic(s.indexPath, s.index); err != nil {
+		return len(deletedSet), fmt.Errorf("update index after delete all: %w", err)
+	}
+	return len(deletedSet), nil
+}
+
+func (s *Store) removeBattleFilesLocked(sessionID string, deletedSet map[string]bool) error {
+	for _, p := range []string{
+		s.battleFilePath(sessionID),
+		filepath.Join(s.battlesDir, sessionID+".json"),
+	} {
+		err := os.Remove(p)
+		if err == nil {
+			deletedSet[sessionID] = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove battle file %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
 // EnsureSeedDemo populates demo battles ONLY when the store index is completely empty.
 func (s *Store) EnsureSeedDemo(defaultPlayer string) error {
 	s.mu.RLock()

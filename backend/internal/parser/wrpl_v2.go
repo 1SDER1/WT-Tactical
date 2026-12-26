@@ -42,6 +42,9 @@ func getECSHashMaps() (*packetecs2.ComponentHashMaps, error) {
 	return ecsHashesMap, ecsHashesErr
 }
 
+// CurrentParserEngine identifies the active full-fidelity WRPL decoder version.
+const CurrentParserEngine = "wrpl_v3_fm2"
+
 const wrplV2HeaderSize = 1234 // 0x4D2 exact size of wrpl.WRPLHeader
 
 var zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
@@ -198,6 +201,17 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 	missionMode := inferMissionMode(missionStr, battleTypeStr)
 
 	// 1. Parse m_set & rez BLKs using wrpl.ParseBlk
+	var msetFallbackBR float64
+	var msetUseAltMap bool
+	if len(settingsBlob) > 0 {
+		if settingsMap, err := wrpl.ParseBlk(settingsBlob); err == nil {
+			msetFallbackBR = extractBRFromMSet(settingsMap)
+			msetUseAltMap = extractUseAltMapFromMSet(settingsMap)
+		} else {
+			notes = append(notes, fmt.Sprintf("m_set BLK parse warning: %v", err))
+		}
+	}
+
 	playersByUID := map[string]*model.PlayerSummary{}
 	var authorUID, authorName, battleResult string
 	hasRez := false
@@ -1064,13 +1078,18 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 		notes = append(notes, "Локальный клиентский повтор: враги вне зоны засвета не передаются сервером (античит-фильтрация).")
 	}
 
-	return &model.BattleRecord{
+	missionVariant := NormalizeMissionVariantWithMode(missionStr, levelID, missionMode)
+	missionLabel := FormatMissionVariantLabel(missionVariant, missionMode, 0, msetUseAltMap)
+
+	rec := &model.BattleRecord{
 		SessionID:      first.Header.SessionHEX(),
 		Source:         source,
 		IsServerReplay: isServer,
 		LevelID:        levelID,
 		MissionFile:    missionStr,
 		MissionMode:    missionMode,
+		MissionVariant: missionVariant,
+		MissionLabel:   missionLabel,
 		BattleType:     normalizeBattleType(first.Header.Difficulty, battleTypeStr),
 		Environment:    envStr,
 		Visibility:     visStr,
@@ -1092,12 +1111,17 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 			HasProjectiles: len(projectiles) > 0,
 			ChunksCount:    len(rawChunks),
 			MissingChunks:  missing,
-			ParserEngine:   "wrpl_v3_fm2",
+			ParserEngine:   CurrentParserEngine,
 			ParserNotes:    notes,
 			ReplayVersion:  uint32(first.Header.Version),
 			PacketCount:    packetCount,
 		},
-	}, nil
+	}
+	PopulateBattleBR(rec)
+	if rec.BattleRating == 0 && msetFallbackBR > 0 {
+		rec.BattleRating = msetFallbackBR
+	}
+	return rec, nil
 }
 
 type unitOwnership struct {

@@ -472,8 +472,8 @@ func parseGMVehiclePos(unitBytes []byte, val1 bool, uid uint16, timeMs uint32) (
 		if err := binary.Read(bs, binary.LittleEndian, &vals); err != nil {
 			return UnitSample{}, false
 		}
-		// Dagor euler_16 heading (radians, -pi..+pi)
-		hullYaw = float32(vals[0]) / 32767.0 * float32(math.Pi)
+		// Dagor euler_16 heading uses 0 = +X (East), clockwise; convert to world-meter 0 = +Z (North), +pi/2 = +X (East).
+		hullYaw = normalizeYawRad(float32(vals[0])/32767.0*float32(math.Pi) + float32(math.Pi/2))
 		hasHull = true
 	}
 
@@ -685,11 +685,13 @@ func (p *FMSyncParser) ParsePacket(pk *packet.Packet) {
 			return
 		}
 
-		// Unpack heading from packed_euler bits [28:19] + sign bit 31
-		headingMag := float32((packedEuler>>19)&0x3FF) * float32(math.Pi) / 1023.0
+		// Unpack heading from packed_euler bits [28:19] + sign bit 31.
+		// Dagor heading uses 0 = +X (East), clockwise; convert to world-meter 0 = +Z (North), +pi/2 = +X (East).
+		rawHeading := float32((packedEuler>>19)&0x3FF) * float32(math.Pi) / 1023.0
 		if (packedEuler & (1 << 31)) != 0 {
-			headingMag = -headingMag
+			rawHeading = -rawHeading
 		}
+		headingMag := normalizeYawRad(rawHeading + float32(math.Pi/2))
 
 		if isFiniteCoord(float64(pos[0]), float64(pos[1]), float64(pos[2])) {
 			list := p.Samples[uid]
@@ -1175,4 +1177,15 @@ func (p *ReflectionZoneParser) parsePlayerRefs(pid uint16, r *danet.BitReader) {
 			return idfieldserializer.ErrSkipField
 		}
 	})
+}
+
+func normalizeYawRad(rad float32) float32 {
+	a := float64(rad)
+	for a > math.Pi {
+		a -= 2 * math.Pi
+	}
+	for a < -math.Pi {
+		a += 2 * math.Pi
+	}
+	return float32(a)
 }

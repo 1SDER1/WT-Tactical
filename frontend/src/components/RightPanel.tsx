@@ -38,6 +38,52 @@ interface RightPanelProps {
   onOpenBattle: (sessionId: string) => void;
 }
 
+interface ShotSubfilterChipsProps {
+  showProjSamAtgm: boolean;
+  showProjBombs: boolean;
+  showProjMissiles: boolean;
+  showGunShots: boolean;
+  onToggle: (
+    key: 'showProjSamAtgm' | 'showProjBombs' | 'showProjMissiles' | 'showGunShots',
+    next: boolean
+  ) => void;
+}
+
+function ShotSubfilterChips({
+  showProjSamAtgm,
+  showProjBombs,
+  showProjMissiles,
+  showGunShots,
+  onToggle,
+}: ShotSubfilterChipsProps) {
+  const items: {
+    key: 'showProjSamAtgm' | 'showProjBombs' | 'showProjMissiles' | 'showGunShots';
+    label: string;
+    active: boolean;
+  }[] = [
+    { key: 'showProjSamAtgm', label: 'ЗУР / ПТУР', active: showProjSamAtgm },
+    { key: 'showProjBombs', label: 'Бомбы / УАБ', active: showProjBombs },
+    { key: 'showProjMissiles', label: 'Ракеты', active: showProjMissiles },
+    { key: 'showGunShots', label: 'Выстрелы', active: showGunShots },
+  ];
+
+  return (
+    <div className="subfilter-chips-row subfilter-chips-indented">
+      {items.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          className={`chip-btn ${item.active ? 'active' : ''}`}
+          aria-pressed={item.active}
+          onClick={() => onToggle(item.key, !item.active)}
+        >
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 interface TrailSecondsControlProps {
   inputId: string;
   trailSeconds: number;
@@ -124,26 +170,80 @@ export function RightPanel({
   onShowAllOverlayTracks,
   onOpenBattle,
 }: RightPanelProps) {
-  const { targetTeam, allies, enemies } = useMemo(() => {
+  const {
+    targetTeam,
+    targetPlayer,
+    squadMemberUids,
+    squadCount,
+    isRealSquad,
+    allies,
+    enemies,
+  } = useMemo(() => {
     if (!battle) {
-      return { targetTeam: 1, allies: [] as PlayerSummary[], enemies: [] as PlayerSummary[] };
+      return {
+        targetTeam: 1,
+        targetPlayer: undefined as PlayerSummary | undefined,
+        squadMemberUids: new Set<string>(),
+        squadCount: 0,
+        isRealSquad: false,
+        allies: [] as PlayerSummary[],
+        enemies: [] as PlayerSummary[],
+      };
     }
     const target =
       battle.players.find((p) => p.uid === singleFilters.targetPlayerUid) ?? battle.players[0];
     const tTeam = target?.team ?? 1;
+    const sqUids = new Set<string>();
+    let sqReal = false;
+    if (target && (target.squad_id ?? 0) > 0) {
+      for (const p of battle.players) {
+        if (p.team === target.team && p.squad_id === target.squad_id) {
+          sqUids.add(p.uid);
+        }
+      }
+      sqReal = (target.squad_id ?? 0) >= 4096;
+    }
     const al: PlayerSummary[] = [];
     const en: PlayerSummary[] = [];
     for (const p of battle.players) {
       if (p.team === tTeam) al.push(p);
       else en.push(p);
     }
-    return { targetTeam: tTeam, allies: al, enemies: en };
+    return {
+      targetTeam: tTeam,
+      targetPlayer: target,
+      squadMemberUids: sqUids,
+      squadCount: sqUids.size,
+      isRealSquad: sqReal,
+      allies: al,
+      enemies: en,
+    };
   }, [battle, singleFilters.targetPlayerUid]);
+
+  const targetUid = targetPlayer?.uid ?? '';
 
   const sortedEvents = useMemo(() => {
     if (!battle?.events) return [];
-    return [...battle.events].sort((a, b) => a.t - b.t);
-  }, [battle]);
+    const squadActive = Boolean(singleFilters.onlySquad && squadCount >= 2);
+    const focusActive = Boolean(singleFilters.onlyTarget || squadActive);
+    const isFocusUid = (uid?: string): boolean => {
+      if (!uid) return false;
+      if (uid === targetUid) return true;
+      if (squadActive) return squadMemberUids.has(uid);
+      return false;
+    };
+    const filtered = focusActive
+      ? battle.events.filter((ev) => isFocusUid(ev.actor_uid) || isFocusUid(ev.target_uid))
+      : battle.events;
+    return [...filtered].sort((a, b) => a.t - b.t);
+  }, [
+    battle,
+    singleFilters.onlyTarget,
+    singleFilters.onlySquad,
+    squadCount,
+    targetUid,
+    squadMemberUids,
+  ]);
 
   if (mode === 'overlay') {
     const tracks = overlay?.player_tracks ?? [];
@@ -215,8 +315,8 @@ export function RightPanel({
                 {(
                   [
                     [0, 'Все'],
-                    [1, 'К1'],
-                    [2, 'К2'],
+                    [1, overlay?.spawn_side_1_label || 'Спаун 1'],
+                    [2, overlay?.spawn_side_2_label || 'Спаун 2'],
                   ] as [0 | 1 | 2, string][]
                 ).map(([val, label]) => (
                   <button
@@ -231,46 +331,79 @@ export function RightPanel({
               </div>
             </div>
 
-            {((overlay?.available_mission_modes?.length ?? 0) > 0 ||
-              overlayFilters.missionMode !== '') && (
+            {(overlay?.available_mission_variants?.length ?? 0) > 0 ? (
               <div className="subfilter-block">
-                <div className="subfilter-label">Режим миссии</div>
+                <div className="subfilter-label">Вариант миссии (без смешивания)</div>
                 <div className="vehicle-chips">
-                  <button
-                    type="button"
-                    className={`chip-btn ${overlayFilters.missionMode === '' ? 'active' : ''}`}
-                    onClick={() => onChangeOverlayFilters({ missionMode: '' })}
-                  >
-                    Все
-                  </button>
-                  {(overlay?.available_mission_modes ?? []).map((m) => {
-                    const modeLabel =
-                      m === 'dom'
-                        ? 'Превосходство'
-                        : m === 'conq'
-                          ? 'Захват'
-                          : m === 'bttl'
-                            ? 'Сражение'
-                            : m === 'bto'
-                              ? 'Прорыв'
-                              : m.toUpperCase();
+                  {(overlay?.available_mission_variants ?? []).map((v) => {
+                    const active =
+                      (overlayFilters.missionVariant || overlay?.active_mission_variant) === v.key;
                     return (
                       <button
-                        key={m}
+                        key={v.key}
                         type="button"
-                        className={`chip-btn ${overlayFilters.missionMode === m ? 'active' : ''}`}
+                        className={`chip-btn ${active ? 'active' : ''}`}
                         onClick={() =>
                           onChangeOverlayFilters({
-                            missionMode: overlayFilters.missionMode === m ? '' : m,
+                            missionVariant: v.key,
+                            missionMode: v.mode || '',
                           })
                         }
                       >
-                        {modeLabel}
+                        {`${v.label} (${v.count})`}
                       </button>
                     );
                   })}
                 </div>
+                {(overlay?.available_mission_variants?.length ?? 0) > 1 && (
+                  <span className="field-hint">
+                    Наложение строится строго по одному варианту карты, чтобы зоны и спауны не
+                    смешивались.
+                  </span>
+                )}
               </div>
+            ) : (
+              ((overlay?.available_mission_modes?.length ?? 0) > 0 ||
+                overlayFilters.missionMode !== '') && (
+                <div className="subfilter-block">
+                  <div className="subfilter-label">Режим миссии</div>
+                  <div className="vehicle-chips">
+                    <button
+                      type="button"
+                      className={`chip-btn ${overlayFilters.missionMode === '' ? 'active' : ''}`}
+                      onClick={() => onChangeOverlayFilters({ missionMode: '' })}
+                    >
+                      Все
+                    </button>
+                    {(overlay?.available_mission_modes ?? []).map((m) => {
+                      const modeLabel =
+                        m === 'dom'
+                          ? 'Превосходство'
+                          : m === 'conq'
+                            ? 'Захват'
+                            : m === 'bttl'
+                              ? 'Сражение'
+                              : m === 'bto'
+                                ? 'Прорыв'
+                                : m.toUpperCase();
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          className={`chip-btn ${overlayFilters.missionMode === m ? 'active' : ''}`}
+                          onClick={() =>
+                            onChangeOverlayFilters({
+                              missionMode: overlayFilters.missionMode === m ? '' : m,
+                            })
+                          }
+                        >
+                          {modeLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )
             )}
 
             {((overlay?.available_vehicles?.length ?? 0) > 0 ||
@@ -398,7 +531,10 @@ export function RightPanel({
                           />
                           <span className="color-swatch" style={{ backgroundColor: color }} />
                           <span className="battle-idx-tag">#{idx + 1}</span>
-                          <span className="team-mini">К{tr.team}</span>
+                          <span className="team-mini">
+                            {tr.spawn_side_label ||
+                              (tr.spawn_side ? `С${tr.spawn_side}` : `К${tr.team}`)}
+                          </span>
                           {tr.result === 'win' && <span className="res-pill res-win">Победа</span>}
                           {tr.result === 'loss' && <span className="res-pill res-loss">Пораж.</span>}
                         </label>
@@ -512,6 +648,15 @@ export function RightPanel({
               />
               <span>Траектории выстрелов и сбросов</span>
             </label>
+            {overlayFilters.showShotLines && (
+              <ShotSubfilterChips
+                showProjSamAtgm={overlayFilters.showProjSamAtgm}
+                showProjBombs={overlayFilters.showProjBombs}
+                showProjMissiles={overlayFilters.showProjMissiles}
+                showGunShots={overlayFilters.showGunShots}
+                onToggle={(key, next) => onChangeOverlayFilters({ [key]: next })}
+              />
+            )}
             {overlayFilters.showEvents && (
               <label className="toggle-row">
                 <input
@@ -557,12 +702,17 @@ export function RightPanel({
                   ['enemies', 'Враги'],
                   ['allies', 'Союзники'],
                   ['target', 'Мой след'],
+                  ['kills', 'Мои килы'],
+                  ['deaths', 'Мои смерти'],
+                  ['killers', 'Откуда убили'],
                 ] as [HeatmapLayer, string][]
               ).map(([layer, label]) => (
                 <button
                   key={layer}
                   type="button"
-                  className={`seg-btn ${overlayFilters.heatmapLayer === layer ? 'active' : ''}`}
+                  className={`seg-btn ${layer === 'off' ? 'seg-btn-full' : ''} ${
+                    overlayFilters.heatmapLayer === layer ? 'active' : ''
+                  }`}
                   onClick={() => onChangeOverlayFilters({ heatmapLayer: layer })}
                 >
                   {label}
@@ -735,6 +885,8 @@ export function RightPanel({
   }
 
   // Single Battle Mode
+  const isolationActive = singleFilters.onlyTarget || (singleFilters.onlySquad && squadCount >= 2);
+
   return (
     <aside className="sidebar sidebar-right">
       <div className="sidebar-header">
@@ -769,30 +921,79 @@ export function RightPanel({
               <input
                 type="checkbox"
                 checked={singleFilters.onlyTarget}
-                onChange={(e) => onChangeSingleFilters({ onlyTarget: e.target.checked })}
+                onChange={(e) =>
+                  onChangeSingleFilters({
+                    onlyTarget: e.target.checked,
+                    onlySquad: e.target.checked ? false : singleFilters.onlySquad,
+                  })
+                }
               />
               <span>Только целевой игрок</span>
             </label>
-            <label className={`toggle-row ${singleFilters.onlyTarget ? 'disabled' : ''}`}>
+            <label className={`toggle-row ${squadCount < 2 ? 'disabled' : ''}`}>
+              <input
+                type="checkbox"
+                checked={singleFilters.onlySquad && squadCount >= 2}
+                disabled={squadCount < 2}
+                onChange={(e) =>
+                  onChangeSingleFilters({
+                    onlySquad: e.target.checked,
+                    onlyTarget: e.target.checked ? false : singleFilters.onlyTarget,
+                  })
+                }
+              />
+              <span className="dot dot-squad" />
+              <span>
+                Только отряд
+                {squadCount >= 2 ? (
+                  <em className="inline-note">
+                    {' '}({squadCount}{isRealSquad ? '' : ', авто'})
+                  </em>
+                ) : (
+                  <em className="inline-note"> (нет отряда)</em>
+                )}
+              </span>
+            </label>
+            <label className={`toggle-row ${isolationActive ? 'disabled' : ''}`}>
               <input
                 type="checkbox"
                 checked={singleFilters.showAllies}
-                disabled={singleFilters.onlyTarget}
+                disabled={isolationActive}
                 onChange={(e) => onChangeSingleFilters({ showAllies: e.target.checked })}
               />
               <span className="dot dot-ally" />
               <span>Союзники (К{targetTeam})</span>
             </label>
-            <label className={`toggle-row ${singleFilters.onlyTarget ? 'disabled' : ''}`}>
+            <label className={`toggle-row ${isolationActive ? 'disabled' : ''}`}>
               <input
                 type="checkbox"
                 checked={singleFilters.showEnemies}
-                disabled={singleFilters.onlyTarget}
+                disabled={isolationActive}
                 onChange={(e) => onChangeSingleFilters({ showEnemies: e.target.checked })}
               />
               <span className="dot dot-enemy" />
               <span>Враги (К{targetTeam === 1 ? 2 : 1})</span>
             </label>
+            <div className={`subfilter-chips-row ${isolationActive ? 'is-disabled' : ''}`}>
+              <button
+                type="button"
+                className={`chip-btn ${singleFilters.showGround ? 'active' : ''}`}
+                disabled={isolationActive}
+                aria-pressed={singleFilters.showGround}
+                onClick={() => onChangeSingleFilters({ showGround: !singleFilters.showGround })}
+              >
+                Наземка
+              </button>
+              <button
+                type="button"
+                className={`chip-btn ${singleFilters.showAir ? 'active' : ''}`}
+                disabled={isolationActive}
+                aria-pressed={singleFilters.showAir}
+                onClick={() => onChangeSingleFilters({ showAir: !singleFilters.showAir })}
+              >
+                Авиация
+              </button>
+            </div>
             <label className="toggle-row">
               <input
                 type="checkbox"
@@ -822,6 +1023,15 @@ export function RightPanel({
               />
               <span>Траектории выстрелов и сбросов</span>
             </label>
+            {singleFilters.showShotLines && (
+              <ShotSubfilterChips
+                showProjSamAtgm={singleFilters.showProjSamAtgm}
+                showProjBombs={singleFilters.showProjBombs}
+                showProjMissiles={singleFilters.showProjMissiles}
+                showGunShots={singleFilters.showGunShots}
+                onToggle={(key, next) => onChangeSingleFilters({ [key]: next })}
+              />
+            )}
             <label className="toggle-row">
               <input
                 type="checkbox"
@@ -920,13 +1130,17 @@ export function RightPanel({
             </div>
             <div className="checklist">
               {allies.map((p) => {
-                const isTarget = p.uid === singleFilters.targetPlayerUid;
+                const isTarget = p.uid === (targetPlayer?.uid ?? singleFilters.targetPlayerUid);
+                const isSquadmate = !isTarget && squadMemberUids.has(p.uid);
                 const checked = !singleFilters.hiddenPlayerUids[p.uid];
                 const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
+                const iconColor = isTarget ? '#f59e0b' : isSquadmate ? '#22c55e' : '#38bdf8';
                 return (
                   <label
                     key={p.uid}
-                    className={`player-row ${isTarget ? 'player-row-target' : ''}`}
+                    className={`player-row ${
+                      isTarget ? 'player-row-target' : isSquadmate ? 'player-row-squad' : ''
+                    }`}
                   >
                     <input
                       type="checkbox"
@@ -935,12 +1149,13 @@ export function RightPanel({
                     />
                     <VehicleClassIcon
                       vehicleClass={primaryClass}
-                      color={isTarget ? '#f59e0b' : '#38bdf8'}
+                      color={iconColor}
                       size={16}
                     />
                     <div className="player-info">
                       <div className="player-name-line">
                         <span className="player-name">{p.name}</span>
+                        {isSquadmate && <span className="squad-pill">Отряд</span>}
                         <span className="player-kd">
                           {p.kills}/{p.deaths}
                         </span>

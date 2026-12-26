@@ -20,6 +20,8 @@ frontend/.vite/
 .env
 .env.*
 *.log
+__pycache__/
+*.pyc
 
 # OS / Editor
 .DS_Store

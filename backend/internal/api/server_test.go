@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -13,6 +14,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/maxsupermanhd/wrpl-inspector/v3/wrpl"
 
 	"wt-replay-analyzer/internal/collector"
 	"wt-replay-analyzer/internal/maps"
@@ -32,7 +35,9 @@ func newTestServer(t *testing.T, staticDir string) *Server {
 	if err != nil {
 		t.Fatalf("maps.New: %v", err)
 	}
-	return NewServer(st, mgr, dataDir, staticDir)
+	srv := NewServer(st, mgr, dataDir, staticDir)
+	srv.LocalReplaysDir = filepath.Join(dataDir, "raw")
+	return srv
 }
 
 func makeSyntheticWRPL(sessionID uint64, level string, part uint8, serverFlag bool) []byte {
@@ -81,7 +86,7 @@ func TestHealthAndCORS(t *testing.T) {
 	if err := json.Unmarshal(rr2.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("unmarshal health: %v", err)
 	}
-	if resp["status"] != "ok" || resp["version"] != "0.1.0" {
+	if resp["status"] != "ok" || resp["version"] != "0.1.0" || resp["parser_engine"] != parser.CurrentParserEngine {
 		t.Fatalf("unexpected health response: %+v", resp)
 	}
 }
@@ -167,11 +172,14 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	if err := json.Unmarshal(rrOv.Body.Bytes(), &ov); err != nil {
 		t.Fatalf("unmarshal overlay: %v", err)
 	}
-	if ov.BattleCount != 3 {
-		t.Fatalf("expected 3 poland battles in overlay, got %d", ov.BattleCount)
+	if ov.BattleCount != 2 {
+		t.Fatalf("expected 2 poland_dom battles in overlay (strict variant separation), got %d", ov.BattleCount)
 	}
-	if len(ov.PlayerTracks) != 3 {
-		t.Fatalf("expected 3 target player tracks, got %d", len(ov.PlayerTracks))
+	if ov.ActiveMissionVariant != "poland_dom" || len(ov.AvailableMissionVariants) != 2 {
+		t.Fatalf("unexpected variant selection: active=%q avail=%+v", ov.ActiveMissionVariant, ov.AvailableMissionVariants)
+	}
+	if len(ov.PlayerTracks) != 2 {
+		t.Fatalf("expected 2 target player tracks, got %d", len(ov.PlayerTracks))
 	}
 	if len(ov.Events) == 0 {
 		t.Fatalf("expected overlay events")
@@ -203,6 +211,16 @@ func TestDemoBattlesCRUDAndOverlay(t *testing.T) {
 	_ = json.Unmarshal(rrOv1.Body.Bytes(), &ov1)
 	if ov1.BattleCount != 2 {
 		t.Fatalf("expected 2 Team-1 battles, got %d", ov1.BattleCount)
+	}
+
+	// Demo battle 3 is poland_conq1, so requesting it explicitly returns 1 battle.
+	reqOvConq := httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{"level_id":"avg_poland","player_name":"CommanderX","mission_variant":"poland_conq1","t_min":0,"t_max":500,"heatmap_grid":16}`))
+	rrOvConq := httptest.NewRecorder()
+	srv.ServeHTTP(rrOvConq, reqOvConq)
+	var ovConq OverlayResponse
+	_ = json.Unmarshal(rrOvConq.Body.Bytes(), &ovConq)
+	if ovConq.BattleCount != 1 || ovConq.ActiveMissionVariant != "poland_conq1" {
+		t.Fatalf("expected 1 poland_conq1 battle, got count=%d active=%q", ovConq.BattleCount, ovConq.ActiveMissionVariant)
 	}
 
 	// DELETE /api/battles/{session_id}
@@ -932,5 +950,697 @@ func TestOverlayMissionModeVehicleFiltersAndProjectiles(t *testing.T) {
 	proj := ov2.Projectiles[0]
 	if proj.ID != "p_1_0005f1" || !proj.IsTargetOwner || proj.OwnerName != "RealPilot" || len(proj.Points) != 2 {
 		t.Fatalf("unexpected OverlayProjectileTrack: %+v", proj)
+	}
+}
+
+func makeSyntheticWRPLV2(t *testing.T, sessionID uint64, level string) []byte {
+	t.Helper()
+	var hdr wrpl.WRPLHeader
+	copy(hdr.Magic[:], []byte{0xe5, 0xac, 0x00, 0x10})
+	hdr.Version = 2400010
+	copy(hdr.Raw_Level[:], level)
+	copy(hdr.Raw_LevelSettings[:], "gamedata/missions/cta/tanks/poland/poland_dom.blk")
+	copy(hdr.Raw_BattleType[:], "domination")
+	hdr.Difficulty = 1
+	hdr.SessionID = sessionID
+	hdr.StartTime = 1734400000
+	hdr.TimeLimit = 900
+
+	var hdrBuf bytes.Buffer
+	if err := binary.Write(&hdrBuf, binary.LittleEndian, &hdr); err != nil {
+		t.Fatalf("encode WRPL v2 header: %v", err)
+	}
+	// Real WT .wrpl headers pad WRPLHeader (1226 bytes) to 1234 bytes (0x4D2) before m_set/payload.
+	if pad := 1234 - hdrBuf.Len(); pad > 0 {
+		hdrBuf.Write(make([]byte, pad))
+	}
+	var zb bytes.Buffer
+	zw := zlib.NewWriter(&zb)
+	_, _ = zw.Write([]byte{})
+	_ = zw.Close()
+	return append(hdrBuf.Bytes(), zb.Bytes()...)
+}
+
+func sumInts(vals []int) int {
+	total := 0
+	for _, v := range vals {
+		total += v
+	}
+	return total
+}
+
+func TestOverlayCombatHeatmaps(t *testing.T) {
+	srv := newTestServer(t, "")
+
+	rec := &model.BattleRecord{
+		SessionID:   "0000heat00000001",
+		Source:      "server_cdn",
+		LevelID:     "avg_poland",
+		BattleType:  "realistic",
+		StartTime:   1734400000,
+		DurationSec: 500,
+		Bounds: model.MapBounds{
+			MapMin: [2]float64{0, 0},
+			MapMax: [2]float64{4096, 4096},
+		},
+		Players: []model.PlayerSummary{
+			{UID: "u1", Name: "Hero", Team: 1},
+			{UID: "u2", Name: "EnemyA", Team: 2},
+			{UID: "u3", Name: "AllyB", Team: 1},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u1": {{T: 10, X: 500, Z: 3500, Alive: true}},
+		},
+		Events: []model.BattleEvent{
+			// Target kill 1 at (500, 3500) -> u=500/4096 (col 1), v=596/4096 (row 2)
+			{T: 50, Type: "kill", ActorUID: "u1", ActorName: "Hero", TargetUID: "u2", Target: "EnemyA", X: 500, Z: 3500, ActorX: 1000, ActorZ: 2000, HasActorPos: true},
+			// Target kill 2 in same cell (510, 3490) -> col 1, row 2
+			{T: 60, Type: "kill", ActorUID: "u1", ActorName: "Hero", TargetUID: "u2", Target: "EnemyA", X: 510, Z: 3490},
+			// Target death at (1200, 2500) -> col 4, row 6; killer at (3000, 1000) -> col 11, row 12
+			{T: 70, Type: "kill", ActorUID: "u2", ActorName: "EnemyA", TargetUID: "u1", Target: "Hero", X: 1200, Z: 2500, ActorX: 3000, ActorZ: 1000, HasActorPos: true},
+			// Target death event in same cell (1205, 2505) -> col 4, row 6
+			{T: 80, Type: "death", TargetUID: "u1", Target: "Hero", X: 1205, Z: 2505},
+			// Unrelated ally kill at (2200, 2200) -> col 8, row 7; actor at (2100, 2100) -> col 8, row 7
+			{T: 90, Type: "kill", ActorUID: "u3", ActorName: "AllyB", TargetUID: "u2", Target: "EnemyA", X: 2200, Z: 2200, ActorX: 2100, ActorZ: 2100, HasActorPos: true},
+			// Zero coordinates -> must be ignored
+			{T: 100, Type: "kill", ActorUID: "u2", ActorName: "EnemyA", TargetUID: "u1", Target: "Hero", X: 0, Z: 0, ActorX: 0, ActorZ: 0, HasActorPos: true},
+			// Out-of-bounds and edge (u >= 1) -> must be ignored
+			{T: 110, Type: "kill", ActorUID: "u2", ActorName: "EnemyA", TargetUID: "u1", Target: "Hero", X: 4096, Z: 2000, ActorX: -100, ActorZ: 2000, HasActorPos: true},
+			// Outside [t_min, t_max] window -> must be ignored
+			{T: 400, Type: "kill", ActorUID: "u1", ActorName: "Hero", TargetUID: "u2", Target: "EnemyA", X: 2000, Z: 2000},
+		},
+	}
+	if err := srv.Store.Save(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Target-filtered combat heatmaps
+	rr1 := httptest.NewRecorder()
+	srv.ServeHTTP(rr1, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
+		"level_id": "avg_poland",
+		"player_name": "Hero",
+		"t_min": 0,
+		"t_max": 200,
+		"heatmap_grid": 16
+	}`)))
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("overlay status=%d body=%s", rr1.Code, rr1.Body.String())
+	}
+	var ov1 OverlayResponse
+	if err := json.Unmarshal(rr1.Body.Bytes(), &ov1); err != nil {
+		t.Fatal(err)
+	}
+	hm1 := ov1.Heatmap
+	if len(hm1.Kills) != 256 || len(hm1.Deaths) != 256 || len(hm1.Killers) != 256 {
+		t.Fatalf("unexpected combat heatmap sizes: kills=%d deaths=%d killers=%d", len(hm1.Kills), len(hm1.Deaths), len(hm1.Killers))
+	}
+	if hm1.MaxKills != 2 || hm1.Kills[2*16+1] != 2 || sumInts(hm1.Kills) != 2 {
+		t.Fatalf("unexpected kills heatmap: max=%d cell=%d sum=%d", hm1.MaxKills, hm1.Kills[2*16+1], sumInts(hm1.Kills))
+	}
+	if hm1.MaxDeaths != 2 || hm1.Deaths[6*16+4] != 2 || sumInts(hm1.Deaths) != 2 {
+		t.Fatalf("unexpected deaths heatmap: max=%d cell=%d sum=%d", hm1.MaxDeaths, hm1.Deaths[6*16+4], sumInts(hm1.Deaths))
+	}
+	if hm1.MaxKillers != 1 || hm1.Killers[12*16+11] != 1 || sumInts(hm1.Killers) != 1 {
+		t.Fatalf("unexpected killers heatmap: max=%d cell=%d sum=%d", hm1.MaxKillers, hm1.Killers[12*16+11], sumInts(hm1.Killers))
+	}
+
+	// 2. Unfiltered (no target player) aggregates all in-bounds, in-window combat events
+	rr2 := httptest.NewRecorder()
+	srv.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
+		"level_id": "avg_poland",
+		"t_min": 0,
+		"t_max": 200,
+		"heatmap_grid": 16
+	}`)))
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("overlay unfiltered status=%d body=%s", rr2.Code, rr2.Body.String())
+	}
+	var ov2 OverlayResponse
+	if err := json.Unmarshal(rr2.Body.Bytes(), &ov2); err != nil {
+		t.Fatal(err)
+	}
+	hm2 := ov2.Heatmap
+	if sumInts(hm2.Kills) != 4 || hm2.Kills[7*16+8] != 1 {
+		t.Fatalf("unexpected unfiltered kills heatmap: sum=%d ally_cell=%d", sumInts(hm2.Kills), hm2.Kills[7*16+8])
+	}
+	if sumInts(hm2.Deaths) != 5 || hm2.Deaths[6*16+4] != 2 {
+		t.Fatalf("unexpected unfiltered deaths heatmap: sum=%d target_death_cell=%d", sumInts(hm2.Deaths), hm2.Deaths[6*16+4])
+	}
+	if sumInts(hm2.Killers) != 3 || hm2.Killers[12*16+11] != 1 || hm2.Killers[7*16+8] != 1 {
+		t.Fatalf("unexpected unfiltered killers heatmap: sum=%d enemy_cell=%d ally_cell=%d", sumInts(hm2.Killers), hm2.Killers[12*16+11], hm2.Killers[7*16+8])
+	}
+}
+
+func TestUpgradeLocalReplays(t *testing.T) {
+	srv := newTestServer(t, "")
+	replaysDir := t.TempDir()
+	otherDir := t.TempDir()
+
+	oldPath := filepath.Join(replaysDir, "match1_old.wrpl")
+	newPath := filepath.Join(replaysDir, "match1_new.wrpl")
+	localSuffixPath := filepath.Join(replaysDir, "match2.wrpl")
+	directPath := filepath.Join(otherDir, "match3_direct.wrpl")
+
+	if err := os.WriteFile(oldPath, makeSyntheticWRPLV2(t, 0x1111, "levels/avg_poland.bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, makeSyntheticWRPLV2(t, 0x1111, "levels/avg_poland.bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localSuffixPath, makeSyntheticWRPLV2(t, 0x2222, "levels/avg_poland.bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(directPath, makeSyntheticWRPLV2(t, 0x3333, "levels/avg_poland.bin"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(oldPath, oldTime, oldTime)
+
+	// Verify POST /api/import/local persists source_path
+	impBody, _ := json.Marshal(map[string]string{"path": directPath})
+	rrImp := httptest.NewRecorder()
+	srv.ServeHTTP(rrImp, httptest.NewRequest(http.MethodPost, "/api/import/local", bytes.NewReader(impBody)))
+	if rrImp.Code != http.StatusOK {
+		t.Fatalf("import local status=%d body=%s", rrImp.Code, rrImp.Body.String())
+	}
+	var impResp struct {
+		Battle model.BattleMeta `json:"battle"`
+	}
+	if err := json.Unmarshal(rrImp.Body.Bytes(), &impResp); err != nil {
+		t.Fatal(err)
+	}
+	if impResp.Battle.SourcePath != directPath {
+		t.Fatalf("expected source_path=%q after import/local, got %q", directPath, impResp.Battle.SourcePath)
+	}
+
+	// Seed battles covering every upgrade path and skip rule
+	seed := []*model.BattleRecord{
+		{
+			SessionID:        "0000000000001111",
+			Source:           "client_local",
+			IsServerReplay:   false,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: "native_v1"},
+		},
+		{
+			SessionID:        "0000000000002222_local",
+			Source:           "client_local",
+			IsServerReplay:   false,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: "wrpl_v3_old"},
+		},
+		{
+			SessionID:        "0000000000003333",
+			Source:           "client_local",
+			SourcePath:       directPath,
+			IsServerReplay:   false,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: "native_v1"},
+		},
+		{
+			SessionID:        "0000000000004444",
+			Source:           "client_local",
+			IsServerReplay:   false,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: "native_v1"},
+		},
+		{
+			SessionID:        "0000000000005555",
+			Source:           "client_local",
+			IsServerReplay:   false,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: parser.CurrentParserEngine},
+		},
+		{
+			SessionID:        "0000000000006666",
+			Source:           "server_cdn",
+			IsServerReplay:   true,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: "native_v1"},
+		},
+		{
+			SessionID:        "0000demo00000001",
+			Source:           "demo",
+			IsServerReplay:   false,
+			LevelID:          "avg_poland",
+			BattleType:       "realistic",
+			TelemetryQuality: model.TelemetryQuality{ParserEngine: "demo"},
+		},
+	}
+	for _, rec := range seed {
+		if err := srv.Store.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reqBody, _ := json.Marshal(map[string]string{"dir": replaysDir})
+	rrUp := httptest.NewRecorder()
+	srv.ServeHTTP(rrUp, httptest.NewRequest(http.MethodPost, "/api/local-replays/upgrade", bytes.NewReader(reqBody)))
+	if rrUp.Code != http.StatusOK {
+		t.Fatalf("upgrade status=%d body=%s", rrUp.Code, rrUp.Body.String())
+	}
+
+	var upResp struct {
+		Upgraded       []model.BattleMeta `json:"upgraded"`
+		Checked        int                `json:"checked"`
+		AlreadyCurrent int                `json:"already_current"`
+		MissingFiles   int                `json:"missing_files"`
+		Dir            string             `json:"dir"`
+		Errors         []string           `json:"errors"`
+	}
+	if err := json.Unmarshal(rrUp.Body.Bytes(), &upResp); err != nil {
+		t.Fatal(err)
+	}
+	if upResp.Checked != 5 || upResp.AlreadyCurrent != 1 || upResp.MissingFiles != 1 || len(upResp.Upgraded) != 3 || upResp.Dir != replaysDir || len(upResp.Errors) != 0 {
+		t.Fatalf("unexpected upgrade summary: %+v", upResp)
+	}
+
+	wantPaths := map[string]string{
+		"0000000000001111":       newPath,
+		"0000000000002222_local": localSuffixPath,
+		"0000000000003333":       directPath,
+	}
+	for sid, wantPath := range wantPaths {
+		got, err := srv.Store.Get(sid)
+		if err != nil {
+			t.Fatalf("get upgraded battle %s: %v", sid, err)
+		}
+		if got.TelemetryQuality.ParserEngine != parser.CurrentParserEngine {
+			t.Fatalf("battle %s parser_engine=%q, want %q", sid, got.TelemetryQuality.ParserEngine, parser.CurrentParserEngine)
+		}
+		if got.Source != "client_local" || got.IsServerReplay {
+			t.Fatalf("battle %s lost local metadata: source=%q is_server=%v", sid, got.Source, got.IsServerReplay)
+		}
+		if got.SourcePath != wantPath {
+			t.Fatalf("battle %s source_path=%q, want %q", sid, got.SourcePath, wantPath)
+		}
+	}
+
+	// Server and demo battles must remain untouched
+	srvRec, err := srv.Store.Get("0000000000006666")
+	if err != nil || srvRec.TelemetryQuality.ParserEngine != "native_v1" || !srvRec.IsServerReplay {
+		t.Fatalf("server battle should not be upgraded: err=%v rec=%+v", err, srvRec)
+	}
+	demoRec, err := srv.Store.Get("0000demo00000001")
+	if err != nil || demoRec.TelemetryQuality.ParserEngine != "demo" || demoRec.Source != "demo" {
+		t.Fatalf("demo battle should not be upgraded: err=%v rec=%+v", err, demoRec)
+	}
+}
+
+func TestResolveGeographicSpawnSideAndStrictVariantSeparation(t *testing.T) {
+	srv := newTestServer(t, "")
+
+	zones := []model.MapZone{
+		{ID: "A", Kind: "capture", X: 1000, Z: 1000, Radius: 40},
+		{ID: "B", Kind: "capture", X: 2000, Z: 2000, Radius: 40},
+		{ID: "C", Kind: "capture", X: 3000, Z: 3000, Radius: 40},
+		{ID: "T1-1", Kind: "spawn_t1", X: 500, Z: 500, Radius: 80, Team: 1},
+		{ID: "T2-1", Kind: "spawn_t2", X: 3500, Z: 3500, Radius: 80, Team: 2},
+	}
+
+	// b1 and b2 share arctic_dom (day + night). Player spawns at the EXACT same SW spawn (520, 480)
+	// with Team=1 in b1 and swapped Team=2 in b2.
+	// b3 is arctic_02_dom and b4 is arctic_conq1 (must NEVER mix with arctic_dom).
+	b1 := &model.BattleRecord{
+		SessionID:   "0000spwn00000001",
+		LevelID:     "avg_arctic",
+		MissionFile: "gamedata/missions/cta/tanks/arctic/arctic_dom.blk",
+		MissionMode: "dom",
+		StartTime:   1734400100,
+		DurationSec: 300,
+		Bounds:      model.MapBounds{MapMin: [2]float64{0, 0}, MapMax: [2]float64{4000, 4000}},
+		Zones:       zones,
+		Players:     []model.PlayerSummary{{UID: "u_hero", Name: "Hero", Team: 1, Vehicles: []string{"ussr_t_80u"}}},
+		Tracks: map[string][]model.TrackPoint{
+			"u_hero": {
+				{T: 5, X: 2500, Z: 2500, Alive: true, VehicleClass: "fighter"}, // air point must be skipped
+				{T: 10, X: 520, Z: 480, Alive: true, VehicleClass: "medium_tank"},
+			},
+		},
+	}
+	b2 := &model.BattleRecord{
+		SessionID:   "0000spwn00000002",
+		LevelID:     "avg_arctic",
+		MissionFile: "gamedata/missions/cta/tanks/arctic/night_arctic_dom.blk",
+		MissionMode: "dom",
+		StartTime:   1734400200,
+		DurationSec: 300,
+		Bounds:      model.MapBounds{MapMin: [2]float64{0, 0}, MapMax: [2]float64{4000, 4000}},
+		Zones:       zones,
+		Players:     []model.PlayerSummary{{UID: "u_hero", Name: "Hero", Team: 2, Vehicles: []string{"ussr_t_80u"}}},
+		Tracks: map[string][]model.TrackPoint{
+			"u_hero": {
+				{T: 10, X: 515, Z: 495, Alive: true, VehicleClass: "medium_tank"},
+			},
+		},
+	}
+	b3 := &model.BattleRecord{
+		SessionID:   "0000spwn00000003",
+		LevelID:     "avg_arctic",
+		MissionFile: "gamedata/missions/cta/tanks/arctic/arctic_02_dom.blk",
+		MissionMode: "dom",
+		StartTime:   1734400300,
+		DurationSec: 300,
+		Bounds:      model.MapBounds{MapMin: [2]float64{0, 0}, MapMax: [2]float64{4000, 4000}},
+		Zones:       []model.MapZone{{ID: "A", Kind: "capture", X: 2000, Z: 2000, Radius: 40}, {ID: "T1-1", Kind: "spawn_t1", X: 500, Z: 3500}, {ID: "T2-1", Kind: "spawn_t2", X: 3500, Z: 500}},
+		Players:     []model.PlayerSummary{{UID: "u_hero", Name: "Hero", Team: 1, Vehicles: []string{"ussr_t_80u"}}},
+		Tracks:      map[string][]model.TrackPoint{"u_hero": {{T: 10, X: 510, Z: 3490, Alive: true, VehicleClass: "medium_tank"}}},
+	}
+	b4 := &model.BattleRecord{
+		SessionID:   "0000spwn00000004",
+		LevelID:     "avg_arctic",
+		MissionFile: "gamedata/missions/cta/tanks/arctic/arctic_conq1.blk",
+		MissionMode: "conq",
+		StartTime:   1734400400,
+		DurationSec: 300,
+		Bounds:      model.MapBounds{MapMin: [2]float64{0, 0}, MapMax: [2]float64{4000, 4000}},
+		Zones:       []model.MapZone{{ID: "A", Kind: "capture", X: 1200, Z: 1200, Radius: 40}},
+		Players:     []model.PlayerSummary{{UID: "u_hero", Name: "Hero", Team: 1, Vehicles: []string{"ussr_t_80u"}}},
+		Tracks:      map[string][]model.TrackPoint{"u_hero": {{T: 10, X: 1200, Z: 500, Alive: true, VehicleClass: "medium_tank"}}},
+	}
+
+	// Direct unit check on resolveGeographicSpawnSide with swapped Team=1/2.
+	s1, l1, l2 := resolveGeographicSpawnSide(b1, &b1.Players[0], zones)
+	s2, _, _ := resolveGeographicSpawnSide(b2, &b2.Players[0], zones)
+	if s1 != 1 || s2 != 1 {
+		t.Fatalf("expected swapped Team=1/2 at SW spawn to resolve to same side 1, got s1=%d s2=%d", s1, s2)
+	}
+	if l1 != "ЮЗ спаун" || l2 != "СВ спаун" {
+		t.Fatalf("unexpected compass labels: l1=%q l2=%q", l1, l2)
+	}
+
+	for _, rec := range []*model.BattleRecord{b1, b2, b3, b4} {
+		if err := srv.Store.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Overlay with team_filter=1 -> auto-picks arctic_dom (count=2, day+night merged), excludes arctic_02_dom & arctic_conq1,
+	// and keeps BOTH b1 (Team=1) and b2 (Team=2) because both physically spawned on side 1 ("ЮЗ спаун").
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
+		"level_id": "avg_arctic",
+		"player_name": "Hero",
+		"team_filter": 1
+	}`)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("overlay status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var ov OverlayResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &ov); err != nil {
+		t.Fatal(err)
+	}
+	if ov.ActiveMissionVariant != "arctic_dom" || ov.BattleCount != 2 {
+		t.Fatalf("expected active arctic_dom with 2 battles, got active=%q count=%d", ov.ActiveMissionVariant, ov.BattleCount)
+	}
+	if ov.SpawnSide1Label != "ЮЗ спаун" || ov.SpawnSide2Label != "СВ спаун" {
+		t.Fatalf("unexpected overlay spawn labels: %q / %q", ov.SpawnSide1Label, ov.SpawnSide2Label)
+	}
+	if len(ov.AvailableMissionVariants) != 3 {
+		t.Fatalf("expected 3 distinct variants (arctic_dom, arctic_02_dom, arctic_conq1), got %+v", ov.AvailableMissionVariants)
+	}
+	for _, tr := range ov.PlayerTracks {
+		if tr.SpawnSide != 1 || tr.SpawnSideLabel != "ЮЗ спаун" || tr.MissionVariant != "arctic_dom" {
+			t.Fatalf("unexpected track metadata: %+v", tr)
+		}
+	}
+
+	// Filtering team_filter=2 on arctic_dom must return 0 battles (since both spawned SW).
+	rr2 := httptest.NewRecorder()
+	srv.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
+		"level_id": "avg_arctic",
+		"player_name": "Hero",
+		"mission_variant": "arctic_dom",
+		"team_filter": 2
+	}`)))
+	var ov2 OverlayResponse
+	_ = json.Unmarshal(rr2.Body.Bytes(), &ov2)
+	if ov2.BattleCount != 0 {
+		t.Fatalf("expected 0 battles on NE spawn for arctic_dom, got %d", ov2.BattleCount)
+	}
+
+	// Requesting arctic_02_dom strictly returns only b3 with NW/SE labels.
+	rr3 := httptest.NewRecorder()
+	srv.ServeHTTP(rr3, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
+		"level_id": "avg_arctic",
+		"player_name": "Hero",
+		"mission_variant": "arctic_02_dom"
+	}`)))
+	var ov3 OverlayResponse
+	_ = json.Unmarshal(rr3.Body.Bytes(), &ov3)
+	if ov3.BattleCount != 1 || ov3.PlayerTracks[0].SessionID != "0000spwn00000003" || ov3.SpawnSide1Label != "СЗ спаун" || ov3.SpawnSide2Label != "ЮВ спаун" {
+		t.Fatalf("unexpected arctic_02_dom overlay: count=%d tracks=%+v labels=%q/%q", ov3.BattleCount, ov3.PlayerTracks, ov3.SpawnSide1Label, ov3.SpawnSide2Label)
+	}
+}
+
+func TestDeleteBattlesBulkAndAll(t *testing.T) {
+	srv := newTestServer(t, "")
+	for _, rec := range parser.GenerateDemoBattles("BulkTester") {
+		if err := srv.Store.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Delete subset via session_ids
+	rrSub := httptest.NewRecorder()
+	srv.ServeHTTP(rrSub, httptest.NewRequest(http.MethodDelete, "/api/battles", bytes.NewBufferString(`{"session_ids":["0000demo00000001","0000demo00000003","0000nonexistent1"]}`)))
+	if rrSub.Code != http.StatusOK {
+		t.Fatalf("bulk delete status=%d body=%s", rrSub.Code, rrSub.Body.String())
+	}
+	var subResp struct {
+		Deleted int `json:"deleted"`
+	}
+	if err := json.Unmarshal(rrSub.Body.Bytes(), &subResp); err != nil {
+		t.Fatal(err)
+	}
+	if subResp.Deleted != 2 {
+		t.Fatalf("expected 2 deleted, got %d", subResp.Deleted)
+	}
+	if got := len(srv.Store.List(store.ListFilter{})); got != 2 {
+		t.Fatalf("expected 2 remaining battles, got %d", got)
+	}
+
+	// 2. Explicit empty session_ids with all=false must delete 0
+	rrNoop := httptest.NewRecorder()
+	srv.ServeHTTP(rrNoop, httptest.NewRequest(http.MethodDelete, "/api/battles", bytes.NewBufferString(`{"all":false,"session_ids":[]}`)))
+	var noopResp struct {
+		Deleted int `json:"deleted"`
+	}
+	_ = json.Unmarshal(rrNoop.Body.Bytes(), &noopResp)
+	if noopResp.Deleted != 0 || len(srv.Store.List(store.ListFilter{})) != 2 {
+		t.Fatalf("expected noop delete, got deleted=%d remaining=%d", noopResp.Deleted, len(srv.Store.List(store.ListFilter{})))
+	}
+
+	// 3. Delete all via {"all": true}
+	rrAll := httptest.NewRecorder()
+	srv.ServeHTTP(rrAll, httptest.NewRequest(http.MethodDelete, "/api/battles", bytes.NewBufferString(`{"all":true}`)))
+	if rrAll.Code != http.StatusOK {
+		t.Fatalf("delete all status=%d body=%s", rrAll.Code, rrAll.Body.String())
+	}
+	var allResp struct {
+		Deleted int `json:"deleted"`
+	}
+	_ = json.Unmarshal(rrAll.Body.Bytes(), &allResp)
+	if allResp.Deleted != 2 || len(srv.Store.List(store.ListFilter{})) != 0 {
+		t.Fatalf("expected 2 deleted and 0 remaining, got deleted=%d remaining=%d", allResp.Deleted, len(srv.Store.List(store.ListFilter{})))
+	}
+
+	// 4. Empty body also triggers DeleteAll
+	if err := srv.Store.Save(parser.GenerateDemoBattles("BulkTester")[0]); err != nil {
+		t.Fatal(err)
+	}
+	rrEmpty := httptest.NewRecorder()
+	srv.ServeHTTP(rrEmpty, httptest.NewRequest(http.MethodDelete, "/api/battles", nil))
+	if rrEmpty.Code != http.StatusOK {
+		t.Fatalf("delete empty body status=%d body=%s", rrEmpty.Code, rrEmpty.Body.String())
+	}
+	var emptyResp struct {
+		Deleted int `json:"deleted"`
+	}
+	_ = json.Unmarshal(rrEmpty.Body.Bytes(), &emptyResp)
+	if emptyResp.Deleted != 1 || len(srv.Store.List(store.ListFilter{})) != 0 {
+		t.Fatalf("expected 1 deleted and 0 remaining, got deleted=%d remaining=%d", emptyResp.Deleted, len(srv.Store.List(store.ListFilter{})))
+	}
+}
+
+func TestResolveGeographicSpawnSideHeliOnlyTeammateConsensus(t *testing.T) {
+	zones := []model.MapZone{
+		{ID: "T1-1", Kind: "spawn_t1", X: 500, Z: 500, Radius: 80, Team: 1},
+		{ID: "T2-1", Kind: "spawn_t2", X: 3500, Z: 3500, Radius: 80, Team: 2},
+	}
+	bounds := model.MapBounds{MapMin: [2]float64{0, 0}, MapMax: [2]float64{4000, 4000}}
+
+	// Case 1: Heli-only player spawns near spawn_t2 (3400, 3400), while teammates on Team 2
+	// spawn on SW (spawn_t1). Consensus must classify target as side 1.
+	recConsensus := &model.BattleRecord{
+		SessionID: "0000heli00000001",
+		Bounds:    bounds,
+		Zones:     zones,
+		Players: []model.PlayerSummary{
+			{UID: "u_heli", Name: "HeliPilot", Team: 2},
+			{UID: "u_mate1", Name: "Mate1", Team: 2},
+			{UID: "u_mate2", Name: "Mate2", Team: 2},
+			{UID: "u_enemy1", Name: "Enemy1", Team: 1},
+			{UID: "u_enemy2", Name: "Enemy2", Team: 1},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_heli":   {{T: 5, X: 3400, Z: 3400, Alive: true, VehicleClass: "helicopter"}},
+			"u_mate1":  {{T: 3, X: 520, Z: 480, Alive: true, VehicleClass: "medium_tank"}},
+			"u_mate2":  {{T: 4, X: 540, Z: 510, Alive: true, VehicleClass: "light_tank"}},
+			"u_enemy1": {{T: 3, X: 3490, Z: 3510, Alive: true, VehicleClass: "medium_tank"}},
+			"u_enemy2": {{T: 4, X: 3520, Z: 3480, Alive: true, VehicleClass: "heavy_tank"}},
+		},
+	}
+	side, l1, l2 := resolveGeographicSpawnSide(recConsensus, &recConsensus.Players[0], zones)
+	if side != 1 || l1 != "ЮЗ спаун" || l2 != "СВ спаун" {
+		t.Fatalf("expected teammate consensus side 1 (ЮЗ спаун / СВ спаун), got side=%d l1=%q l2=%q", side, l1, l2)
+	}
+
+	// Case 2: Pure heli fallback with zero ground teammates; team 1/2 helipads are swapped vs spawn_t1/t2.
+	recPureHeli := &model.BattleRecord{
+		SessionID: "0000heli00000002",
+		Bounds:    bounds,
+		Zones:     zones,
+		Helipads: []model.Helipad{
+			{ID: "hp1", Team: 1, X: 4800, Z: 4900},  // closer to spawn_t2 (NE) -> side 2
+			{ID: "hp2", Team: 2, X: -900, Z: -1000}, // closer to spawn_t1 (SW) -> side 1
+		},
+		Players: []model.PlayerSummary{
+			{UID: "u_heli", Name: "HeliSolo", Team: 2},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_heli": {{T: 5, X: -850, Z: -950, Alive: true, VehicleClass: "helicopter"}},
+		},
+	}
+	sideHeli, _, _ := resolveGeographicSpawnSide(recPureHeli, &recPureHeli.Players[0], zones)
+	if sideHeli != 1 {
+		t.Fatalf("expected helipad centroid match to return side 1, got %d", sideHeli)
+	}
+
+	// Case 3: Pure air fallback with zero ground teammates; team 1/2 airfields are swapped vs spawn_t1/t2.
+	recPureAir := &model.BattleRecord{
+		SessionID: "0000air000000003",
+		Bounds:    bounds,
+		Zones:     zones,
+		Airfields: []model.Airfield{
+			{ID: "af1", Team: 1, X: 7000, Z: 6800},   // closer to spawn_t2 (NE) -> side 2
+			{ID: "af2", Team: 2, X: -3000, Z: -3200}, // closer to spawn_t1 (SW) -> side 1
+		},
+		Players: []model.PlayerSummary{
+			{UID: "u_plane", Name: "Pilot", Team: 1},
+		},
+		Tracks: map[string][]model.TrackPoint{
+			"u_plane": {{T: 5, X: 6900, Z: 6750, Alive: true, VehicleClass: "fighter"}},
+		},
+	}
+	sideAir, _, _ := resolveGeographicSpawnSide(recPureAir, &recPureAir.Players[0], zones)
+	if sideAir != 2 {
+		t.Fatalf("expected airfield centroid match to return side 2, got %d", sideAir)
+	}
+}
+
+func TestServerReplayDownloadToLocalReplaysDirAndList(t *testing.T) {
+	srv := newTestServer(t, "")
+	replaysDir := t.TempDir()
+	srv.LocalReplaysDir = replaysDir
+
+	c0 := makeSyntheticWRPL(0xc0de, "levels/avg_poland.bin", 0, true)
+	c1 := makeSyntheticWRPL(0xc0de, "levels/avg_poland.bin", 1, true)
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/000000000000c0de/0000.wrpl":
+			_, _ = w.Write(c0)
+		case "/000000000000c0de/0001.wrpl":
+			_, _ = w.Write(c1)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cdn.Close()
+	srv.CDNClient = &collector.CDNClient{BaseURL: cdn.URL, HTTPClient: cdn.Client()}
+
+	// 1. POST /api/import/url saves chunks into s.LocalReplaysDir/<hex16>/ and persists SourcePath.
+	rrURL := httptest.NewRecorder()
+	srv.ServeHTTP(rrURL, httptest.NewRequest(http.MethodPost, "/api/import/url", bytes.NewBufferString(`{"input":"000000000000c0de"}`)))
+	if rrURL.Code != http.StatusOK {
+		t.Fatalf("import url failed status=%d body=%s", rrURL.Code, rrURL.Body.String())
+	}
+	var urlResp struct {
+		Battle   model.BattleMeta         `json:"battle"`
+		Download collector.DownloadResult `json:"download"`
+	}
+	if err := json.Unmarshal(rrURL.Body.Bytes(), &urlResp); err != nil {
+		t.Fatalf("unmarshal import url: %v", err)
+	}
+	expectedDir := filepath.Join(replaysDir, "000000000000c0de")
+	if urlResp.Download.Dir != expectedDir || urlResp.Battle.SourcePath != expectedDir {
+		t.Fatalf("expected download & source_path=%q, got dir=%q source_path=%q", expectedDir, urlResp.Download.Dir, urlResp.Battle.SourcePath)
+	}
+	if _, err := os.Stat(filepath.Join(expectedDir, "0000.wrpl")); err != nil {
+		t.Fatalf("expected downloaded chunk 0000.wrpl in %q: %v", expectedDir, err)
+	}
+
+	// 2. GET /api/local-replays?dir=... lists the downloaded server replay subdir with is_server=true.
+	rrList := httptest.NewRecorder()
+	srv.ServeHTTP(rrList, httptest.NewRequest(http.MethodGet, "/api/local-replays?dir="+replaysDir, nil))
+	if rrList.Code != http.StatusOK {
+		t.Fatalf("local-replays status=%d body=%s", rrList.Code, rrList.Body.String())
+	}
+	var listResp struct {
+		Dir     string            `json:"dir"`
+		Replays []LocalReplayItem `json:"replays"`
+	}
+	if err := json.Unmarshal(rrList.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal local-replays: %v", err)
+	}
+	if len(listResp.Replays) != 1 {
+		t.Fatalf("expected 1 server replay folder, got %d (%+v)", len(listResp.Replays), listResp.Replays)
+	}
+	item := listResp.Replays[0]
+	expectedSize := int64(len(c0) + len(c1))
+	if !item.IsServer || item.Path != expectedDir || item.SessionID != "000000000000c0de" || !item.AlreadyImported || item.SizeBytes != expectedSize {
+		t.Fatalf("unexpected server LocalReplayItem: %+v (want path=%q size=%d)", item, expectedDir, expectedSize)
+	}
+
+	// 3. POST /api/import/local imports a server replay folder cleanly as server_local.
+	serverSubdir := filepath.Join(replaysDir, "000000000000beef")
+	if err := os.MkdirAll(serverSubdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(serverSubdir, "0000.wrpl"), makeSyntheticWRPL(0xbeef, "levels/avg_poland.bin", 0, true), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	impBody, _ := json.Marshal(map[string]string{"path": serverSubdir})
+	rrImp := httptest.NewRecorder()
+	srv.ServeHTTP(rrImp, httptest.NewRequest(http.MethodPost, "/api/import/local", bytes.NewReader(impBody)))
+	if rrImp.Code != http.StatusOK {
+		t.Fatalf("import server dir status=%d body=%s", rrImp.Code, rrImp.Body.String())
+	}
+	var impResp struct {
+		Battle model.BattleMeta `json:"battle"`
+	}
+	if err := json.Unmarshal(rrImp.Body.Bytes(), &impResp); err != nil {
+		t.Fatalf("unmarshal import local server dir: %v", err)
+	}
+	if impResp.Battle.SessionID != "000000000000beef" || impResp.Battle.Source != "server_local" || !impResp.Battle.IsServerReplay || impResp.Battle.SourcePath != serverSubdir {
+		t.Fatalf("unexpected imported server_local battle: %+v", impResp.Battle)
+	}
+
+	// 4. POST /api/import/local on a directory without 0000.wrpl returns 400.
+	emptyDir := filepath.Join(replaysDir, "empty_folder")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyBody, _ := json.Marshal(map[string]string{"path": emptyDir})
+	rrEmpty := httptest.NewRecorder()
+	srv.ServeHTTP(rrEmpty, httptest.NewRequest(http.MethodPost, "/api/import/local", bytes.NewReader(emptyBody)))
+	if rrEmpty.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for dir without 0000.wrpl, got %d body=%s", rrEmpty.Code, rrEmpty.Body.String())
 	}
 }

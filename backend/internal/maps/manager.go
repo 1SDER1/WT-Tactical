@@ -37,6 +37,7 @@ type MapAssetMeta struct {
 	LevelID           string           `json:"level_id"`
 	MissionFile       string           `json:"mission_file,omitempty"`
 	MissionMode       string           `json:"mission_mode,omitempty"`
+	UseAltMapCoord    bool             `json:"use_alt_map_coord,omitempty"`
 	Bounds            model.MapBounds  `json:"bounds"`
 	AirBounds         *model.MapBounds `json:"air_bounds,omitempty"`
 	Zones             []model.MapZone  `json:"zones,omitempty"`
@@ -391,6 +392,7 @@ func (m *Manager) getMetaForMissionLocked(lvl, missionFile string) MapAssetMeta 
 	if me := m.findMissionLocked(lvl, missionFile); me != nil {
 		meta.MissionFile = me.MissionFile
 		meta.MissionMode = me.ModeKind
+		meta.UseAltMapCoord = me.UseAltMapCoord
 		// Use catalog mission zones unless user explicitly harvested custom zones and no specific mission was requested
 		if !hasCustomZones || strings.TrimSpace(missionFile) != "" {
 			combined := make([]model.MapZone, 0, len(me.CaptureZones)+len(me.Spawns))
@@ -426,6 +428,13 @@ func (m *Manager) findMissionLocked(lvl, missionFile string) *missionCatalogEntr
 		wantBase := path.Base(norm)
 		for _, me := range m.missionsByLevel[lvl] {
 			if path.Base(me.MissionFile) == wantBase {
+				return me
+			}
+		}
+		// Fallback: match by normalized mission variant (handles night_/evening_/morning_/dusk_ prefixes)
+		wantVariant := parser.NormalizeMissionVariant(missionFile, lvl)
+		for _, me := range m.missionsByLevel[lvl] {
+			if parser.NormalizeMissionVariant(me.MissionFile, lvl) == wantVariant {
 				return me
 			}
 		}
@@ -640,6 +649,15 @@ func (m *Manager) EnrichBattle(rec *model.BattleRecord) {
 		}
 	}
 
+	// Populate canonical mission variant, capture count, and human-readable Russian label.
+	rec.MissionVariant = parser.NormalizeMissionVariantWithMode(rec.MissionFile, rec.LevelID, rec.MissionMode)
+	rec.CapturePointsCount = parser.CountCaptureZones(rec.Zones)
+	useAltMap := false
+	if meta.MissionFile != "" && parser.NormalizeMissionVariant(meta.MissionFile, rec.LevelID) == rec.MissionVariant {
+		useAltMap = meta.UseAltMapCoord
+	}
+	rec.MissionLabel = parser.FormatMissionVariantLabel(rec.MissionVariant, rec.MissionMode, rec.CapturePointsCount, useAltMap)
+
 	// Re-classify all player vehicles using the loaded 3,560-vehicle catalog.
 	for i := range rec.Players {
 		p := &rec.Players[i]
@@ -653,6 +671,9 @@ func (m *Manager) EnrichBattle(rec *model.BattleRecord) {
 		p.VehicleClasses = classes
 		p.VehicleClass = classes[0]
 	}
+
+	// Populate Battle Rating from vehicles_br.json (preserving any existing fallback BR when lookup returns 0).
+	parser.PopulateBattleBR(rec)
 }
 
 // SaveUpload saves an uploaded minimap image and optional custom world-meter bounds.

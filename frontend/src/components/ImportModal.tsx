@@ -13,6 +13,7 @@ import {
   formatFileSize,
   formatFlexibleDate,
   formatMapLabel,
+  formatMapNameShort,
   formatMissionMode,
   shortSessionId,
 } from '../utils/format';
@@ -41,8 +42,11 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [scanningLocal, setScanningLocal] = useState(false);
   const [localWarning, setLocalWarning] = useState<string | null>(null);
   const [importingLocalPath, setImportingLocalPath] = useState<string | null>(null);
-  const [localMapFilter, setLocalMapFilter] = useState<string>('');
+  const [selectedMaps, setSelectedMaps] = useState<string[]>([]);
+  const [mapSearch, setMapSearch] = useState<string>('');
+  const [localBattleType, setLocalBattleType] = useState<string>('');
   const [localTanksOnly, setLocalTanksOnly] = useState<boolean>(true);
+  const [localOnlyNew, setLocalOnlyNew] = useState<boolean>(false);
 
   const [busyAction, setBusyAction] = useState<'url' | 'files' | 'demo' | 'local' | 'batch' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -78,23 +82,51 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     }
   }, [open, activeTab, localScanned, scanningLocal, localDir, handleScanLocal]);
 
-  const filteredLocalReplays = useMemo(() => {
+  const baseLocalReplays = useMemo(() => {
     return localReplays.filter((item) => {
       if (localTanksOnly && item.is_tank === false) return false;
-      if (localMapFilter && item.level_id !== localMapFilter) return false;
+      if (localBattleType && (item.battle_type || '').toLowerCase() !== localBattleType) return false;
       return true;
     });
-  }, [localReplays, localTanksOnly, localMapFilter]);
+  }, [localReplays, localTanksOnly, localBattleType]);
 
   const localMapCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of localReplays) {
-      if (localTanksOnly && item.is_tank === false) continue;
+    const counts = new Map<string, { total: number; fresh: number }>();
+    for (const item of baseLocalReplays) {
       if (!item.level_id) continue;
-      counts.set(item.level_id, (counts.get(item.level_id) ?? 0) + 1);
+      const entry = counts.get(item.level_id) ?? { total: 0, fresh: 0 };
+      entry.total += 1;
+      if (!item.already_imported) {
+        entry.fresh += 1;
+      }
+      counts.set(item.level_id, entry);
     }
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [localReplays, localTanksOnly]);
+    return Array.from(counts.entries()).sort(
+      (a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0])
+    );
+  }, [baseLocalReplays]);
+
+  const visibleMapCounts = useMemo(() => {
+    const q = mapSearch.trim().toLowerCase();
+    if (!q) return localMapCounts;
+    return localMapCounts.filter(
+      ([lvl]) => lvl.toLowerCase().includes(q) || formatMapLabel(lvl).toLowerCase().includes(q)
+    );
+  }, [localMapCounts, mapSearch]);
+
+  const filteredLocalReplays = useMemo(() => {
+    const selectedSet = new Set(selectedMaps);
+    return baseLocalReplays.filter((item) => {
+      if (selectedSet.size > 0 && !selectedSet.has(item.level_id)) return false;
+      if (localOnlyNew && item.already_imported) return false;
+      return true;
+    });
+  }, [baseLocalReplays, selectedMaps, localOnlyNew]);
+
+  const freshFilteredReplays = useMemo(
+    () => filteredLocalReplays.filter((r) => !r.already_imported),
+    [filteredLocalReplays]
+  );
 
   if (!open) return null;
 
@@ -154,10 +186,24 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     }
   };
 
+  const toggleMap = (lvl: string) => {
+    setSelectedMaps((prev) =>
+      prev.includes(lvl) ? prev.filter((id) => id !== lvl) : [...prev, lvl]
+    );
+  };
+
+  const selectVisibleMaps = () => {
+    setSelectedMaps((prev) => {
+      const next = new Set(prev);
+      for (const [lvl] of visibleMapCounts) {
+        next.add(lvl);
+      }
+      return Array.from(next);
+    });
+  };
+
   const handleImportLocalBatchAction = async () => {
-    const paths = filteredLocalReplays
-      .filter((r) => !r.already_imported)
-      .map((r) => r.path);
+    const paths = freshFilteredReplays.map((r) => r.path);
     if (paths.length === 0) {
       setError('Все отфильтрованные реплеи уже импортированы.');
       return;
@@ -166,7 +212,12 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     setBusyAction('batch');
     try {
       const res = await importLocalBatch({ paths, skip_existing: true });
-      const label = localMapFilter ? formatMapLabel(localMapFilter) : 'выбранные локальные';
+      let label = 'выбранные локальные';
+      if (selectedMaps.length === 1) {
+        label = formatMapLabel(selectedMaps[0]);
+      } else if (selectedMaps.length > 1) {
+        label = `выбранных карт: ${selectedMaps.length}`;
+      }
       onImported(
         res.imported ?? [],
         `Импортировано ${res.imported?.length ?? 0} боёв (${label})${res.skipped ? `, пропущено: ${res.skipped}` : ''}.`
@@ -399,44 +450,115 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               {localWarning && <div className="alert-warn">{localWarning}</div>}
 
               {!scanningLocal && localReplays.length > 0 && (
-                <div className="local-batch-bar">
-                  <select
-                    className="select select-sm"
-                    value={localMapFilter}
-                    onChange={(e) => setLocalMapFilter(e.target.value)}
-                    aria-label="Фильтр по карте"
-                  >
-                    <option value="">
-                      Все карты ({filteredLocalReplays.length})
-                    </option>
-                    {localMapCounts.map(([lvl, cnt]) => (
-                      <option key={lvl} value={lvl}>
-                        {formatMapLabel(lvl)} — {cnt}
-                      </option>
-                    ))}
-                  </select>
-                  <label className="sidebar-toggle-row">
+                <>
+                  <div className="local-map-filter-box">
+                    <div className="local-map-filter-head">
+                      <div className="local-map-filter-title">
+                        <span>Фильтр по картам</span>
+                        <span className="mode-pill">
+                          {selectedMaps.length > 0
+                            ? `Выбрано карт: ${selectedMaps.length}`
+                            : `Все карты (${localMapCounts.length})`}
+                        </span>
+                      </div>
+                      <div className="local-map-filter-actions">
+                        {mapSearch.trim() && visibleMapCounts.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-link"
+                            onClick={selectVisibleMaps}
+                          >
+                            Выбрать найденные
+                          </button>
+                        )}
+                        {selectedMaps.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-link btn-link-muted"
+                            onClick={() => setSelectedMaps([])}
+                          >
+                            Сбросить
+                          </button>
+                        )}
+                      </div>
+                    </div>
                     <input
-                      type="checkbox"
-                      checked={localTanksOnly}
-                      onChange={(e) => setLocalTanksOnly(e.target.checked)}
+                      type="text"
+                      className="input input-sm"
+                      placeholder="Поиск карты (Польша, sinai, avg_…)…"
+                      value={mapSearch}
+                      onChange={(e) => setMapSearch(e.target.value)}
+                      aria-label="Поиск карты"
                     />
-                    <span>Только ТРБ/танки</span>
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={
-                      busyAction !== null ||
-                      filteredLocalReplays.filter((r) => !r.already_imported).length === 0
-                    }
-                    onClick={() => void handleImportLocalBatchAction()}
-                  >
-                    {busyAction === 'batch'
-                      ? 'Импорт…'
-                      : `Импорт новых (${filteredLocalReplays.filter((r) => !r.already_imported).length})`}
-                  </button>
-                </div>
+                    <div className="local-map-chips">
+                      {visibleMapCounts.length === 0 ? (
+                        <span className="local-map-chips-empty">Карты не найдены</span>
+                      ) : (
+                        visibleMapCounts.map(([lvl, counts]) => {
+                          const isSelected = selectedMaps.includes(lvl);
+                          const tooltip =
+                            counts.fresh > 0 && counts.fresh < counts.total
+                              ? `${formatMapLabel(lvl)} · Новых: ${counts.fresh} из ${counts.total}`
+                              : formatMapLabel(lvl);
+                          return (
+                            <button
+                              key={lvl}
+                              type="button"
+                              className={`local-map-chip ${isSelected ? 'active' : ''}`}
+                              onClick={() => toggleMap(lvl)}
+                              title={tooltip}
+                            >
+                              <span>{formatMapNameShort(lvl)}</span>
+                              <span className="local-map-chip-count">{counts.total}</span>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="local-batch-bar">
+                    <select
+                      className="select input-sm local-bt-select"
+                      value={localBattleType}
+                      onChange={(e) => setLocalBattleType(e.target.value)}
+                      aria-label="Режим боя"
+                    >
+                      <option value="">Все режимы</option>
+                      <option value="realistic">РБ</option>
+                      <option value="arcade">АБ</option>
+                      <option value="simulator">СБ</option>
+                    </select>
+                    <label className="sidebar-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={localTanksOnly}
+                        onChange={(e) => setLocalTanksOnly(e.target.checked)}
+                      />
+                      <span>Только ТРБ/танки</span>
+                    </label>
+                    <label className="sidebar-toggle-row">
+                      <input
+                        type="checkbox"
+                        checked={localOnlyNew}
+                        onChange={(e) => setLocalOnlyNew(e.target.checked)}
+                      />
+                      <span>Только новые</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={busyAction !== null || freshFilteredReplays.length === 0}
+                      onClick={() => void handleImportLocalBatchAction()}
+                    >
+                      {busyAction === 'batch'
+                        ? 'Импорт…'
+                        : selectedMaps.length > 0
+                          ? `Импорт выбранных карт (${freshFilteredReplays.length})`
+                          : `Импорт новых (${freshFilteredReplays.length})`}
+                    </button>
+                  </div>
+                </>
               )}
 
               <div className="local-replays-list">

@@ -18,6 +18,7 @@ import type {
   PlayerSummary,
   ProjectilePoint,
   ProjectileTrack,
+  RulerState,
   SingleBattleFilters,
   TrackPoint,
   VehicleClass,
@@ -29,7 +30,7 @@ import {
   getOverlayTrackColor,
   shortSessionId,
 } from '../utils/format';
-import { resolveCanvasBounds, sampleTrackAtTime, sanitizeBounds } from './projection';
+import { DEFAULT_BOUNDS, resolveCanvasBounds, sampleTrackAtTime, sanitizeBounds } from './projection';
 import {
   type HeatmapCanvasCache,
   type HoverTarget,
@@ -67,9 +68,12 @@ export interface Render3DState {
   mapMeta?: MapMetaResponse | null;
   cursorScreen: { x: number; y: number } | null;
   heatmapCache: HeatmapCanvasCache;
+  ruler?: RulerState;
 }
 
 const COLOR_TARGET = '#f59e0b';
+const COLOR_SQUAD = '#22c55e';
+const COLOR_SQUAD_WRECK = '#16532e';
 const COLOR_ALLY = '#38bdf8';
 const COLOR_ENEMY = '#ef4444';
 const COLOR_CAPTURE = '#34d399';
@@ -125,6 +129,23 @@ function isPointFiniteAndInWorld(x: number, y: number, z: number): boolean {
 function isValidProjPoint(pt: ProjectilePoint, groundBaseY: number): boolean {
   if (!isPointFiniteAndInWorld(pt.x, pt.y, pt.z)) return false;
   return pt.y >= groundBaseY - 250 && pt.y <= groundBaseY + 15000;
+}
+
+function isProjectileAllowed(
+  kind: string,
+  f: { showProjSamAtgm: boolean; showProjBombs: boolean; showProjMissiles: boolean }
+): boolean {
+  if (kind === 'sam_atgm') return f.showProjSamAtgm;
+  if (kind === 'bomb') return f.showProjBombs;
+  return f.showProjMissiles;
+}
+
+function formatMeters(meters: number): string {
+  if (!Number.isFinite(meters)) return '0 м';
+  if (Math.abs(meters) >= 1000) {
+    return `${(meters / 1000).toFixed(2)} км`;
+  }
+  return `${Math.round(meters)} м`;
 }
 
 function computeMedian(values: number[]): number {
@@ -225,6 +246,66 @@ function sampleHeatmapRamp(t: number, layer: HeatmapLayer): [number, number, num
     ];
   }
 
+  if (layer === 'kills') {
+    // emerald (#059669) -> bright green (#34d399) -> warm gold (#fde047)
+    if (v < 0.45) {
+      const f = v / 0.45;
+      return [
+        Math.round(5 + (52 - 5) * f),
+        Math.round(150 + (211 - 150) * f),
+        Math.round(105 + (153 - 105) * f),
+        Math.round(55 + 140 * f),
+      ];
+    }
+    const f = (v - 0.45) / 0.55;
+    return [
+      Math.round(52 + (253 - 52) * f),
+      Math.round(211 + (224 - 211) * f),
+      Math.round(153 + (71 - 153) * f),
+      Math.round(195 + 55 * f),
+    ];
+  }
+
+  if (layer === 'deaths') {
+    // dark rose (#9f1239) -> crimson (#f43f5e) -> bright pink-white (#fecdd3)
+    if (v < 0.45) {
+      const f = v / 0.45;
+      return [
+        Math.round(159 + (244 - 159) * f),
+        Math.round(18 + (63 - 18) * f),
+        Math.round(57 + (94 - 57) * f),
+        Math.round(55 + 140 * f),
+      ];
+    }
+    const f = (v - 0.45) / 0.55;
+    return [
+      Math.round(244 + (254 - 244) * f),
+      Math.round(63 + (205 - 63) * f),
+      Math.round(94 + (211 - 94) * f),
+      Math.round(195 + 55 * f),
+    ];
+  }
+
+  if (layer === 'killers') {
+    // deep purple (#6d28d9) -> hot magenta (#d946ef) -> bright orange (#fb923c)
+    if (v < 0.45) {
+      const f = v / 0.45;
+      return [
+        Math.round(109 + (217 - 109) * f),
+        Math.round(40 + (70 - 40) * f),
+        Math.round(217 + (239 - 217) * f),
+        Math.round(55 + 140 * f),
+      ];
+    }
+    const f = (v - 0.45) / 0.55;
+    return [
+      Math.round(217 + (251 - 217) * f),
+      Math.round(70 + (146 - 70) * f),
+      Math.round(239 + (60 - 239) * f),
+      Math.round(195 + 55 * f),
+    ];
+  }
+
   // enemies (crimson -> coral red -> hot orange -> bright yellow)
   if (v < 0.35) {
     const f = v / 0.35;
@@ -264,18 +345,34 @@ function getOrBuildHeatmapCanvas(
   }
 
   const size = heatmap.grid_size;
-  const values =
-    layer === 'enemies'
-      ? heatmap.enemies
-      : layer === 'allies'
-        ? heatmap.allies
-        : heatmap.target;
-  const maxVal =
-    layer === 'enemies'
-      ? heatmap.max_enemies
-      : layer === 'allies'
-        ? heatmap.max_allies
-        : heatmap.max_target;
+  let values: number[] | undefined;
+  let maxVal = 0;
+  switch (layer) {
+    case 'enemies':
+      values = heatmap.enemies;
+      maxVal = heatmap.max_enemies;
+      break;
+    case 'allies':
+      values = heatmap.allies;
+      maxVal = heatmap.max_allies;
+      break;
+    case 'target':
+      values = heatmap.target;
+      maxVal = heatmap.max_target;
+      break;
+    case 'kills':
+      values = heatmap.kills;
+      maxVal = heatmap.max_kills ?? 0;
+      break;
+    case 'deaths':
+      values = heatmap.deaths;
+      maxVal = heatmap.max_deaths ?? 0;
+      break;
+    case 'killers':
+      values = heatmap.killers;
+      maxVal = heatmap.max_killers ?? 0;
+      break;
+  }
 
   if (!values || values.length < size * size || maxVal <= 0) {
     cache.heatmapRef = heatmap;
@@ -1284,7 +1381,10 @@ export class TacticalScene3D {
   };
 
   private hasAutoCentered = false;
-  private lastScaleKey = '';
+  private lastLevelKey = '';
+  private worldAirBounds: MapBounds = DEFAULT_BOUNDS;
+  private worldTankBounds: MapBounds = DEFAULT_BOUNDS;
+  private lastGroundBaseY = 0;
 
   // Static groups (rebuilt only on signature change)
   private readonly mapGroup = new THREE.Group();
@@ -1394,12 +1494,8 @@ export class TacticalScene3D {
       (2 * Math.tan((FOV_DEG * Math.PI) / 360)) / Math.max(1, this.height);
   }
 
-  public resetCamera(bounds: MapBounds): void {
-    this.setPreset('iso', bounds);
-  }
-
-  public setPreset(preset: Camera3DPreset, bounds: MapBounds): void {
-    const b = sanitizeBounds(bounds);
+  public focusOnBounds(targetBounds: MapBounds, preset: Camera3DPreset = 'iso'): void {
+    const b = sanitizeBounds(targetBounds);
     const spanX = Math.max(100, b.map_max[0] - b.map_min[0]);
     const spanZ = Math.max(100, b.map_max[1] - b.map_min[1]);
     const span = Math.max(spanX, spanZ);
@@ -1424,6 +1520,53 @@ export class TacticalScene3D {
     this.clampDistance(b);
     this.hasAutoCentered = true;
     this.syncCameraTransform();
+  }
+
+  public resetCamera(bounds: MapBounds): void {
+    this.focusOnBounds(bounds, 'iso');
+  }
+
+  public setPreset(preset: Camera3DPreset, bounds: MapBounds): void {
+    if (!this.hasAutoCentered) {
+      this.focusOnBounds(bounds, preset);
+      return;
+    }
+
+    if (preset === 'top') {
+      this.camState.pitch = MAX_PITCH;
+    } else if (preset === 'low') {
+      this.camState.pitch = 0.28;
+    } else {
+      this.camState.pitch = DEFAULT_PITCH;
+    }
+
+    this.clampDistance(bounds);
+    this.syncCameraTransform();
+  }
+
+  public raycastGroundWorld(
+    screenX: number,
+    screenY: number
+  ): { x: number; y: number; z: number } | null {
+    if (this.disposed) return null;
+    this.ndcCursor.set(
+      (screenX / Math.max(1, this.width)) * 2 - 1,
+      -(screenY / Math.max(1, this.height)) * 2 + 1
+    );
+    this.raycaster.setFromCamera(this.ndcCursor, this.camera);
+    if (this.raycaster.ray.intersectPlane(this.groundPlane, this.rayHit)) {
+      const wx = this.rayHit.x;
+      const wz = -this.rayHit.z;
+      if (
+        Number.isFinite(wx) &&
+        Number.isFinite(wz) &&
+        Math.abs(wx) < 200000 &&
+        Math.abs(wz) < 200000
+      ) {
+        return { x: wx, y: this.lastGroundBaseY, z: wz };
+      }
+    }
+    return null;
   }
 
   public setAltScale(scale: number): void {
@@ -1452,10 +1595,17 @@ export class TacticalScene3D {
     this.syncCameraTransform();
   }
 
-  public panBy(deltaScreenX: number, deltaScreenY: number, bounds: MapBounds): void {
-    const b = sanitizeBounds(bounds);
-    const spanX = Math.max(100, b.map_max[0] - b.map_min[0]);
-    const spanZ = Math.max(100, b.map_max[1] - b.map_min[1]);
+  public panBy(deltaScreenX: number, deltaScreenY: number, panBounds: MapBounds): void {
+    const pb = sanitizeBounds(panBounds);
+    const ab = sanitizeBounds(this.worldAirBounds);
+    const minX = Math.min(pb.map_min[0], ab.map_min[0]);
+    const maxX = Math.max(pb.map_max[0], ab.map_max[0]);
+    const minZ = Math.min(pb.map_min[1], ab.map_min[1]);
+    const maxZ = Math.max(pb.map_max[1], ab.map_max[1]);
+
+    const panSpan = Math.max(100, pb.map_max[0] - pb.map_min[0], pb.map_max[1] - pb.map_min[1]);
+    const airSpan = Math.max(100, ab.map_max[0] - ab.map_min[0], ab.map_max[1] - ab.map_min[1]);
+    const pad = Math.max(panSpan, airSpan) * 0.65;
     const worldPerPx = this.camState.distance * this.pixelToWorldFactor;
 
     const sinY = Math.sin(this.camState.yaw);
@@ -1472,22 +1622,25 @@ export class TacticalScene3D {
     const dxWorld = (-deltaScreenX * rightX + deltaScreenY * vScale * fwdX) * worldPerPx;
     const dzWorld = (-deltaScreenX * rightZ + deltaScreenY * vScale * fwdZ) * worldPerPx;
 
-    const padX = spanX * 0.65;
-    const padZ = spanZ * 0.65;
-    this.camState.targetX = clamp(this.camState.targetX + dxWorld, b.map_min[0] - padX, b.map_max[0] + padX);
-    this.camState.targetZ = clamp(this.camState.targetZ + dzWorld, b.map_min[1] - padZ, b.map_max[1] + padZ);
+    this.camState.targetX = clamp(this.camState.targetX + dxWorld, minX - pad, maxX + pad);
+    this.camState.targetZ = clamp(this.camState.targetZ + dzWorld, minZ - pad, maxZ + pad);
     this.syncCameraTransform();
   }
 
-  private clampDistance(bounds: MapBounds): void {
-    const b = sanitizeBounds(bounds);
-    const span = Math.max(b.map_max[0] - b.map_min[0], b.map_max[1] - b.map_min[1]);
-    const minDist = Math.max(180, span * 0.06);
-    const maxDist = Math.max(25000, span * 4.5);
+  private clampDistance(focusBounds: MapBounds): void {
+    const fb = sanitizeBounds(focusBounds);
+    const tb = sanitizeBounds(this.worldTankBounds);
+    const ab = sanitizeBounds(this.worldAirBounds);
+    const focusSpan = Math.max(fb.map_max[0] - fb.map_min[0], fb.map_max[1] - fb.map_min[1]);
+    const tankSpan = Math.max(tb.map_max[0] - tb.map_min[0], tb.map_max[1] - tb.map_min[1]);
+    const airSpan = Math.max(ab.map_max[0] - ab.map_min[0], ab.map_max[1] - ab.map_min[1], focusSpan);
+
+    const minDist = Math.max(120, tankSpan * 0.05);
+    const maxDist = Math.max(45000, airSpan * 3.5);
     this.camState.distance = clamp(this.camState.distance, minDist, maxDist);
 
-    const near = Math.max(2, this.camState.distance * 0.004);
-    const far = Math.max(60000, span * 12, this.camState.distance * 6);
+    const near = Math.max(2, this.camState.distance * 0.003);
+    const far = Math.max(80000, airSpan * 12, this.camState.distance * 6);
     if (Math.abs(this.camera.near - near) > 0.5 || Math.abs(this.camera.far - far) > 100) {
       this.camera.near = near;
       this.camera.far = far;
@@ -1575,8 +1728,7 @@ export class TacticalScene3D {
     airBounds: MapBounds,
     tankImg: HTMLImageElement | null,
     airImg: HTMLImageElement | null,
-    mapMeta: MapMetaResponse | null | undefined,
-    mapScale: MapScale
+    mapMeta: MapMetaResponse | null | undefined
   ): void {
     const aBounds = mapMeta?.air_bounds ? sanitizeBounds(mapMeta.air_bounds) : airBounds;
     const tBounds = mapMeta?.bounds ? sanitizeBounds(mapMeta.bounds) : tankBounds;
@@ -1584,7 +1736,6 @@ export class TacticalScene3D {
     const hasTank = Boolean(tankImg && tankImg.complete && tankImg.naturalWidth > 0);
 
     const sig = [
-      mapScale,
       activeBounds.map_min.join(','),
       activeBounds.map_max.join(','),
       tBounds.map_min.join(','),
@@ -2067,7 +2218,6 @@ export class TacticalScene3D {
   private emitEnvironmentLines(
     activeBounds: MapBounds,
     tankBounds: MapBounds,
-    mapScale: MapScale,
     battleAreas: number[][][] | undefined,
     excludeAreas: number[][][] | undefined,
     showBarriers: boolean
@@ -2078,6 +2228,11 @@ export class TacticalScene3D {
     const maxZ = activeBounds.map_max[1];
     const spanX = Math.max(1, maxX - minX);
     const spanZ = Math.max(1, maxZ - minZ);
+    const tankSpan = Math.max(
+      100,
+      tankBounds.map_max[0] - tankBounds.map_min[0],
+      tankBounds.map_max[1] - tankBounds.map_min[1]
+    );
     const y = 0.45;
 
     let cols = Math.round(spanX / Math.max(1, activeBounds.grid_steps[0]));
@@ -2110,8 +2265,8 @@ export class TacticalScene3D {
       this.envLineBatch.addDashedSegment(minX, y + 0.08, 0, maxX, y + 0.08, 0, dashLen, dashLen * 0.7, gr, gg, gb, 0.34);
     }
 
-    // Glowing amber rectangle highlighting tank battlefield in aviation scale
-    if (mapScale === 'air') {
+    // Glowing amber rectangle highlighting tank battlefield when zoomed out
+    if (this.camState.distance > tankSpan * 2.2) {
       const tx0 = tankBounds.map_min[0];
       const tx1 = tankBounds.map_max[0];
       const tz0 = tankBounds.map_min[1];
@@ -2629,6 +2784,9 @@ export class TacticalScene3D {
           lines,
           accentColor: colorHex,
           jumpTime: proj.launch_t,
+          worldX: head.x,
+          worldY: head.y,
+          worldZ: head.z,
         });
       }
     } else {
@@ -2710,6 +2868,9 @@ export class TacticalScene3D {
         lines,
         accentColor: colorHex,
         jumpTime: proj.launch_t,
+        worldX: p0.x,
+        worldY: p0.y,
+        worldZ: p0.z,
       });
     }
   }
@@ -2908,6 +3069,9 @@ export class TacticalScene3D {
         lines,
         accentColor: colorHex,
         jumpTime: ev.launch_t ?? ev.t,
+        worldX: ev.actor_x,
+        worldY: ev.actor_y ?? groundBaseY,
+        worldZ: ev.actor_z,
       });
     }
   }
@@ -2942,7 +3106,7 @@ export class TacticalScene3D {
       helipads,
       filters.showZones,
       filters.showAirBases,
-      mapScale,
+      groundBaseY,
       altScale,
       drawables,
       hitTargets
@@ -2954,23 +3118,50 @@ export class TacticalScene3D {
     const targetPlayer = playersByUid.get(filters.targetPlayerUid) ?? battle.players[0] ?? null;
     const targetUid = targetPlayer?.uid ?? '';
     const targetTeam = targetPlayer?.team ?? 1;
+    const targetSquadId = targetPlayer?.squad_id ?? 0;
+    const isSquadmate = (player: PlayerSummary | undefined): boolean =>
+      Boolean(
+        player &&
+          player.uid !== targetUid &&
+          targetSquadId > 0 &&
+          player.team === targetTeam &&
+          player.squad_id === targetSquadId
+      );
+    const squadFilterActive = Boolean(
+      filters.onlySquad && targetSquadId > 0 && battle.players.some((p) => isSquadmate(p))
+    );
+    const focusActive = Boolean(filters.onlyTarget || squadFilterActive);
+    const isFocusUid = (uid?: string): boolean => {
+      if (!uid) return false;
+      if (uid === targetUid) return true;
+      if (squadFilterActive) return isSquadmate(playersByUid.get(uid));
+      return false;
+    };
 
     const orderedPlayers = [...battle.players].sort((a, b) => {
       if (a.uid === targetUid) return 1;
       if (b.uid === targetUid) return -1;
+      const aSquad = isSquadmate(a);
+      const bSquad = isSquadmate(b);
+      if (aSquad !== bSquad) return aSquad ? 1 : -1;
       return 0;
     });
 
     // Trails + Look cones + Live markers
     for (const player of orderedPlayers) {
       const isTarget = player.uid === targetUid;
+      const isSquad = isSquadmate(player);
       const isAlly = !isTarget && player.team === targetTeam;
+      if (filters.hiddenPlayerUids[player.uid]) continue;
       if (!isTarget) {
         if (filters.onlyTarget) continue;
-        if (isAlly && !filters.showAllies) continue;
-        if (!isAlly && !filters.showEnemies) continue;
+        if (squadFilterActive) {
+          if (!isSquad) continue;
+        } else {
+          if (isAlly && !filters.showAllies) continue;
+          if (!isAlly && !filters.showEnemies) continue;
+        }
       }
-      if (filters.hiddenPlayerUids[player.uid]) continue;
 
       const pts = battle.tracks[player.uid];
       if (!pts || pts.length === 0) continue;
@@ -2978,14 +3169,25 @@ export class TacticalScene3D {
       const sampled = sampleTrackAtTime(pts, currentTime);
       if (!sampled) continue;
 
-      const color = isTarget ? COLOR_TARGET : isAlly ? COLOR_ALLY : COLOR_ENEMY;
+      const color = isTarget
+        ? COLOR_TARGET
+        : isSquad
+          ? COLOR_SQUAD
+          : isAlly
+            ? COLOR_ALLY
+            : COLOR_ENEMY;
       const rawClass =
         sampled.vehicleClass ||
         player.vehicle_classes?.[sampled.vehicleIdx] ||
         player.vehicle_class ||
         'medium_tank';
       const vc = normalizeVehicleClass(rawClass);
-      const isAir = isAirVehicleClass(vc);
+      const unitIsAir = isAirVehicleClass(vc);
+      if (!isTarget && !focusActive) {
+        if (unitIsAir && !filters.showAir) continue;
+        if (!unitIsAir && !filters.showGround) continue;
+      }
+      const isAir = unitIsAir;
       const altMeters = Number.isFinite(sampled.y) ? Math.max(0, sampled.y - groundBaseY) : 0;
 
       // 3D Trail
@@ -3004,7 +3206,7 @@ export class TacticalScene3D {
         groundBaseY,
         altScale,
         colorHex: color,
-        alpha: isTarget ? 0.96 : 0.56,
+        alpha: isTarget ? 0.96 : isSquad ? 0.82 : 0.56,
         useRibbon: isTarget,
         ribbonHalfWidthPx: 1.5,
         maxGapSec: 16,
@@ -3022,7 +3224,7 @@ export class TacticalScene3D {
           isTarget ? 900 : 650
         );
         const halfFov = (isTarget ? 21 : 17) * (Math.PI / 180);
-        const innerA = isTarget ? 0.44 : 0.28;
+        const innerA = isTarget ? 0.44 : isSquad ? 0.34 : 0.28;
         this.areaBatch.addLookCone(
           sampled.x,
           sy3 + 0.2,
@@ -3039,7 +3241,7 @@ export class TacticalScene3D {
 
         const rayX = sampled.x + Math.sin(sampled.lookYaw) * coneLen * 0.92;
         const rayZ = -sampled.z - Math.cos(sampled.lookYaw) * coneLen * 0.92;
-        const [rr, rg, rb] = hexToLinearRGB(isTarget ? '#fde68a' : '#e2e8f0');
+        const [rr, rg, rb] = hexToLinearRGB(isTarget ? '#fde68a' : isSquad ? '#86efac' : '#e2e8f0');
         this.brightLineBatch.addSegment(
           sampled.x,
           sy3 + 0.3,
@@ -3050,7 +3252,7 @@ export class TacticalScene3D {
           rr,
           rg,
           rb,
-          isTarget ? 0.78 : 0.38
+          isTarget ? 0.78 : isSquad ? 0.55 : 0.38
         );
       }
 
@@ -3081,16 +3283,20 @@ export class TacticalScene3D {
       const proj = this.projectPoint(sampled.x, sy3, -sampled.z);
       if (!proj) continue;
 
-      const markerColor = !sampled.alive ? getWreckColor(isTarget, isAlly) : color;
+      const markerColor = !sampled.alive
+        ? isSquad
+          ? COLOR_SQUAD_WRECK
+          : getWreckColor(isTarget, isAlly)
+        : color;
       const heading = this.projectHeadingYaw(sampled.x, sy3, sampled.z, sampled.hullYaw);
       const showLabel =
         sampled.alive &&
-        (isTarget || (mapScale === 'air' && isAir) || this.camState.distance < span * 0.88);
+        (isTarget || isSquad || (mapScale === 'air' && isAir) || this.camState.distance < span * 0.88);
 
       drawables.push({
         kind: 'player',
         ndcZ: proj.ndcZ,
-        priority: isTarget ? 100 : sampled.alive ? 70 : 40,
+        priority: isTarget ? 100 : isSquad ? 85 : sampled.alive ? 70 : 40,
         sx: proj.sx,
         sy: proj.sy,
         color: markerColor,
@@ -3105,7 +3311,7 @@ export class TacticalScene3D {
       });
 
       const veh = player.vehicles?.[sampled.vehicleIdx] || player.vehicles?.[0] || '';
-      const roleLabel = isTarget ? 'Целевой игрок' : isAlly ? 'Союзник' : 'Противник';
+      const roleLabel = isTarget ? 'Целевой игрок' : isSquad ? 'Отряд' : isAlly ? 'Союзник' : 'Противник';
       const lines = [
         `${roleLabel} · Команда ${player.team}`,
         `Класс: ${getVehicleClassLabelRu(vc)}`,
@@ -3124,49 +3330,67 @@ export class TacticalScene3D {
         title: player.name,
         lines,
         accentColor: markerColor,
+        worldX: sampled.x,
+        worldY: sampled.y,
+        worldZ: sampled.z,
       });
     }
 
     // Projectiles
     const renderedProjIds = new Set<string>();
+    const focusLinkedProjIds = new Set<string>();
+    if (focusActive && battle.events && battle.events.length > 0) {
+      for (const ev of battle.events) {
+        if (ev.projectile_id && (isFocusUid(ev.actor_uid) || isFocusUid(ev.target_uid))) {
+          focusLinkedProjIds.add(ev.projectile_id);
+        }
+      }
+    }
     if (filters.showShotLines && battle.projectiles && battle.projectiles.length > 0) {
       for (const proj of battle.projectiles) {
+        renderedProjIds.add(proj.id);
+        if (!isProjectileAllowed(proj.kind, filters)) continue;
         if (proj.launch_t > currentTime) continue;
         if (tailSec != null && Math.max(proj.launch_t, proj.end_t) < minTime) continue;
         if (!proj.points || proj.points.length === 0) continue;
 
         const isOwnerTarget = Boolean(proj.owner_uid && proj.owner_uid === targetUid);
         const ownerPlayer = proj.owner_uid ? playersByUid.get(proj.owner_uid) : undefined;
+        const isOwnerSquad = isSquadmate(ownerPlayer);
         const ownerTeam = ownerPlayer?.team ?? proj.team ?? 0;
         const isOwnerAlly = !isOwnerTarget && ownerTeam > 0 && ownerTeam === targetTeam;
 
-        if (filters.onlyTarget) {
-          if (!isOwnerTarget) continue;
+        if (focusActive) {
+          if (!isFocusUid(proj.owner_uid) && !focusLinkedProjIds.has(proj.id)) continue;
+          if (isFocusUid(proj.owner_uid) && proj.owner_uid && filters.hiddenPlayerUids[proj.owner_uid]) {
+            continue;
+          }
         } else {
+          if (proj.owner_uid && filters.hiddenPlayerUids[proj.owner_uid]) continue;
           if (!isOwnerTarget && ownerTeam > 0) {
             if (isOwnerAlly && !filters.showAllies) continue;
             if (!isOwnerAlly && !filters.showEnemies) continue;
           }
-          if (proj.owner_uid && filters.hiddenPlayerUids[proj.owner_uid]) continue;
         }
 
         const color = isOwnerTarget
           ? COLOR_TARGET
-          : isOwnerAlly
-            ? proj.kind === 'sam_atgm'
-              ? COLOR_TEAL
-              : COLOR_ALLY
-            : COLOR_ENEMY;
+          : isOwnerSquad
+            ? COLOR_SQUAD
+            : isOwnerAlly
+              ? proj.kind === 'sam_atgm'
+                ? COLOR_TEAL
+                : COLOR_ALLY
+              : COLOR_ENEMY;
 
         this.emitProjectile3D(proj, currentTime, groundBaseY, altScale, color, drawables, hitTargets, {
           baseAlpha: 0.56,
         });
-        renderedProjIds.add(proj.id);
       }
     }
 
     // Unguided shot lines
-    if (filters.showShotLines && battle.events && battle.events.length > 0) {
+    if (filters.showShotLines && filters.showGunShots && battle.events && battle.events.length > 0) {
       for (const ev of battle.events) {
         if (ev.type !== 'kill' || !ev.has_actor_pos) continue;
         if (ev.projectile_id && renderedProjIds.has(ev.projectile_id)) continue;
@@ -3174,21 +3398,27 @@ export class TacticalScene3D {
         if (tailSec != null && ev.t < minTime) continue;
 
         const isActorTarget = Boolean(ev.actor_uid && ev.actor_uid === targetUid);
-        const isVictimTarget = Boolean(ev.target_uid && ev.target_uid === targetUid);
         const actorPlayer = ev.actor_uid ? playersByUid.get(ev.actor_uid) : undefined;
+        const isActorSquad = isSquadmate(actorPlayer);
         const isActorAlly = !isActorTarget && actorPlayer ? actorPlayer.team === targetTeam : false;
 
-        if (filters.onlyTarget) {
-          if (!isActorTarget && !isVictimTarget) continue;
+        if (focusActive) {
+          if (!isFocusUid(ev.actor_uid) && !isFocusUid(ev.target_uid)) continue;
         } else {
+          if (ev.actor_uid && filters.hiddenPlayerUids[ev.actor_uid]) continue;
           if (!isActorTarget && actorPlayer) {
             if (isActorAlly && !filters.showAllies) continue;
             if (!isActorAlly && !filters.showEnemies) continue;
           }
-          if (ev.actor_uid && filters.hiddenPlayerUids[ev.actor_uid]) continue;
         }
 
-        const color = isActorTarget ? COLOR_TARGET : isActorAlly ? COLOR_ALLY : COLOR_ENEMY;
+        const color = isActorTarget
+          ? COLOR_TARGET
+          : isActorSquad
+            ? COLOR_SQUAD
+            : isActorAlly
+              ? COLOR_ALLY
+              : COLOR_ENEMY;
         this.emitShotArc3D(ev, currentTime, groundBaseY, altScale, color, drawables, hitTargets, {
           baseAlpha: 0.54,
         });
@@ -3201,6 +3431,13 @@ export class TacticalScene3D {
         if (ev.t > currentTime) continue;
         if (tailSec != null && ev.t < minTime) continue;
         if (ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture') continue;
+        if (focusActive) {
+          if (!isFocusUid(ev.actor_uid) && !isFocusUid(ev.target_uid)) continue;
+        } else if (ev.actor_uid || ev.target_uid) {
+          const actorHidden = !ev.actor_uid || Boolean(filters.hiddenPlayerUids[ev.actor_uid]);
+          const targetHidden = !ev.target_uid || Boolean(filters.hiddenPlayerUids[ev.target_uid]);
+          if (actorHidden && targetHidden) continue;
+        }
 
         const ey3 = toY3(ev.y ?? groundBaseY, groundBaseY, altScale) + 1.4;
         const proj = this.projectPoint(ev.x, ey3, -ev.z);
@@ -3242,6 +3479,9 @@ export class TacticalScene3D {
           accentColor:
             ev.type === 'death' ? COLOR_ENEMY : ev.type === 'capture' ? COLOR_CAPTURE : COLOR_AMBER,
           jumpTime: ev.t,
+          worldX: ev.x,
+          worldY: ev.y ?? groundBaseY,
+          worldZ: ev.z,
         });
       }
     }
@@ -3257,14 +3497,16 @@ export class TacticalScene3D {
         const victimUid = ev.target_uid || (ev.type === 'death' ? ev.actor_uid : '');
         const victimPlayer = victimUid ? playersByUid.get(victimUid) : undefined;
         const isVictimTarget = Boolean(victimUid && victimUid === targetUid);
+        const isVictimSquad = isSquadmate(victimPlayer);
         const isVictimAlly = victimPlayer ? victimPlayer.team === targetTeam : false;
 
-        if (!isVictimTarget) {
-          if (filters.onlyTarget) continue;
-          if (victimPlayer) {
+        if (focusActive) {
+          if (!isFocusUid(victimUid) && !isFocusUid(ev.actor_uid)) continue;
+        } else {
+          if (victimPlayer && filters.hiddenPlayerUids[victimPlayer.uid]) continue;
+          if (!isVictimTarget && victimPlayer) {
             if (isVictimAlly && !filters.showAllies) continue;
             if (!isVictimAlly && !filters.showEnemies) continue;
-            if (filters.hiddenPlayerUids[victimPlayer.uid]) continue;
           }
         }
 
@@ -3284,7 +3526,14 @@ export class TacticalScene3D {
         }
 
         const wreckVc = normalizeVehicleClass(wreckVcRaw);
-        const wreckColor = getWreckColor(isVictimTarget, isVictimAlly);
+        if (!isVictimTarget && !focusActive) {
+          const wreckIsAir = isAirVehicleClass(wreckVc);
+          if (wreckIsAir && !filters.showAir) continue;
+          if (!wreckIsAir && !filters.showGround) continue;
+        }
+        const wreckColor = isVictimSquad
+          ? COLOR_SQUAD_WRECK
+          : getWreckColor(isVictimTarget, isVictimAlly);
         const wy3 = toY3(wreckY, groundBaseY, altScale) + 0.8;
         const proj = this.projectPoint(ev.x, wy3, -ev.z);
         if (!proj) continue;
@@ -3318,8 +3567,17 @@ export class TacticalScene3D {
           radius: 9,
           title: `Подбит: ${victimLabel}`,
           lines,
-          accentColor: isVictimTarget ? COLOR_TARGET : isVictimAlly ? COLOR_ALLY : COLOR_ENEMY,
+          accentColor: isVictimTarget
+            ? COLOR_TARGET
+            : isVictimSquad
+              ? COLOR_SQUAD
+              : isVictimAlly
+                ? COLOR_ALLY
+                : COLOR_ENEMY,
           jumpTime: ev.t,
+          worldX: ev.x,
+          worldY: wreckY,
+          worldZ: ev.z,
         });
       }
     }
@@ -3350,11 +3608,12 @@ export class TacticalScene3D {
       helipads,
       filters.showZones,
       filters.showAirBases,
-      mapScale,
+      groundBaseY,
       altScale,
       drawables,
       hitTargets
     );
+    void mapScale;
 
     const tracks = overlay.player_tracks ?? [];
     const hoveredId = filters.hoveredSessionId;
@@ -3542,6 +3801,9 @@ export class TacticalScene3D {
               `Время: ${formatTime(currentTime)} / ${formatTime(tr.duration_sec || lastPt.t)}`,
             ].filter(Boolean),
             accentColor: color,
+            worldX: sampled.x,
+            worldY: sampled.y,
+            worldZ: sampled.z,
           });
         }
       } else if (
@@ -3574,6 +3836,9 @@ export class TacticalScene3D {
             ],
             accentColor: color,
             jumpTime: lastPt.t,
+            worldX: lastPt.x,
+            worldY: lastPt.y,
+            worldZ: lastPt.z,
           });
         }
       }
@@ -3584,6 +3849,8 @@ export class TacticalScene3D {
     if (filters.showShotLines && overlay.projectiles && overlay.projectiles.length > 0) {
       const visibleProjs: OverlayProjectileTrack[] = [];
       for (const proj of overlay.projectiles) {
+        renderedOverlayProjIds.add(`${proj.session_id}:${proj.id}`);
+        if (!isProjectileAllowed(proj.kind, filters)) continue;
         if (filters.hiddenSessionIds[proj.session_id]) continue;
         if (filters.myActionsOnly && !proj.is_target_owner) continue;
         if (filters.trailMode !== 'full' && proj.launch_t > currentTime) continue;
@@ -3617,12 +3884,11 @@ export class TacticalScene3D {
             battleLabel: `Бой ${battleNum}`,
           }
         );
-        renderedOverlayProjIds.add(`${proj.session_id}:${proj.id}`);
       }
     }
 
     // Overlay unguided shot lines
-    if (filters.showShotLines && overlay.events && overlay.events.length > 0) {
+    if (filters.showShotLines && filters.showGunShots && overlay.events && overlay.events.length > 0) {
       const shotEvents: OverlayEvent[] = [];
       for (const ev of overlay.events) {
         if (ev.type !== 'kill' || !ev.has_actor_pos) continue;
@@ -3721,6 +3987,9 @@ export class TacticalScene3D {
           lines,
           accentColor: isMyDeath ? COLOR_ENEMY : isMyCapture ? COLOR_CAPTURE : battleColor,
           jumpTime: ev.t,
+          worldX: ev.x,
+          worldY: ev.y ?? groundBaseY,
+          worldZ: ev.z,
         });
       }
     }
@@ -3733,11 +4002,19 @@ export class TacticalScene3D {
     helipads: Helipad[] | undefined,
     showZones: boolean,
     showAirBases: boolean,
-    mapScale: MapScale,
+    groundBaseY: number,
     altScale: number,
     drawables: ProjectedDrawable[],
     hitTargets: HoverTarget[]
   ): void {
+    const tankSpan = Math.max(
+      100,
+      this.worldTankBounds.map_max[0] - this.worldTankBounds.map_min[0],
+      this.worldTankBounds.map_max[1] - this.worldTankBounds.map_min[1]
+    );
+    const showHeliLabel =
+      this.camState.distance > tankSpan * 1.8 || this.camState.distance < tankSpan * 0.9;
+
     if (showZones && zones) {
       for (const z of zones) {
         if (z.kind === 'capture') {
@@ -3777,6 +4054,9 @@ export class TacticalScene3D {
               `Координаты: X ${Math.round(z.x)} м, Z ${Math.round(z.z)} м`,
             ],
             accentColor: badgeStroke,
+            worldX: z.x,
+            worldY: groundBaseY,
+            worldZ: z.z,
           });
         } else if (z.kind === 'spawn_t1' || z.kind === 'spawn_t2') {
           const isT1 = z.kind === 'spawn_t1' || z.team === 1;
@@ -3828,6 +4108,9 @@ export class TacticalScene3D {
               `X ${Math.round(af.x)} м, Z ${Math.round(af.z)} м`,
             ].filter(Boolean),
             accentColor: teamColor,
+            worldX: af.x,
+            worldY: groundBaseY,
+            worldZ: af.z,
           });
         }
       }
@@ -3846,7 +4129,7 @@ export class TacticalScene3D {
             sy: proj.sy,
             color: teamColor,
             alpha: 1,
-            subLabel: mapScale === 'air' ? `Вертодром К${hp.team}` : undefined,
+            subLabel: showHeliLabel ? `Вертодром К${hp.team}` : undefined,
           });
 
           hitTargets.push({
@@ -3861,16 +4144,124 @@ export class TacticalScene3D {
               `X ${Math.round(hp.x)} м, Z ${Math.round(hp.z)} м`,
             ],
             accentColor: teamColor,
+            worldX: hp.x,
+            worldY: groundBaseY,
+            worldZ: hp.z,
           });
         }
       }
     }
   }
 
+  private drawRulerOverlay2D(
+    ctx: CanvasRenderingContext2D,
+    ruler: RulerState | undefined,
+    groundBaseY: number,
+    altScale: number
+  ): void {
+    if (!ruler?.active || !ruler.p1) return;
+
+    const drawBadge = (sx: number, sy: number, text: string, strokeColor: string) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 10, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(11, 18, 32, 0.94)';
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = strokeColor;
+      ctx.stroke();
+
+      ctx.font = '800 10.5px ui-sans-serif, system-ui, sans-serif';
+      ctx.fillStyle = strokeColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, sx, sy + 0.5);
+      ctx.restore();
+    };
+
+    const p1 = ruler.p1;
+    const y1 = toY3(p1.y, groundBaseY, altScale) + 1.5;
+    const pp1 = this.projectPoint(p1.x, y1, -p1.z);
+
+    if (ruler.p2) {
+      const p2 = ruler.p2;
+      const y2 = toY3(p2.y, groundBaseY, altScale) + 1.5;
+      const pp2 = this.projectPoint(p2.x, y2, -p2.z);
+
+      if (pp1) drawBadge(pp1.sx, pp1.sy, 'A', '#22d3ee');
+      if (pp2) drawBadge(pp2.sx, pp2.sy, 'B', '#fde047');
+
+      const midX = (p1.x + p2.x) * 0.5;
+      const midY = (y1 + y2) * 0.5;
+      const midZ = (p1.z + p2.z) * 0.5;
+      const pm =
+        this.projectPoint(midX, midY, -midZ) ??
+        (pp1 && pp2 ? { sx: (pp1.sx + pp2.sx) * 0.5, sy: (pp1.sy + pp2.sy) * 0.5, ndcZ: 0 } : null);
+
+      if (pm) {
+        const dx = p2.x - p1.x;
+        const dz = p2.z - p1.z;
+        const dH = p2.y - p1.y;
+        const horizDist = Math.hypot(dx, dz);
+        const dist3D = Math.hypot(dx, dH, dz);
+        const bearingDeg = Math.round(((Math.atan2(dx, dz) * 180) / Math.PI + 360) % 360);
+        const hasVert = Math.abs(dH) >= 5;
+        const elevDeg = Math.round((Math.atan2(dH, Math.max(0.001, horizDist)) * 180) / Math.PI);
+
+        const line1 = `${formatMeters(horizDist)} · ${bearingDeg}°`;
+        const line2 = hasVert
+          ? `3D: ${formatMeters(dist3D)} · ΔH: ${dH >= 0 ? '+' : ''}${Math.round(dH)} м · Угол: ${elevDeg}°`
+          : '';
+
+        ctx.save();
+        ctx.font = '700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        let maxW = ctx.measureText(line1).width;
+        if (line2) {
+          ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+          maxW = Math.max(maxW, ctx.measureText(line2).width);
+        }
+
+        const padX = 9;
+        const padY = 5;
+        const boxW = maxW + padX * 2;
+        const boxH = hasVert ? 38 : 23;
+        const bx = clamp(pm.sx - boxW * 0.5, 10, Math.max(10, this.width - boxW - 10));
+        const by = clamp(pm.sy - boxH - 12, 10, Math.max(10, this.height - boxH - 10));
+
+        ctx.fillStyle = 'rgba(8, 12, 20, 0.92)';
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.78)';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, boxW, boxH, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.font = '700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(line1, bx + boxW * 0.5, by + padY);
+
+        if (line2) {
+          ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+          ctx.fillStyle = '#fde047';
+          ctx.fillText(line2, bx + boxW * 0.5, by + padY + 16);
+        }
+        ctx.restore();
+      }
+    } else if (pp1) {
+      drawBadge(pp1.sx, pp1.sy, 'A', '#22d3ee');
+    }
+  }
+
   private drawOverlay2D(
     drawables: ProjectedDrawable[],
     hitTargets: HoverTarget[],
-    cursorScreen: { x: number; y: number } | null
+    cursorScreen: { x: number; y: number } | null,
+    tankBounds: MapBounds,
+    ruler: RulerState | undefined,
+    groundBaseY: number,
+    altScale: number
   ): void {
     const ctx = this.overlayCtx;
     if (!ctx) return;
@@ -4219,7 +4610,7 @@ export class TacticalScene3D {
                 nextX - 3,
                 ly,
                 d.label,
-                d.isTarget ? '#fde68a' : '#e2e8f0',
+                d.isTarget ? '#fde68a' : d.color === COLOR_SQUAD ? '#86efac' : '#e2e8f0',
                 'rgba(8, 12, 18, 0.84)',
                 undefined,
                 font
@@ -4245,6 +4636,38 @@ export class TacticalScene3D {
       ctx.restore();
     }
 
+    // Auto-show "Танковая зона" pill when zoomed out
+    const tankSpan = Math.max(
+      100,
+      tankBounds.map_max[0] - tankBounds.map_min[0],
+      tankBounds.map_max[1] - tankBounds.map_min[1]
+    );
+    if (this.camState.distance > tankSpan * 2.2) {
+      const tcx = (tankBounds.map_min[0] + tankBounds.map_max[0]) * 0.5;
+      const tczNorth = tankBounds.map_max[1];
+      const projTz = this.projectPoint(tcx, Y_AREA_FILL + 1.0, -tczNorth);
+      if (projTz) {
+        const text = 'Танковая зона';
+        ctx.save();
+        ctx.font = '700 10px ui-sans-serif, system-ui, sans-serif';
+        const w = ctx.measureText(text).width + 8;
+        drawPill(
+          ctx,
+          projTz.sx - w * 0.5,
+          projTz.sy - 11,
+          text,
+          '#fde68a',
+          'rgba(15, 23, 42, 0.88)',
+          'rgba(251, 191, 36, 0.6)',
+          '700 10px ui-sans-serif, system-ui, sans-serif'
+        );
+        ctx.restore();
+      }
+    }
+
+    // 3D Ruler endpoint badges and measurement readout pill
+    this.drawRulerOverlay2D(ctx, ruler, groundBaseY, altScale);
+
     // Hover tooltip
     if (cursorScreen) {
       const best = findHoverTarget(cursorScreen.x, cursorScreen.y, hitTargets);
@@ -4265,19 +4688,11 @@ export class TacticalScene3D {
 
     let coordText = 'Курсор вне карты';
     if (cursorScreen) {
-      this.ndcCursor.set(
-        (cursorScreen.x / Math.max(1, this.width)) * 2 - 1,
-        -(cursorScreen.y / Math.max(1, this.height)) * 2 + 1
-      );
-      this.raycaster.setFromCamera(this.ndcCursor, this.camera);
-      if (this.raycaster.ray.intersectPlane(this.groundPlane, this.rayHit)) {
-        const wx = this.rayHit.x;
-        const wz = -this.rayHit.z;
-        if (Math.abs(wx) < 200000 && Math.abs(wz) < 200000) {
-          const sx = wx >= 0 ? `+${Math.round(wx)}` : `${Math.round(wx)}`;
-          const sz = wz >= 0 ? `+${Math.round(wz)}` : `${Math.round(wz)}`;
-          coordText = `X: ${sx} м  Z: ${sz} м`;
-        }
+      const hit = this.raycastGroundWorld(cursorScreen.x, cursorScreen.y);
+      if (hit) {
+        const sx = hit.x >= 0 ? `+${Math.round(hit.x)}` : `${Math.round(hit.x)}`;
+        const sz = hit.z >= 0 ? `+${Math.round(hit.z)}` : `${Math.round(hit.z)}`;
+        coordText = `X: ${sx} м  Z: ${sz} м`;
       }
     }
 
@@ -4387,15 +4802,21 @@ export class TacticalScene3D {
       mapMeta: state.mapMeta,
     });
 
-    const scaleKey = `${state.mode}:${state.mapScale}:${activeBounds.map_min.join(',')}:${activeBounds.map_max.join(',')}`;
-    if (!this.hasAutoCentered || scaleKey !== this.lastScaleKey) {
-      this.resetCamera(activeBounds);
-      this.lastScaleKey = scaleKey;
+    this.worldAirBounds = sanitizeBounds(airBounds);
+    this.worldTankBounds = sanitizeBounds(tankBounds);
+
+    const levelKey = `${state.mode}:${this.worldTankBounds.map_min.join(',')}:${this.worldTankBounds.map_max.join(',')}`;
+    if (!this.hasAutoCentered || levelKey !== this.lastLevelKey) {
+      this.focusOnBounds(activeBounds, 'iso');
+      this.lastLevelKey = levelKey;
+    } else {
+      this.clampDistance(activeBounds);
     }
 
     this.syncCameraTransform();
 
     const groundBaseY = this.getGroundBaseY(state);
+    this.lastGroundBaseY = groundBaseY;
     const altScale = this.camState.altScale;
 
     this.rebuildMapPlanes(
@@ -4404,8 +4825,7 @@ export class TacticalScene3D {
       airBounds,
       state.tankMapImage,
       state.airMapImage,
-      state.mapMeta,
-      state.mapScale
+      state.mapMeta
     );
     this.updateHeatmapPlane(state);
 
@@ -4493,7 +4913,6 @@ export class TacticalScene3D {
     this.emitEnvironmentLines(
       activeBounds,
       tankBounds,
-      state.mapScale,
       battleAreas,
       excludeAreas,
       showBarriers
@@ -4535,6 +4954,76 @@ export class TacticalScene3D {
       );
     }
 
+    // 3D Ruler geometry
+    if (state.ruler?.active && state.ruler.p1) {
+      const p1 = state.ruler.p1;
+      const y1 = toY3(p1.y, groundBaseY, altScale) + 1.5;
+      const [rr, rg, rb] = hexToLinearRGB('#22d3ee');
+      const [gr, gg, gb] = hexToLinearRGB('#fde047');
+
+      if (state.ruler.p2) {
+        const p2 = state.ruler.p2;
+        const y2 = toY3(p2.y, groundBaseY, altScale) + 1.5;
+
+        this.ribbonBatch.addBillboardSegment(
+          p1.x,
+          y1,
+          -p1.z,
+          p2.x,
+          y2,
+          -p2.z,
+          this.camWorldX,
+          this.camWorldY,
+          this.camWorldZ,
+          this.pixelToWorldFactor,
+          1.7,
+          rr,
+          rg,
+          rb,
+          0.98
+        );
+
+        this.glowPointBatch.addPoint(p1.x, y1, -p1.z, rr, rg, rb, 0.95);
+        this.glowPointBatch.addPoint(p2.x, y2, -p2.z, gr, gg, gb, 0.95);
+
+        if (Math.abs(p2.y - p1.y) >= 5) {
+          const horizDist = Math.hypot(p2.x - p1.x, p2.z - p1.z);
+          const vDash = clamp(Math.abs(y2 - y1) * 0.1, 3, 250);
+          const hDash = clamp(horizDist * 0.03, 15, 400);
+          this.softLineBatch.addDashedSegment(
+            p2.x,
+            y1,
+            -p2.z,
+            p2.x,
+            y2,
+            -p2.z,
+            vDash,
+            vDash * 0.65,
+            gr,
+            gg,
+            gb,
+            0.7
+          );
+          this.softLineBatch.addDashedSegment(
+            p1.x,
+            y1,
+            -p1.z,
+            p2.x,
+            y1,
+            -p2.z,
+            hDash,
+            hDash * 0.65,
+            rr,
+            rg,
+            rb,
+            0.55
+          );
+        }
+      } else {
+        this.glowPointBatch.addPoint(p1.x, y1, -p1.z, rr, rg, rb, 0.95);
+      }
+    }
+
     // Flush dynamic batches to GPU
     this.areaBatch.flush();
     this.envLineBatch.flush();
@@ -4548,7 +5037,15 @@ export class TacticalScene3D {
     this.renderer.render(this.scene, this.camera);
 
     // Render synced sharp 2D overlay
-    this.drawOverlay2D(drawables, hitTargets, state.cursorScreen);
+    this.drawOverlay2D(
+      drawables,
+      hitTargets,
+      state.cursorScreen,
+      tankBounds,
+      state.ruler,
+      groundBaseY,
+      altScale
+    );
 
     return { hitTargets };
   }

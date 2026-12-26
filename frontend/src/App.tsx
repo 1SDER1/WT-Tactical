@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   deleteBattle,
+  deleteBattles,
   fetchOverlay,
   getBattle,
+  getHealth,
   getMapImageUrl,
   getMapMeta,
   harvestMap,
   importByUrl,
   listBattles,
+  upgradeLocalReplays,
 } from './api/client';
 import { TacticalMapCanvas, TacticalMapHandle } from './canvas/TacticalMapCanvas';
 import { BattleSidebar } from './components/BattleSidebar';
@@ -17,16 +20,16 @@ import { ImportModal } from './components/ImportModal';
 import { MapUploadModal } from './components/MapUploadModal';
 import { RightPanel } from './components/RightPanel';
 import { TimelineBar, TimelineBarHandle } from './components/TimelineBar';
-import type {
-  AppMode,
-  BattleMeta,
-  BattleRecord,
-  MapMetaResponse,
-  MapScale,
-  OverlayFilters,
-  OverlayResponse,
-  SingleBattleFilters,
-  ViewMode,
+import {
+  CURRENT_PARSER_ENGINE,
+  type AppMode,
+  type BattleMeta,
+  type BattleRecord,
+  type MapMetaResponse,
+  type OverlayFilters,
+  type OverlayResponse,
+  type SingleBattleFilters,
+  type ViewMode,
 } from './types/api';
 import { extractServerSessionId } from './utils/format';
 
@@ -39,11 +42,18 @@ interface ToastMessage {
 const DEFAULT_SINGLE_FILTERS: SingleBattleFilters = {
   targetPlayerUid: '',
   onlyTarget: false,
+  onlySquad: false,
   showAllies: true,
   showEnemies: true,
+  showGround: true,
+  showAir: true,
   showLookCones: true,
   showEvents: true,
   showShotLines: true,
+  showProjSamAtgm: true,
+  showProjBombs: true,
+  showProjMissiles: true,
+  showGunShots: true,
   showWrecks: true,
   showZones: true,
   showBarriers: true,
@@ -59,6 +69,7 @@ const DEFAULT_OVERLAY_FILTERS: OverlayFilters = {
   heatmapOpacity: 0.72,
   teamFilter: 0,
   missionMode: '',
+  missionVariant: '',
   vehicles: [],
   tMinMin: 0,
   tMaxMin: 25,
@@ -68,6 +79,10 @@ const DEFAULT_OVERLAY_FILTERS: OverlayFilters = {
   myActionsOnly: true,
   showEvents: true,
   showShotLines: true,
+  showProjSamAtgm: true,
+  showProjBombs: true,
+  showProjMissiles: true,
+  showGunShots: true,
   showZones: true,
   showBarriers: true,
   showAirBases: true,
@@ -110,12 +125,32 @@ function findMostCommonPlayer(battles: BattleMeta[]): string {
   return best;
 }
 
+function pickDominantVariant(list: BattleMeta[]): string {
+  const counts = new Map<string, number>();
+  for (const b of list) {
+    const v = b.mission_variant?.trim() ?? '';
+    if (!v) continue;
+    counts.set(v, (counts.get(v) ?? 0) + 1);
+  }
+  let best = '';
+  let bestCount = 0;
+  for (const [v, c] of counts.entries()) {
+    if (c > bestCount) {
+      best = v;
+      bestCount = c;
+    }
+  }
+  return best;
+}
+
 export function App() {
   const [mode, setMode] = useState<AppMode>('single');
   const [viewMode, setViewMode] = useState<ViewMode>('2d');
-  const [mapScale, setMapScale] = useState<MapScale>('tank');
   const [battles, setBattles] = useState<BattleMeta[]>([]);
   const [loadingList, setLoadingList] = useState(true);
+  const [currentParserEngine, setCurrentParserEngine] = useState<string>(CURRENT_PARSER_ENGINE);
+  const [upgradingLocal, setUpgradingLocal] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
 
   // Sidebar search & filters
   const [searchPlayer, setSearchPlayer] = useState('');
@@ -199,9 +234,24 @@ export function App() {
     void refreshBattles();
   }, [refreshBattles]);
 
-  // Load full BattleRecord when selectedSessionId changes (and reset mapScale to 'tank')
   useEffect(() => {
-    setMapScale('tank');
+    let cancelled = false;
+    getHealth()
+      .then((res) => {
+        if (!cancelled && res.parser_engine) {
+          setCurrentParserEngine(res.parser_engine);
+        }
+      })
+      .catch(() => {
+        // Fallback to CURRENT_PARSER_ENGINE
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load full BattleRecord when selectedSessionId changes
+  useEffect(() => {
     if (!selectedSessionId) {
       setActiveBattle(null);
       return;
@@ -222,6 +272,7 @@ export function App() {
         setSingleFilters((prev) => ({
           ...prev,
           targetPlayerUid: defaultTarget,
+          onlySquad: false,
           hiddenPlayerUids: {},
         }));
         const startT = rec.telemetry_quality.has_positions
@@ -268,24 +319,31 @@ export function App() {
             }
           }
         }
-        const sameMapBattles = counts.get(targetLvl) ?? [];
+        const allSameMap = counts.get(targetLvl) ?? [];
+        const dominantVariant =
+          activeBattle?.level_id === targetLvl && activeBattle.mission_variant
+            ? activeBattle.mission_variant
+            : pickDominantVariant(allSameMap);
+        const sameMapBattles = dominantVariant
+          ? allSameMap.filter((b) => b.mission_variant === dominantVariant)
+          : allSameMap;
         if (targetLvl && sameMapBattles.length > 0) {
           const levelChanged = targetLvl !== overlayLevelId;
           setOverlayLevelId(targetLvl);
           setOverlaySelectedIds(sameMapBattles.map((b) => b.session_id));
           const common = !overlayFilters.playerName ? findMostCommonPlayer(sameMapBattles) : '';
-          if (levelChanged || common) {
-            setOverlayFilters((prev) => ({
-              ...prev,
-              ...(levelChanged ? { missionMode: '', vehicles: [] } : {}),
-              ...(common ? { playerName: common } : {}),
-            }));
-          }
+          setOverlayFilters((prev) => ({
+            ...prev,
+            ...(levelChanged ? { missionMode: '', vehicles: [], hiddenSessionIds: {} } : {}),
+            missionVariant: dominantVariant,
+            ...(common ? { playerName: common } : {}),
+          }));
         }
       }
     },
     [
       activeBattle?.level_id,
+      activeBattle?.mission_variant,
       battles,
       overlayFilters.playerName,
       overlayLevelId,
@@ -311,6 +369,7 @@ export function App() {
         player_name: overlayFilters.playerName.trim(),
         team_filter: overlayFilters.teamFilter,
         mission_mode: overlayFilters.missionMode || undefined,
+        mission_variant: overlayFilters.missionVariant || undefined,
         vehicles: overlayFilters.vehicles.length > 0 ? overlayFilters.vehicles : undefined,
         t_min: Math.max(0, overlayFilters.tMinMin * 60),
         t_max: Math.max(overlayFilters.tMinMin * 60 + 10, overlayFilters.tMaxMin * 60),
@@ -354,6 +413,7 @@ export function App() {
     overlayFilters.playerName,
     overlayFilters.teamFilter,
     overlayFilters.missionMode,
+    overlayFilters.missionVariant,
     overlayFilters.vehicles,
     overlayFilters.tMinMin,
     overlayFilters.tMaxMin,
@@ -464,6 +524,15 @@ export function App() {
         !e.ctrlKey
       ) {
         mapCanvasRef.current?.resetView();
+      } else if (
+        (e.key === 'm' || e.key === 'M' || e.key === 'ь' || e.key === 'Ь') &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey
+      ) {
+        mapCanvasRef.current?.toggleRuler();
+      } else if (e.key === 'Escape' && !helpOpen && !importOpen && !mapUploadOpen) {
+        mapCanvasRef.current?.clearRuler();
       } else if (e.key === '3' && !e.ctrlKey && !e.altKey && !e.metaKey) {
         setViewMode((prev) => (prev === '2d' ? '3d' : '2d'));
       } else if (e.key === 'F1' || e.key === '?') {
@@ -473,15 +542,23 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, activeBattle, overlayData, isPlaying]);
+  }, [mode, activeBattle, overlayData, isPlaying, helpOpen, importOpen, mapUploadOpen]);
 
   const handleToggleOverlayBattle = useCallback(
     (battle: BattleMeta) => {
-      if (overlaySelectedIds.length > 0 && overlayLevelId && battle.level_id !== overlayLevelId) {
+      const activeVariant =
+        overlayFilters.missionVariant || overlayData?.active_mission_variant || '';
+
+      if (
+        overlaySelectedIds.length > 0 &&
+        (battle.level_id !== overlayLevelId ||
+          (activeVariant && battle.mission_variant && battle.mission_variant !== activeVariant))
+      ) {
         setOverlayLevelId(battle.level_id);
         setOverlaySelectedIds([battle.session_id]);
         setOverlayFilters((prev) => ({
           ...prev,
+          missionVariant: battle.mission_variant || '',
           missionMode: '',
           vehicles: [],
           hiddenSessionIds: {},
@@ -490,52 +567,90 @@ export function App() {
         return;
       }
 
+      if (overlaySelectedIds.includes(battle.session_id)) {
+        const next = overlaySelectedIds.filter((id) => id !== battle.session_id);
+        setOverlaySelectedIds(next);
+        if (next.length === 0) {
+          setOverlayLevelId('');
+          setOverlayFilters((p) => ({
+            ...p,
+            missionMode: '',
+            missionVariant: '',
+            vehicles: [],
+            hiddenSessionIds: {},
+          }));
+        }
+        return;
+      }
+
+      const isFirst = overlaySelectedIds.length === 0;
       const levelChanged = battle.level_id !== overlayLevelId;
       setOverlayLevelId(battle.level_id);
-      if (levelChanged) {
+      setOverlaySelectedIds([...overlaySelectedIds, battle.session_id]);
+      if (isFirst || levelChanged || (!overlayFilters.missionVariant && battle.mission_variant)) {
         setOverlayFilters((prev) => ({
           ...prev,
-          missionMode: '',
-          vehicles: [],
+          ...(levelChanged ? { missionMode: '', vehicles: [] } : {}),
+          missionVariant:
+            isFirst || levelChanged
+              ? battle.mission_variant || ''
+              : prev.missionVariant || battle.mission_variant || '',
+          ...(isFirst || levelChanged
+            ? { playerName: prev.playerName || battle.player_names?.[0] || '' }
+            : {}),
         }));
       }
-      setOverlaySelectedIds((prev) => {
-        if (prev.includes(battle.session_id)) {
-          const next = prev.filter((id) => id !== battle.session_id);
-          if (next.length === 0) {
-            setOverlayLevelId('');
-            setOverlayFilters((p) => ({ ...p, missionMode: '', vehicles: [] }));
-          }
-          return next;
-        }
-        return [...prev, battle.session_id];
-      });
     },
-    [overlayLevelId, overlaySelectedIds.length]
+    [
+      overlayData?.active_mission_variant,
+      overlayFilters.missionVariant,
+      overlayLevelId,
+      overlaySelectedIds,
+    ]
   );
 
   const handleSelectAllOnMap = useCallback(
     (levelId: string) => {
-      const matching = battles.filter((b) => b.level_id === levelId);
+      const onMap = battles.filter((b) => b.level_id === levelId);
       const levelChanged = levelId !== overlayLevelId;
+      const targetVariant =
+        (levelId === overlayLevelId
+          ? overlayFilters.missionVariant || overlayData?.active_mission_variant
+          : '') || pickDominantVariant(onMap);
+      const matching = targetVariant
+        ? onMap.filter((b) => b.mission_variant === targetVariant)
+        : onMap;
       setOverlayLevelId(levelId);
       setOverlaySelectedIds(matching.map((b) => b.session_id));
       const common = findMostCommonPlayer(matching);
       setOverlayFilters((prev) => ({
         ...prev,
         ...(levelChanged ? { missionMode: '', vehicles: [] } : {}),
+        missionVariant: targetVariant,
         playerName: prev.playerName || common || '',
         hiddenSessionIds: {},
       }));
     },
-    [battles, overlayLevelId]
+    [battles, overlayData?.active_mission_variant, overlayFilters.missionVariant, overlayLevelId]
   );
 
   const handleDeleteBattle = useCallback(
     async (sessionId: string) => {
       try {
         await deleteBattle(sessionId);
-        setOverlaySelectedIds((prev) => prev.filter((id) => id !== sessionId));
+        const nextOverlayIds = overlaySelectedIds.filter((id) => id !== sessionId);
+        setOverlaySelectedIds(nextOverlayIds);
+        if (nextOverlayIds.length === 0) {
+          setOverlayLevelId('');
+          setOverlayData(null);
+          setOverlayFilters((prev) => ({
+            ...prev,
+            missionMode: '',
+            missionVariant: '',
+            vehicles: [],
+            hiddenSessionIds: {},
+          }));
+        }
         if (selectedSessionId === sessionId) {
           setSelectedSessionId(null);
           setActiveBattle(null);
@@ -546,7 +661,58 @@ export function App() {
         showToast(err instanceof Error ? err.message : 'Ошибка удаления боя', 'error');
       }
     },
-    [refreshBattles, selectedSessionId, showToast]
+    [overlaySelectedIds, refreshBattles, selectedSessionId, showToast]
+  );
+
+  const handleDeleteBattles = useCallback(
+    async (params: { all?: boolean; sessionIds?: string[] }) => {
+      if (deletingAll) return;
+      if (!params.all && (!params.sessionIds || params.sessionIds.length === 0)) return;
+      setDeletingAll(true);
+      try {
+        const res = await deleteBattles(params);
+        if (params.all) {
+          setOverlaySelectedIds([]);
+          setOverlayLevelId('');
+          setOverlayData(null);
+          setOverlayFilters((prev) => ({
+            ...prev,
+            missionMode: '',
+            missionVariant: '',
+            vehicles: [],
+            hiddenSessionIds: {},
+          }));
+          setSelectedSessionId(null);
+          setActiveBattle(null);
+        } else if (params.sessionIds) {
+          const deletedSet = new Set(params.sessionIds);
+          const nextOverlayIds = overlaySelectedIds.filter((id) => !deletedSet.has(id));
+          setOverlaySelectedIds(nextOverlayIds);
+          if (nextOverlayIds.length === 0) {
+            setOverlayLevelId('');
+            setOverlayData(null);
+            setOverlayFilters((prev) => ({
+              ...prev,
+              missionMode: '',
+              missionVariant: '',
+              vehicles: [],
+              hiddenSessionIds: {},
+            }));
+          }
+          if (selectedSessionId && deletedSet.has(selectedSessionId)) {
+            setSelectedSessionId(null);
+            setActiveBattle(null);
+          }
+        }
+        await refreshBattles();
+        showToast(`Удалено боёв: ${res.deleted}.`, 'info');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Ошибка удаления боёв', 'error');
+      } finally {
+        setDeletingAll(false);
+      }
+    },
+    [deletingAll, overlaySelectedIds, refreshBattles, selectedSessionId, showToast]
   );
 
   const handleDownloadServerReplay = useCallback(
@@ -558,7 +724,7 @@ export function App() {
         const res = await importByUrl(serverSid);
         const dl = res.download;
         const msg = dl
-          ? `Серверный реплей ${dl.session_hex} загружен (частей: ${dl.chunk_paths?.length ?? dl.downloaded}${dl.from_cache ? ', из кеша' : ''}).`
+          ? `Серверный реплей ${dl.session_hex} загружен (частей: ${dl.chunk_paths?.length ?? dl.downloaded}${dl.from_cache ? ', из кеша' : ''}).${dl.dir ? ` Папка: ${dl.dir}` : ''}`
           : `Серверный реплей ${res.battle.session_id} загружен.`;
         showToast(msg, 'success');
         setMode('single');
@@ -628,6 +794,92 @@ export function App() {
     setIsPlaying((prev) => !prev);
   }, [mode, activeBattle, overlayData, isPlaying]);
 
+  const outdatedLocalCount = useMemo(
+    () =>
+      battles.filter(
+        (b) =>
+          !b.is_server_replay &&
+          b.source !== 'demo' &&
+          b.telemetry_quality?.parser_engine !== currentParserEngine
+      ).length,
+    [battles, currentParserEngine]
+  );
+
+  const handleUpgradeLocalReplays = useCallback(async () => {
+    if (upgradingLocal) return;
+    setUpgradingLocal(true);
+    try {
+      const res = await upgradeLocalReplays();
+      await refreshBattles(selectedSessionId ?? undefined);
+      if (
+        selectedSessionId &&
+        res.upgraded.some((b) => b.session_id === selectedSessionId)
+      ) {
+        try {
+          const rec = await getBattle(selectedSessionId);
+          setActiveBattle(rec);
+        } catch {
+          // Ignore reload error; battle list was already refreshed
+        }
+      }
+      if (res.upgraded.length > 0) {
+        showToast(
+          `Обновлено локальных реплеев: ${res.upgraded.length}${
+            res.missing_files ? ` (исходный .wrpl не найден: ${res.missing_files})` : ''
+          }.`,
+          'success'
+        );
+      } else if (res.missing_files > 0) {
+        showToast(
+          `Обновление не выполнено: исходный .wrpl не найден (${res.missing_files}).`,
+          'info'
+        );
+      } else {
+        showToast('Все локальные реплеи уже используют актуальный парсер.', 'info');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Ошибка обновления локальных реплеев',
+        'error'
+      );
+    } finally {
+      setUpgradingLocal(false);
+    }
+  }, [upgradingLocal, refreshBattles, selectedSessionId, showToast]);
+
+  const activeTargetTeam = useMemo(() => {
+    if (!activeBattle?.players?.length) return 1;
+    const target = activeBattle.players.find((p) => p.uid === singleFilters.targetPlayerUid);
+    return target?.team ?? activeBattle.players[0]?.team ?? 1;
+  }, [activeBattle, singleFilters.targetPlayerUid]);
+
+  const singleTimelineEvents = useMemo(() => {
+    if (!activeBattle?.events) return [];
+    const players = activeBattle.players ?? [];
+    const target = players.find((p) => p.uid === singleFilters.targetPlayerUid) ?? players[0];
+    const targetUid = target?.uid ?? '';
+    const targetTeam = target?.team ?? 1;
+    const targetSquadId = target?.squad_id ?? 0;
+    const squadUids = new Set<string>();
+    if (target && targetSquadId > 0) {
+      for (const p of players) {
+        if (p.team === targetTeam && p.squad_id === targetSquadId) {
+          squadUids.add(p.uid);
+        }
+      }
+    }
+    const squadActive = Boolean(singleFilters.onlySquad && squadUids.size >= 2);
+    const focusActive = Boolean(singleFilters.onlyTarget || squadActive);
+    if (!focusActive) return activeBattle.events;
+    const isFocusUid = (uid?: string): boolean => {
+      if (!uid) return false;
+      if (uid === targetUid) return true;
+      if (squadActive) return squadUids.has(uid);
+      return false;
+    };
+    return activeBattle.events.filter((ev) => isFocusUid(ev.actor_uid) || isFocusUid(ev.target_uid));
+  }, [activeBattle, singleFilters.targetPlayerUid, singleFilters.onlyTarget, singleFilters.onlySquad]);
+
   const overlayTimelineEvents = useMemo(() => {
     if (!overlayData?.events) return [];
     return overlayData.events.filter((ev) => {
@@ -695,6 +947,9 @@ export function App() {
           selectedSessionId={selectedSessionId}
           onSelectBattle={(id) => setSelectedSessionId(id)}
           overlayLevelId={overlayLevelId}
+          overlayMissionVariant={
+            overlayFilters.missionVariant || overlayData?.active_mission_variant || ''
+          }
           overlaySelectedIds={overlaySelectedIds}
           onToggleOverlayBattle={handleToggleOverlayBattle}
           onSelectAllOnMap={handleSelectAllOnMap}
@@ -702,11 +957,22 @@ export function App() {
             setOverlaySelectedIds([]);
             setOverlayLevelId('');
             setOverlayData(null);
-            setOverlayFilters((prev) => ({ ...prev, missionMode: '', vehicles: [] }));
+            setOverlayFilters((prev) => ({
+              ...prev,
+              missionMode: '',
+              missionVariant: '',
+              vehicles: [],
+              hiddenSessionIds: {},
+            }));
           }}
           onDeleteBattle={(id) => void handleDeleteBattle(id)}
+          onDeleteBattles={(params) => void handleDeleteBattles(params)}
+          deletingAll={deletingAll}
           onDownloadServerReplay={(id) => void handleDownloadServerReplay(id)}
           downloadingServerId={downloadingServerId}
+          outdatedLocalCount={outdatedLocalCount}
+          upgradingLocal={upgradingLocal}
+          onUpgradeLocalReplays={() => void handleUpgradeLocalReplays()}
         />
 
         <section className="center-stage">
@@ -715,8 +981,6 @@ export function App() {
             mode={mode}
             viewMode={viewMode}
             onViewModeChange={setViewMode}
-            mapScale={mapScale}
-            onMapScaleChange={setMapScale}
             battle={activeBattle}
             overlay={overlayData}
             singleFilters={singleFilters}
@@ -744,12 +1008,16 @@ export function App() {
             }
             isPlaying={isPlaying}
             playbackSpeed={playbackSpeed}
-            events={mode === 'single' ? activeBattle?.events ?? [] : overlayTimelineEvents}
+            events={mode === 'single' ? singleTimelineEvents : overlayTimelineEvents}
             disabled={
               mode === 'single'
                 ? !activeBattle || !activeBattle.telemetry_quality.has_positions
                 : !overlayData || (overlayData.player_tracks?.length ?? 0) === 0
             }
+            mode={mode}
+            battle={activeBattle}
+            overlay={overlayData}
+            targetTeam={activeTargetTeam}
             onTogglePlay={handleTogglePlay}
             onSpeedChange={setPlaybackSpeed}
             onScrub={handleScrub}

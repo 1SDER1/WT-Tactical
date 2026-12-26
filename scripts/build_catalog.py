@@ -97,6 +97,37 @@ def classify_vehicle(unit_id: str, entry: dict[str, Any]) -> str | None:
     return None
 
 
+def _economic_rank_to_br(er: Any) -> float:
+    if not isinstance(er, (int, float)) or er < 0:
+        return 0.0
+    n = int(er)
+    return round(1.0 + (n // 3) + (0.0, 0.3, 0.7)[n % 3], 1)
+
+
+def build_vehicles_br_catalog(char_root: Path) -> dict[str, dict[str, float]]:
+    wpcost_path = char_root / "config" / "wpcost.blkx"
+    if not wpcost_path.is_file():
+        return {}
+    raw = json.loads(wpcost_path.read_text(encoding="utf-8"))
+    catalog: dict[str, dict[str, float]] = {}
+    for unit_id, entry in sorted(raw.items(), key=lambda kv: kv[0].lower()):
+        if not isinstance(entry, dict):
+            continue
+        ab = _economic_rank_to_br(entry.get("economicRankArcade"))
+        rb = _economic_rank_to_br(entry.get("economicRankHistorical"))
+        sb = _economic_rank_to_br(entry.get("economicRankSimulation"))
+        trb = _economic_rank_to_br(entry.get("economicRankTankHistorical"))
+        tsb = _economic_rank_to_br(entry.get("economicRankTankSimulation"))
+        if ab or rb or sb:
+            item: dict[str, float] = {"ab": ab, "rb": rb, "sb": sb}
+            if trb:
+                item["tank_rb"] = trb
+            if tsb:
+                item["tank_sb"] = tsb
+            catalog[unit_id.lower()] = item
+    return catalog
+
+
 def build_vehicles_catalog(char_root: Path) -> dict[str, str]:
     unittags_path = char_root / "config" / "unittags.blkx"
     if not unittags_path.is_file():
@@ -881,17 +912,22 @@ def main() -> int:
     aces_root = find_vromfs_root("aces")
     mis_root = find_vromfs_root("mis")
 
-    print("1/3 Building vehicles_catalog.json ...")
+    print("1/4 Building vehicles_catalog.json ...")
     vehicles = build_vehicles_catalog(char_root)
     write_json(CATALOG_DIR / "vehicles_catalog.json", vehicles, compact=False)
     print(f"    -> {len(vehicles)} vehicles written to data/catalog/vehicles_catalog.json")
 
-    print("2/3 Building levels_catalog.json ...")
+    print("2/4 Building vehicles_br.json ...")
+    vehicles_br = build_vehicles_br_catalog(char_root)
+    write_json(CATALOG_DIR / "vehicles_br.json", vehicles_br, compact=True)
+    print(f"    -> {len(vehicles_br)} vehicles BR written to data/catalog/vehicles_br.json")
+
+    print("3/4 Building levels_catalog.json ...")
     levels = build_levels_catalog(aces_root, CATALOG_DIR / "map_index.json")
     write_json(CATALOG_DIR / "levels_catalog.json", levels, compact=False)
     print(f"    -> {len(levels)} levels written to data/catalog/levels_catalog.json")
 
-    print("3/3 Building missions_catalog.json ...")
+    print("4/4 Building missions_catalog.json ...")
     missions = build_missions_catalog(mis_root, aces_root)
     write_json(CATALOG_DIR / "missions_catalog.json", missions, compact=True)
     print(f"    -> {len(missions)} missions written to data/catalog/missions_catalog.json")

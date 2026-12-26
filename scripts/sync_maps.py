@@ -70,6 +70,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Sync War Thunder map WebP images from WT-Plotter")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent download workers (default: 6)")
     parser.add_argument("--avg-only", action="store_true", help="Only download avg_* ground map images")
+    parser.add_argument(
+        "--maps",
+        nargs="*",
+        help="Filter map image names by exact ID or substring (e.g. --maps avg_poland normandy)",
+    )
     parser.add_argument("--force", action="store_true", help="Re-download existing files")
     args = parser.parse_args()
 
@@ -78,6 +83,13 @@ def main() -> int:
     images = sorted({m["image"] for m in index.get("maps", []) if m.get("image")})
     if args.avg_only:
         images = [img for img in images if img.startswith("avg_")]
+    if args.maps:
+        needles = [n.strip().lower() for n in args.maps if n.strip()]
+        if needles:
+            images = [img for img in images if any(n in img.lower() for n in needles)]
+    if not images:
+        print("No matching map images found.")
+        return 0
 
     print(f"Syncing {len(images)} map WebP images to {OUT_DIR} with {args.workers} workers...")
     t0 = time.time()

@@ -251,9 +251,9 @@ func TestFMSyncParserMultiAircraftPacket(t *testing.T) {
 		x, y, z float32
 		yaw     float32
 	}{
-		{235, 100.5, 200.25, -300.75, float32(256) * float32(math.Pi) / 1023.0},
-		{249, 5330.0, 1379.5, 17976.25, -float32(512) * float32(math.Pi) / 1023.0},
-		{253, 482.5, 1691.0, 4776.25, float32(768) * float32(math.Pi) / 1023.0},
+		{235, 100.5, 200.25, -300.75, normalizeYawRad(float32(256)*float32(math.Pi)/1023.0 + float32(math.Pi/2))},
+		{249, 5330.0, 1379.5, 17976.25, normalizeYawRad(-float32(512)*float32(math.Pi)/1023.0 + float32(math.Pi/2))},
+		{253, 482.5, 1691.0, 4776.25, normalizeYawRad(float32(768)*float32(math.Pi)/1023.0 + float32(math.Pi/2))},
 	}
 	for _, tc := range want {
 		got := p.Samples[tc.uid]

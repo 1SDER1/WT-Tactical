@@ -144,11 +144,17 @@ export interface TelemetryQuality {
 export interface BattleRecord {
   session_id: string;
   source: string;
+  source_path?: string;
   is_server_replay: boolean;
   level_id: string;
   mission_file: string;
   mission_mode?: string; // "dom" | "conq" | "bttl" | "bto" | "other"
+  mission_variant?: string;
+  mission_label?: string;
+  capture_points_count?: number;
   battle_type: string;
+  battle_rating?: number;
+  author_br?: number;
   environment?: string;
   visibility?: string;
   result?: string;
@@ -174,11 +180,17 @@ export interface BattleRecord {
 export interface BattleMeta {
   session_id: string;
   source: string;
+  source_path?: string;
   is_server_replay: boolean;
   level_id: string;
   mission_file: string;
   mission_mode?: string;
+  mission_variant?: string;
+  mission_label?: string;
+  capture_points_count?: number;
   battle_type: string;
+  battle_rating?: number;
+  author_br?: number;
   result?: string;
   author_uid?: string;
   author_name?: string;
@@ -187,6 +199,8 @@ export interface BattleMeta {
   player_count: number;
   player_names: string[];
   player_uids?: string[];
+  player_vehicles?: string[];
+  has_air?: boolean;
   telemetry_quality: TelemetryQuality;
 }
 
@@ -201,6 +215,7 @@ export interface ImportUrlResponse {
     chunk_paths: string[];
     downloaded: number;
     from_cache: boolean;
+    dir?: string;
   };
 }
 
@@ -252,16 +267,40 @@ export interface ImportLocalBatchResponse {
   errors?: string[];
 }
 
+export interface UpgradeLocalReplaysResponse {
+  upgraded: BattleMeta[];
+  checked: number;
+  already_current: number;
+  missing_files: number;
+  dir?: string;
+  errors?: string[];
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  parser_engine?: string;
+}
+
 export interface OverlayRequest {
   level_id: string;
   session_ids: string[];
   player_name: string;
   team_filter: 0 | 1 | 2;
   mission_mode?: string;
+  mission_variant?: string;
   vehicles?: string[];
   t_min: number;
   t_max: number;
   heatmap_grid: number;
+}
+
+export interface OverlayMissionVariant {
+  key: string;
+  label: string;
+  mode?: string;
+  capture_points?: number;
+  count: number;
 }
 
 export interface OverlayPlayerTrack {
@@ -270,10 +309,14 @@ export interface OverlayPlayerTrack {
   duration_sec: number;
   mission_file: string;
   mission_mode?: string;
+  mission_variant?: string;
+  mission_label?: string;
   source?: string;
   is_server_replay?: boolean;
   result?: string;
   team: number;
+  spawn_side?: number; // 1 or 2 geographic spawn side
+  spawn_side_label?: string;
   player_uid?: string;
   player_name: string;
   real_name?: string;
@@ -320,9 +363,15 @@ export interface OverlayHeatmap {
   target: number[];
   allies: number[];
   enemies: number[];
+  kills?: number[];
+  deaths?: number[];
+  killers?: number[];
   max_target: number;
   max_allies: number;
   max_enemies: number;
+  max_kills?: number;
+  max_deaths?: number;
+  max_killers?: number;
 }
 
 export interface OverlayResponse {
@@ -330,8 +379,13 @@ export interface OverlayResponse {
   battle_count: number;
   max_duration_sec: number;
   resolved_player_uid?: string;
+  active_mission_variant?: string;
+  active_mission_label?: string;
   available_mission_modes?: string[];
+  available_mission_variants?: OverlayMissionVariant[];
   available_vehicles?: string[];
+  spawn_side_1_label?: string;
+  spawn_side_2_label?: string;
   bounds: MapBounds;
   air_bounds?: MapBounds;
   zones?: MapZone[];
@@ -361,19 +415,49 @@ export interface MapMetaResponse {
   source: string;
 }
 
+export const CURRENT_PARSER_ENGINE = 'wrpl_v3_fm2';
+
 export type AppMode = 'single' | 'overlay';
 export type ViewMode = '2d' | '3d';
 export type TrailMode = 'full' | 'tail';
-export type HeatmapLayer = 'enemies' | 'allies' | 'target' | 'off';
+export type HeatmapLayer =
+  | 'enemies'
+  | 'allies'
+  | 'target'
+  | 'kills'
+  | 'deaths'
+  | 'killers'
+  | 'off';
+
+export interface RulerPoint {
+  x: number;
+  y: number;
+  z: number;
+  label?: string;
+}
+
+export interface RulerState {
+  active: boolean;
+  p1: RulerPoint | null;
+  p2: RulerPoint | null;
+  locked: boolean;
+}
 
 export interface SingleBattleFilters {
   targetPlayerUid: string;
   onlyTarget: boolean;
+  onlySquad: boolean;
   showAllies: boolean;
   showEnemies: boolean;
+  showGround: boolean;
+  showAir: boolean;
   showLookCones: boolean;
   showEvents: boolean;
   showShotLines: boolean;
+  showProjSamAtgm: boolean;
+  showProjBombs: boolean;
+  showProjMissiles: boolean;
+  showGunShots: boolean;
   showWrecks: boolean;
   showZones: boolean;
   showBarriers: boolean;
@@ -391,6 +475,7 @@ export interface OverlayFilters {
   heatmapOpacity: number; // 0..1
   teamFilter: 0 | 1 | 2;
   missionMode: string;
+  missionVariant: string;
   vehicles: string[];
   tMinMin: number; // minutes
   tMaxMin: number; // minutes
@@ -400,6 +485,10 @@ export interface OverlayFilters {
   myActionsOnly: boolean;
   showEvents: boolean;
   showShotLines: boolean;
+  showProjSamAtgm: boolean;
+  showProjBombs: boolean;
+  showProjMissiles: boolean;
+  showGunShots: boolean;
   showZones: boolean;
   showBarriers: boolean;
   showAirBases: boolean;

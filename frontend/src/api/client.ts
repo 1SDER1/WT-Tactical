@@ -1,6 +1,7 @@
 import type {
   BattleMeta,
   BattleRecord,
+  HealthResponse,
   ImportDemoResponse,
   ImportFilesResponse,
   ImportLocalBatchRequest,
@@ -12,6 +13,7 @@ import type {
   MapMetaResponse,
   OverlayRequest,
   OverlayResponse,
+  UpgradeLocalReplaysResponse,
 } from '../types/api';
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
@@ -59,6 +61,20 @@ export async function deleteBattle(sessionId: string): Promise<void> {
     method: 'DELETE',
   });
   await parseJsonOrThrow<unknown>(res);
+}
+
+export async function deleteBattles(params: {
+  all?: boolean;
+  sessionIds?: string[];
+}): Promise<{ deleted: number }> {
+  const res = await fetch('/api/battles', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(
+      params.all ? { all: true } : { session_ids: params.sessionIds ?? [] }
+    ),
+  });
+  return parseJsonOrThrow<{ deleted: number }>(res);
 }
 
 export async function importByUrl(input: string): Promise<ImportUrlResponse> {
@@ -117,6 +133,20 @@ export async function importLocalBatch(
     body: JSON.stringify(req),
   });
   return parseJsonOrThrow<ImportLocalBatchResponse>(res);
+}
+
+export async function getHealth(): Promise<HealthResponse> {
+  const res = await fetch('/api/health');
+  return parseJsonOrThrow<HealthResponse>(res);
+}
+
+export async function upgradeLocalReplays(dir?: string): Promise<UpgradeLocalReplaysResponse> {
+  const res = await fetch('/api/local-replays/upgrade', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(dir?.trim() ? { dir: dir.trim() } : {}),
+  });
+  return parseJsonOrThrow<UpgradeLocalReplaysResponse>(res);
 }
 
 export async function fetchOverlay(req: OverlayRequest): Promise<OverlayResponse> {

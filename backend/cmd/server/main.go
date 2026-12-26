@@ -42,6 +42,16 @@ func main() {
 		log.Printf("  vehicles   : loaded %d vehicles from %s", vehCount, vehCatalogPath)
 	}
 
+	// 1b. Load vehicle BR catalog (non-fatal if missing)
+	vehBRPath := filepath.Join(absData, "catalog", "vehicles_br.json")
+	if brCount, err := parser.LoadVehicleBRCatalog(vehBRPath); err != nil {
+		log.Printf("  vehiclesBR : catalog not loaded (%v)", err)
+	} else if brCount == 0 {
+		log.Printf("  vehiclesBR : catalog missing or empty at %s", vehBRPath)
+	} else {
+		log.Printf("  vehiclesBR : loaded %d BR entries from %s", brCount, vehBRPath)
+	}
+
 	// 2. Init battle store and map catalog manager
 	st, err := store.New(absData)
 	if err != nil {
@@ -59,6 +69,9 @@ func main() {
 	if *importCached {
 		importOrUpgradeCachedReplays(absData, st, mapMgr)
 	}
+
+	// 3b. Backfill BR, MissionVariant, CapturePointsCount, PlayerVehicles, and HasAir on stored battles
+	backfillMissingBattleMetadata(st, mapMgr)
 
 	// 4. Seed demo battles only if store is still empty
 	if *seedDemo {
@@ -124,7 +137,7 @@ func importOrUpgradeCachedReplays(absData string, st *store.Store, mapMgr *maps.
 		}
 		sid := strings.ToLower(e.Name())
 		existing, exists := existingByID[sid]
-		if exists && existing.TelemetryQuality.ParserEngine == "wrpl_v3_fm2" {
+		if exists && existing.TelemetryQuality.ParserEngine == parser.CurrentParserEngine {
 			continue
 		}
 
@@ -147,6 +160,32 @@ func importOrUpgradeCachedReplays(absData string, st *store.Store, mapMgr *maps.
 			action = "upgraded (" + existing.TelemetryQuality.ParserEngine + " -> " + rec.TelemetryQuality.ParserEngine + ")"
 		}
 		log.Printf("  cached raw : %s %s (%s, %d players, %d tracks)", action, rec.SessionID, rec.LevelID, len(rec.Players), len(rec.Tracks))
+	}
+}
+
+func backfillMissingBattleMetadata(st *store.Store, mapMgr *maps.Manager) {
+	started := time.Now()
+	metas := st.List(store.ListFilter{})
+	updated := 0
+	for _, meta := range metas {
+		if meta.BattleRating != 0 && meta.MissionVariant != "" {
+			continue
+		}
+		rec, err := st.Get(meta.SessionID)
+		if err != nil {
+			log.Printf("  backfill   : skip %s (%v)", meta.SessionID, err)
+			continue
+		}
+		mapMgr.EnrichBattle(rec)
+		parser.PopulateBattleBR(rec)
+		if err := st.Save(rec); err != nil {
+			log.Printf("  backfill   : save %s failed (%v)", meta.SessionID, err)
+			continue
+		}
+		updated++
+	}
+	if updated > 0 {
+		log.Printf("  backfill   : updated metadata for %d/%d battles in %s", updated, len(metas), time.Since(started).Round(time.Millisecond))
 	}
 }
 

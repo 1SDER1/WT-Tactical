@@ -158,3 +158,53 @@ func TestStoreInvalidSessionIDAndConcurrency(t *testing.T) {
 		t.Fatalf("expected 8 battles after concurrent saves, got %d", got)
 	}
 }
+
+func TestStoreDeleteManyDeleteAllAndMetaFields(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	demos := parser.GenerateDemoBattles("MetaAuthor")
+	demos[0].AuthorUID = "u_target"
+	demos[0].MissionVariant = "poland_dom"
+	demos[0].MissionLabel = "Превосходство (3 точки)"
+	demos[0].CapturePointsCount = 3
+	demos[0].BattleRating = 12.7
+	demos[0].AuthorBR = 12.0
+	for _, rec := range demos {
+		if err := st.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list := st.List(ListFilter{})
+	var meta0 model.BattleMeta
+	for _, m := range list {
+		if m.SessionID == demos[0].SessionID {
+			meta0 = m
+		}
+	}
+	if meta0.MissionVariant != "poland_dom" || meta0.CapturePointsCount != 3 || meta0.BattleRating != 12.7 || meta0.AuthorBR != 12.0 || !meta0.HasAir {
+		t.Fatalf("unexpected enriched meta fields: %+v", meta0)
+	}
+	if len(meta0.PlayerVehicles) < 2 || meta0.PlayerVehicles[0] != "ussr_t_80u" || meta0.PlayerVehicles[1] != "ussr_bmp_2m" {
+		t.Fatalf("expected author vehicles prioritized first, got %+v", meta0.PlayerVehicles)
+	}
+
+	// DeleteMany removes matching entries and skips unknown ones cleanly.
+	delN, err := st.DeleteMany([]string{demos[0].SessionID, demos[2].SessionID, "missing_id"})
+	if err != nil || delN != 2 || len(st.List(ListFilter{})) != 2 {
+		t.Fatalf("DeleteMany got (%d, %v), remaining=%d", delN, err, len(st.List(ListFilter{})))
+	}
+
+	// DeleteAll clears remaining .json.gz and also any stray .json file.
+	stray := filepath.Join(dir, "battles", "stray_battle.json")
+	if err := os.WriteFile(stray, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	delAll, err := st.DeleteAll()
+	if err != nil || delAll != 3 || len(st.List(ListFilter{})) != 0 {
+		t.Fatalf("DeleteAll got (%d, %v), remaining=%d", delAll, err, len(st.List(ListFilter{})))
+	}
+}

@@ -165,6 +165,9 @@ func ParseMultiPart(inputs []NamedChunk, source string) (*model.BattleRecord, er
 	}
 
 	levelID := first.Header.LevelID()
+	missionMode := inferMissionMode(first.Header.LevelSettings, first.Header.BattleType)
+	missionVariant := NormalizeMissionVariantWithMode(first.Header.LevelSettings, levelID, missionMode)
+	missionLabel := FormatMissionVariantLabel(missionVariant, missionMode, 0, false)
 	bounds := DefaultMapBounds(levelID)
 	duration := maxTimestampSec
 	if duration <= 0 && first.Header.TimeLimit > 0 {
@@ -177,6 +180,9 @@ func ParseMultiPart(inputs []NamedChunk, source string) (*model.BattleRecord, er
 		IsServerReplay: isServer,
 		LevelID:        levelID,
 		MissionFile:    first.Header.LevelSettings,
+		MissionMode:    missionMode,
+		MissionVariant: missionVariant,
+		MissionLabel:   missionLabel,
 		BattleType:     first.Header.DifficultyName(),
 		Environment:    first.Header.Environment,
 		Visibility:     first.Header.Visibility,
@@ -198,6 +204,7 @@ func ParseMultiPart(inputs []NamedChunk, source string) (*model.BattleRecord, er
 			PacketCount:   packetCount,
 		},
 	}
+	PopulateBattleBR(rec)
 
 	return rec, nil
 }

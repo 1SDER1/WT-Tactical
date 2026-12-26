@@ -9,11 +9,17 @@ package model
 type BattleRecord struct {
 	SessionID        string                  `json:"session_id"`
 	Source           string                  `json:"source"` // "server_cdn" | "server_local" | "client_local" | "demo"
+	SourcePath       string                  `json:"source_path,omitempty"`
 	IsServerReplay   bool                    `json:"is_server_replay"`
 	LevelID          string                  `json:"level_id"`     // e.g. "avg_poland", "avg_syria"
-	MissionFile      string                  `json:"mission_file"` // e.g. "gamedata/missions/cta/tanks/middle_east/middle_east_dom.blk"
-	MissionMode      string                  `json:"mission_mode,omitempty"` // "dom" | "conq" | "bttl" | "bto" | "other"
-	BattleType       string                  `json:"battle_type"`  // "arcade" | "realistic" | "simulator"
+	MissionFile        string                  `json:"mission_file"` // e.g. "gamedata/missions/cta/tanks/middle_east/middle_east_dom.blk"
+	MissionMode        string                  `json:"mission_mode,omitempty"` // "dom" | "conq" | "bttl" | "bto" | "other"
+	MissionVariant     string                  `json:"mission_variant,omitempty"`
+	MissionLabel       string                  `json:"mission_label,omitempty"`
+	CapturePointsCount int                     `json:"capture_points_count,omitempty"`
+	BattleRating       float64                 `json:"battle_rating,omitempty"`
+	AuthorBR           float64                 `json:"author_br,omitempty"`
+	BattleType         string                  `json:"battle_type"` // "arcade" | "realistic" | "simulator"
 	Environment      string                  `json:"environment,omitempty"`
 	Visibility       string                  `json:"visibility,omitempty"`
 	Result           string                  `json:"result,omitempty"` // "win" | "loss" | ""
@@ -41,20 +47,28 @@ type BattleRecord struct {
 type BattleMeta struct {
 	SessionID        string           `json:"session_id"`
 	Source           string           `json:"source"`
+	SourcePath       string           `json:"source_path,omitempty"`
 	IsServerReplay   bool             `json:"is_server_replay"`
 	LevelID          string           `json:"level_id"`
-	MissionFile      string           `json:"mission_file"`
-	MissionMode      string           `json:"mission_mode,omitempty"`
-	BattleType       string           `json:"battle_type"`
-	Result           string           `json:"result,omitempty"`
-	AuthorUID        string           `json:"author_uid,omitempty"`
-	AuthorName       string           `json:"author_name,omitempty"`
-	StartTime        int64            `json:"start_time"`
-	DurationSec      float64          `json:"duration_sec"`
-	PlayerCount      int              `json:"player_count"`
-	PlayerNames      []string         `json:"player_names"`
-	PlayerUIDs       []string         `json:"player_uids,omitempty"`
-	TelemetryQuality TelemetryQuality `json:"telemetry_quality"`
+	MissionFile        string           `json:"mission_file"`
+	MissionMode        string           `json:"mission_mode,omitempty"`
+	MissionVariant     string           `json:"mission_variant,omitempty"`
+	MissionLabel       string           `json:"mission_label,omitempty"`
+	CapturePointsCount int              `json:"capture_points_count,omitempty"`
+	BattleRating       float64          `json:"battle_rating,omitempty"`
+	AuthorBR           float64          `json:"author_br,omitempty"`
+	BattleType         string           `json:"battle_type"`
+	Result             string           `json:"result,omitempty"`
+	AuthorUID          string           `json:"author_uid,omitempty"`
+	AuthorName         string           `json:"author_name,omitempty"`
+	StartTime          int64            `json:"start_time"`
+	DurationSec        float64          `json:"duration_sec"`
+	PlayerCount        int              `json:"player_count"`
+	PlayerNames        []string         `json:"player_names"`
+	PlayerUIDs         []string         `json:"player_uids,omitempty"`
+	PlayerVehicles     []string         `json:"player_vehicles,omitempty"`
+	HasAir             bool             `json:"has_air,omitempty"`
+	TelemetryQuality   TelemetryQuality `json:"telemetry_quality"`
 }
 
 type MapBounds struct {
@@ -194,6 +208,34 @@ func (b *BattleRecord) ToMeta() BattleMeta {
 		seenName[n] = true
 		names = append(names, n)
 	}
+
+	const maxPlayerVehicles = 64
+	vehicles := make([]string, 0, 16)
+	seenVeh := make(map[string]bool, 32)
+	addVeh := func(v string) {
+		if len(vehicles) >= maxPlayerVehicles {
+			return
+		}
+		nv := normalizeVehicleKey(v)
+		if nv == "" || seenVeh[nv] {
+			return
+		}
+		seenVeh[nv] = true
+		vehicles = append(vehicles, nv)
+	}
+
+	hasAir := false
+	// Prioritize author's vehicles first.
+	if b.AuthorUID != "" {
+		for _, p := range b.Players {
+			if p.UID == b.AuthorUID {
+				for _, v := range p.Vehicles {
+					addVeh(v)
+				}
+			}
+		}
+	}
+
 	for _, p := range b.Players {
 		addName(p.Name)
 		if p.RealName != "" {
@@ -202,26 +244,88 @@ func (b *BattleRecord) ToMeta() BattleMeta {
 		if p.UID != "" {
 			uids = append(uids, p.UID)
 		}
+		for _, v := range p.Vehicles {
+			addVeh(v)
+		}
+		if !hasAir {
+			if isAirClassName(p.VehicleClass) {
+				hasAir = true
+			} else {
+				for _, vc := range p.VehicleClasses {
+					if isAirClassName(vc) {
+						hasAir = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if !hasAir {
+		for _, pts := range b.Tracks {
+			for _, pt := range pts {
+				if isAirClassName(pt.VehicleClass) {
+					hasAir = true
+					break
+				}
+			}
+			if hasAir {
+				break
+			}
+		}
 	}
 	if b.AuthorName != "" {
 		addName(b.AuthorName)
 	}
 	return BattleMeta{
-		SessionID:        b.SessionID,
-		Source:           b.Source,
-		IsServerReplay:   b.IsServerReplay,
-		LevelID:          b.LevelID,
-		MissionFile:      b.MissionFile,
-		MissionMode:      b.MissionMode,
-		BattleType:       b.BattleType,
-		Result:           b.Result,
-		AuthorUID:        b.AuthorUID,
-		AuthorName:       b.AuthorName,
-		StartTime:        b.StartTime,
-		DurationSec:      b.DurationSec,
-		PlayerCount:      len(b.Players),
-		PlayerNames:      names,
-		PlayerUIDs:       uids,
-		TelemetryQuality: b.TelemetryQuality,
+		SessionID:          b.SessionID,
+		Source:             b.Source,
+		SourcePath:         b.SourcePath,
+		IsServerReplay:     b.IsServerReplay,
+		LevelID:            b.LevelID,
+		MissionFile:        b.MissionFile,
+		MissionMode:        b.MissionMode,
+		MissionVariant:     b.MissionVariant,
+		MissionLabel:       b.MissionLabel,
+		CapturePointsCount: b.CapturePointsCount,
+		BattleRating:       b.BattleRating,
+		AuthorBR:           b.AuthorBR,
+		BattleType:         b.BattleType,
+		Result:             b.Result,
+		AuthorUID:          b.AuthorUID,
+		AuthorName:         b.AuthorName,
+		StartTime:          b.StartTime,
+		DurationSec:        b.DurationSec,
+		PlayerCount:        len(b.Players),
+		PlayerNames:        names,
+		PlayerUIDs:         uids,
+		PlayerVehicles:     vehicles,
+		HasAir:             hasAir,
+		TelemetryQuality:   b.TelemetryQuality,
 	}
+}
+
+func isAirClassName(vc string) bool {
+	return vc == "fighter" || vc == "attacker" || vc == "bomber" || vc == "helicopter"
+}
+
+func normalizeVehicleKey(raw string) string {
+	s := raw
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\r' || s[0] == '\n') {
+		s = s[1:]
+	}
+	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t' || s[len(s)-1] == '\r' || s[len(s)-1] == '\n') {
+		s = s[:len(s)-1]
+	}
+	if s == "" {
+		return ""
+	}
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
 }
