@@ -413,6 +413,9 @@ export interface OverlayResponse {
   available_mission_modes?: string[];
   available_mission_variants?: OverlayMissionVariant[];
   available_vehicles?: string[];
+  spawn_side_all_count?: number;
+  spawn_side_1_count?: number;
+  spawn_side_2_count?: number;
   spawn_side_1_label?: string;
   spawn_side_2_label?: string;
   bounds: MapBounds;
@@ -507,7 +510,7 @@ export interface MapMetaResponse {
   source: string;
 }
 
-export const CURRENT_PARSER_ENGINE = 'wrpl_v3_fm2';
+export const CURRENT_PARSER_ENGINE = 'wrpl_v3_fm10_shells';
 
 export type AppMode = 'single' | 'overlay';
 export type ViewMode = '2d' | '3d';

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/maxsupermanhd/wrpl-inspector/v3/wrpl"
@@ -66,6 +67,9 @@ type Server struct {
 	LocalReplaysDir string
 	GameDir         string
 	handler         http.Handler
+	scanMu          sync.Mutex
+	failedMu        sync.Mutex
+	failedReplays   map[string]failedReplayEntry
 }
 
 func (s *Server) effectiveGameDir() string {
@@ -724,7 +728,11 @@ func (s *Server) handleImportLocal(w http.ResponseWriter, r *http.Request) {
 	} else {
 		rec.Source = "client_local"
 		rec.IsServerReplay = false
-		rec.SourcePath = filePath
+		if archivedPath, aerr := archiveLocalReplay(s.DataDir, filePath, rec.SessionID); aerr == nil {
+			rec.SourcePath = archivedPath
+		} else {
+			rec.SourcePath = filePath
+		}
 
 		// If a server replay with the same SessionID already exists, store the client replay under "<session_id>_local"
 		// so both server and local replays of the same match can be compared side-by-side.
@@ -846,7 +854,11 @@ func (s *Server) handleImportLocalBatch(w http.ResponseWriter, r *http.Request) 
 		}
 		rec.Source = "client_local"
 		rec.IsServerReplay = false
-		rec.SourcePath = filePath
+		if archivedPath, aerr := archiveLocalReplay(s.DataDir, filePath, rec.SessionID); aerr == nil {
+			rec.SourcePath = archivedPath
+		} else {
+			rec.SourcePath = filePath
+		}
 		if existing, gerr := s.Store.Get(rec.SessionID); gerr == nil && existing != nil && existing.IsServerReplay {
 			rec.SessionID = rec.SessionID + "_local"
 		}
@@ -902,7 +914,8 @@ func (s *Server) handleUpgradeLocalReplays(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 		outdated = append(outdated, meta)
-		if !isExistingFile(meta.SourcePath) {
+		baseSID := strings.TrimSuffix(meta.SessionID, "_local")
+		if !isExistingFile(meta.SourcePath) && !isExistingFile(archivedLocalReplayPath(s.DataDir, baseSID)) {
 			needIndex = true
 		}
 	}
@@ -959,10 +972,12 @@ func (s *Server) handleUpgradeLocalReplays(w http.ResponseWriter, r *http.Reques
 
 	for _, meta := range outdated {
 		filePath := ""
+		baseSID := strings.TrimSuffix(meta.SessionID, "_local")
 		if isExistingFile(meta.SourcePath) {
 			filePath = meta.SourcePath
+		} else if archivedPath := archivedLocalReplayPath(s.DataDir, baseSID); isExistingFile(archivedPath) {
+			filePath = archivedPath
 		} else {
-			baseSID := strings.TrimSuffix(meta.SessionID, "_local")
 			filePath = sessionToPath[strings.ToLower(baseSID)]
 		}
 		if filePath == "" {
@@ -1120,6 +1135,9 @@ type OverlayResponse struct {
 	AvailableVehicles        []string                 `json:"available_vehicles,omitempty"`
 	SpawnSide1Label          string                   `json:"spawn_side_1_label,omitempty"`
 	SpawnSide2Label          string                   `json:"spawn_side_2_label,omitempty"`
+	SpawnSideAllCount        int                      `json:"spawn_side_all_count,omitempty"`
+	SpawnSide1Count          int                      `json:"spawn_side_1_count,omitempty"`
+	SpawnSide2Count          int                      `json:"spawn_side_2_count,omitempty"`
 	Bounds                   model.MapBounds          `json:"bounds"`
 	AirBounds                *model.MapBounds         `json:"air_bounds,omitempty"`
 	Zones                    []model.MapZone          `json:"zones"`
@@ -1440,6 +1458,7 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 	spawnSide1Label, spawnSide2Label := spawnSideLabels(zones, bounds)
 
 	// Strictly filter matched battles to activeVariant, vehicleFilter, and geographic spawnSide.
+	spawnSideAllCount, spawnSide1Count, spawnSide2Count := 0, 0, 0
 	matched := make([]matchedBattle, 0, len(candidates))
 	for _, cb := range candidates {
 		if activeVariant == "" || cb.variant != activeVariant {
@@ -1452,6 +1471,15 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		spawnSide, sl1, sl2 := resolveGeographicSpawnSide(cb.rec, cb.target, zones)
 		if (spawnSide1Label == "Спаун 1" && spawnSide2Label == "Спаун 2") && (sl1 != "Спаун 1" || sl2 != "Спаун 2") {
 			spawnSide1Label, spawnSide2Label = sl1, sl2
+		}
+
+		spawnSideAllCount++
+		if cb.target != nil {
+			if spawnSide == 1 {
+				spawnSide1Count++
+			} else if spawnSide == 2 {
+				spawnSide2Count++
+			}
 		}
 
 		if req.TeamFilter == 1 || req.TeamFilter == 2 {
@@ -1799,6 +1827,9 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 		AvailableVehicles:        availableVehicles,
 		SpawnSide1Label:          spawnSide1Label,
 		SpawnSide2Label:          spawnSide2Label,
+		SpawnSideAllCount:        spawnSideAllCount,
+		SpawnSide1Count:          spawnSide1Count,
+		SpawnSide2Count:          spawnSide2Count,
 		Bounds:                   bounds,
 		AirBounds:                mapMeta.AirBounds,
 		Zones:                    zones,

@@ -29,7 +29,7 @@ import {
   type SingleBattleFilters,
   type ViewMode,
 } from './types/api';
-import { extractServerSessionId } from './utils/format';
+import { extractServerSessionId, getOverlayTrackColor } from './utils/format';
 
 interface ToastMessage {
   id: number;
@@ -150,11 +150,6 @@ export function App() {
   const [upgradingLocal, setUpgradingLocal] = useState(false);
   const [deletingAll, setDeletingAll] = useState(false);
 
-  // Sidebar search & filters
-  const [searchPlayer, setSearchPlayer] = useState('');
-  const [filterLevelId, setFilterLevelId] = useState('');
-  const [filterBattleType, setFilterBattleType] = useState('');
-
   // Single battle state
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [activeBattle, setActiveBattle] = useState<BattleRecord | null>(null);
@@ -197,9 +192,14 @@ export function App() {
     }, 4800);
   }, []);
 
+  const lastBattlesRefreshRef = useRef<number>(0);
+
   const refreshBattles = useCallback(
-    async (autoSelectId?: string) => {
-      setLoadingList(true);
+    async (autoSelectId?: string, silent = false) => {
+      lastBattlesRefreshRef.current = Date.now();
+      if (!silent) {
+        setLoadingList(true);
+      }
       try {
         const list = await listBattles();
         setBattles(list);
@@ -214,12 +214,16 @@ export function App() {
           setActiveBattle(null);
         }
       } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : 'Не удалось загрузить список боёв',
-          'error'
-        );
+        if (!silent) {
+          showToast(
+            err instanceof Error ? err.message : 'Не удалось загрузить список боёв',
+            'error'
+          );
+        }
       } finally {
-        setLoadingList(false);
+        if (!silent) {
+          setLoadingList(false);
+        }
       }
     },
     [showToast]
@@ -227,6 +231,27 @@ export function App() {
 
   useEffect(() => {
     void refreshBattles();
+  }, [refreshBattles]);
+
+  useEffect(() => {
+    const THROTTLE_MS = 15_000;
+    const triggerRefresh = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      if (now - lastBattlesRefreshRef.current < THROTTLE_MS) return;
+      void refreshBattles(undefined, true);
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        triggerRefresh();
+      }
+    };
+    window.addEventListener('focus', triggerRefresh);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('focus', triggerRefresh);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [refreshBattles]);
 
   useEffect(() => {
@@ -601,29 +626,24 @@ export function App() {
     ]
   );
 
-  const handleSelectAllOnMap = useCallback(
-    (levelId: string) => {
-      const onMap = battles.filter((b) => b.level_id === levelId);
-      const levelChanged = levelId !== overlayLevelId;
-      const targetVariant =
-        (levelId === overlayLevelId
-          ? overlayFilters.missionVariant || overlayData?.active_mission_variant
-          : '') || pickDominantVariant(onMap);
-      const matching = targetVariant
-        ? onMap.filter((b) => b.mission_variant === targetVariant)
-        : onMap;
-      setOverlayLevelId(levelId);
-      setOverlaySelectedIds(matching.map((b) => b.session_id));
+  const handleSelectOverlayGroup = useCallback(
+    (levelId: string, missionVariant: string, sessionIds: string[]) => {
+      const idSet = new Set(sessionIds);
+      const matching = battles.filter((b) => idSet.has(b.session_id));
       const common = findMostCommonPlayer(matching);
+      const groupChanged =
+        levelId !== overlayLevelId || missionVariant !== overlayFilters.missionVariant;
+      setOverlayLevelId(levelId);
+      setOverlaySelectedIds(sessionIds);
       setOverlayFilters((prev) => ({
         ...prev,
-        ...(levelChanged ? { missionMode: '', vehicles: [] } : {}),
-        missionVariant: targetVariant,
+        missionVariant,
         playerName: prev.playerName || common || '',
-        hiddenSessionIds: {},
+        ...(levelId !== overlayLevelId ? { missionMode: '' } : {}),
+        ...(groupChanged ? { hiddenSessionIds: {}, vehicles: [] } : {}),
       }));
     },
-    [battles, overlayData?.active_mission_variant, overlayFilters.missionVariant, overlayLevelId]
+    [battles, overlayFilters.missionVariant, overlayLevelId]
   );
 
   const handleDeleteBattle = useCallback(
@@ -865,6 +885,15 @@ export function App() {
     });
   }, [overlayData, overlayFilters.hiddenSessionIds, overlayFilters.myActionsOnly]);
 
+  const overlayTrackColors = useMemo(() => {
+    const colors: Record<string, string> = {};
+    const tracks = overlayData?.player_tracks ?? [];
+    tracks.forEach((tr, idx) => {
+      colors[tr.session_id] = getOverlayTrackColor(idx);
+    });
+    return colors;
+  }, [overlayData?.player_tracks]);
+
   const overlayCandidatePlayers = useMemo(() => {
     const selectedSet = new Set(overlaySelectedIds);
     const counts = new Map<string, number>();
@@ -907,12 +936,6 @@ export function App() {
           mode={mode}
           battles={battles}
           loading={loadingList}
-          searchPlayer={searchPlayer}
-          onSearchPlayerChange={setSearchPlayer}
-          filterLevelId={filterLevelId}
-          onFilterLevelIdChange={setFilterLevelId}
-          filterBattleType={filterBattleType}
-          onFilterBattleTypeChange={setFilterBattleType}
           selectedSessionId={selectedSessionId}
           onSelectBattle={(id) => setSelectedSessionId(id)}
           overlayLevelId={overlayLevelId}
@@ -921,7 +944,7 @@ export function App() {
           }
           overlaySelectedIds={overlaySelectedIds}
           onToggleOverlayBattle={handleToggleOverlayBattle}
-          onSelectAllOnMap={handleSelectAllOnMap}
+          onSelectOverlayGroup={handleSelectOverlayGroup}
           onClearOverlaySelection={() => {
             setOverlaySelectedIds([]);
             setOverlayLevelId('');
@@ -932,7 +955,18 @@ export function App() {
               missionVariant: '',
               vehicles: [],
               hiddenSessionIds: {},
+              hoveredSessionId: null,
             }));
+          }}
+          overlayHoveredSessionId={overlayFilters.hoveredSessionId}
+          onHoverOverlaySession={(sid) =>
+            setOverlayFilters((prev) => ({ ...prev, hoveredSessionId: sid }))
+          }
+          overlayTrackColors={overlayTrackColors}
+          onOpenBattle={(sid) => {
+            setIsPlaying(false);
+            setMode('single');
+            setSelectedSessionId(sid);
           }}
           onDeleteBattle={(id) => void handleDeleteBattle(id)}
           onDeleteBattles={(params) => void handleDeleteBattles(params)}

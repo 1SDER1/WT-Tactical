@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"log"
@@ -26,6 +27,7 @@ func main() {
 	dataDir := flag.String("data", "../data", "Local data directory for battles, raw chunks, and cached maps")
 	staticDir := flag.String("static", "../frontend/dist", "Static frontend build directory for SPA serving")
 	importCached := flag.Bool("import-cached", true, "Auto-import or upgrade cached raw server replays in data/raw/<hex16>/")
+	watchReplays := flag.Bool("watch-replays", true, "Automatically archive and import new local .wrpl replays from War Thunder Replays folder")
 	gameDir := flag.String("game-dir", "", "Optional path to War Thunder install folder (auto-detected if empty)")
 	flag.Parse()
 
@@ -116,6 +118,12 @@ func main() {
 		log.Printf("  game dir   : not detected (set -game-dir or WT_GAME_DIR)")
 	}
 	log.Printf("  static dir : %s", staticStatus)
+	if *watchReplays {
+		srv.StartLocalReplayWatcher(context.Background(), 30*time.Second)
+		if replaysDir := srv.ResolveLocalReplaysDir(); replaysDir != "" {
+			log.Printf("  replays    : watching %s (interval 30s)", replaysDir)
+		}
+	}
 	log.Printf("  health     : %s", healthURL)
 
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

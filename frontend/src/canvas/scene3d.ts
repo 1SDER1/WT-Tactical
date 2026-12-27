@@ -42,6 +42,7 @@ import {
   sampleTrackAtTime,
   sanitizeBounds,
 } from './projection';
+import { getEffectiveProjectileEndT, sanitizeProjectilePoints } from './projectileSanitize';
 import {
   type HeatmapCanvasCache,
   type HoverTarget,
@@ -191,7 +192,7 @@ function hexToLinearRGB(hex: string): RGBTuple {
 
 function toY3(yDagor: number | undefined, groundBaseY: number, altScale: number): number {
   if (yDagor === undefined || !Number.isFinite(yDagor)) return 0;
-  const alt = clamp(yDagor - groundBaseY, -50, 14000);
+  const alt = clamp(yDagor - groundBaseY, -50, 25000);
   return Math.max(0, alt) * altScale;
 }
 
@@ -200,14 +201,9 @@ function isPointFiniteAndInWorld(x: number, y: number, z: number): boolean {
     Number.isFinite(x) &&
     Number.isFinite(y) &&
     Number.isFinite(z) &&
-    Math.abs(x) < 100000 &&
-    Math.abs(z) < 100000
+    Math.abs(x) < 120000 &&
+    Math.abs(z) < 120000
   );
-}
-
-function isValidProjPoint(pt: ProjectilePoint, groundBaseY: number): boolean {
-  if (!isPointFiniteAndInWorld(pt.x, pt.y, pt.z)) return false;
-  return pt.y >= groundBaseY - 250 && pt.y <= groundBaseY + 15000;
 }
 
 function isProjectileAllowed(
@@ -3643,26 +3639,26 @@ export class TacticalScene3D {
       isDimmed?: boolean;
       forceFull?: boolean;
       battleLabel?: string;
+      minActionTime?: number;
     }
   ): void {
     const rawPts = proj.points;
-    if (!rawPts || rawPts.length === 0) return;
+    if (!rawPts || rawPts.length < 2) return;
 
-    const validPts: ProjectilePoint[] = [];
-    for (let i = 0; i < rawPts.length; i++) {
-      if (isValidProjPoint(rawPts[i], groundBaseY)) {
-        validPts.push(rawPts[i]);
-      }
-    }
-    if (validPts.length === 0) return;
+    const validPts = sanitizeProjectilePoints(rawPts, groundBaseY);
+    if (validPts.length < 2) return;
 
     const forceFull = Boolean(options.forceFull);
     if (!forceFull && currentTime < proj.launch_t) return;
 
+    const effectiveEndT = getEffectiveProjectileEndT(proj, validPts);
+    if (options.minActionTime != null && Math.max(proj.launch_t, effectiveEndT) < options.minActionTime) {
+      return;
+    }
     const isHovered = Boolean(options.isHovered);
     const isDimmed = Boolean(options.isDimmed);
-    const isInFlight = !forceFull && currentTime >= proj.launch_t && currentTime <= proj.end_t;
-    const isRecentImpact = !forceFull && currentTime > proj.end_t && currentTime - proj.end_t <= 15;
+    const isInFlight = !forceFull && currentTime >= proj.launch_t && currentTime <= effectiveEndT;
+    const isRecentImpact = !forceFull && currentTime > effectiveEndT && currentTime - effectiveEndT <= 15;
     const [cr, cg, cb] = hexToLinearRGB(colorHex);
 
     let pathDist = 0;
@@ -3696,7 +3692,7 @@ export class TacticalScene3D {
     if (options.battleLabel) lines.push(`${options.battleLabel} · ${formatTime(proj.launch_t)}`);
     if (proj.owner_name) lines.push(`Пуск: ${proj.owner_name}`);
     if (proj.weapon) lines.push(`Оружие: ${formatVehicleName(proj.weapon)}`);
-    lines.push(`Время полёта: ${Math.max(0, proj.end_t - proj.launch_t).toFixed(1)} с`);
+    lines.push(`Время полёта: ${Math.max(0, effectiveEndT - proj.launch_t).toFixed(1)} с`);
     lines.push(`Дистанция: ${Math.round(pathDist)} м`);
     lines.push(`Макс. высота: ${Math.round(maxY)} м`);
 
@@ -4509,7 +4505,7 @@ export class TacticalScene3D {
         if (!isProjectileAllowed(proj.kind, filters)) continue;
         if (proj.launch_t > currentTime) continue;
         if (tailSec != null && Math.max(proj.launch_t, proj.end_t) < minTime) continue;
-        if (!proj.points || proj.points.length === 0) continue;
+        if (!proj.points || proj.points.length < 2) continue;
 
         const isOwnerTarget = Boolean(proj.owner_uid && proj.owner_uid === targetUid);
         const ownerPlayer = proj.owner_uid ? playersByUid.get(proj.owner_uid) : undefined;
@@ -4542,6 +4538,7 @@ export class TacticalScene3D {
 
         this.emitProjectile3D(proj, currentTime, groundBaseY, altScale, color, drawables, hitTargets, {
           baseAlpha: 0.56,
+          minActionTime: tailSec != null ? minTime : undefined,
         });
       }
     }
@@ -5328,7 +5325,7 @@ export class TacticalScene3D {
         if (filters.myActionsOnly && !proj.is_target_owner) continue;
         if (filters.trailMode !== 'full' && proj.launch_t > currentTime) continue;
         if (tailSec != null && Math.max(proj.launch_t, proj.end_t) < minTime) continue;
-        if (!proj.points || proj.points.length === 0) continue;
+        if (!proj.points || proj.points.length < 2) continue;
         visibleProjs.push(proj);
       }
 
@@ -5355,6 +5352,7 @@ export class TacticalScene3D {
             isDimmed,
             forceFull: filters.trailMode === 'full',
             battleLabel: `Бой ${battleNum}`,
+            minActionTime: tailSec != null ? minTime : undefined,
           }
         );
       }

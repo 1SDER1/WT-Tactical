@@ -35,6 +35,7 @@ import {
   screenToWorld,
   worldToScreen,
 } from './projection';
+import { getEffectiveProjectileEndT, sanitizeProjectilePoints } from './projectileSanitize';
 import {
   drawVehicleIconCanvas,
   getVehicleClassLabelRu,
@@ -1580,18 +1581,23 @@ function drawProjectileTrajectory(
     isDimmed?: boolean;
     forceFull?: boolean;
     battleLabel?: string;
+    minActionTime?: number;
   }
 ): void {
-  const points = proj.points;
-  if (!points || points.length === 0) return;
+  const points = sanitizeProjectilePoints(proj.points, 0);
+  if (points.length < 2) return;
 
   const forceFull = Boolean(options.forceFull);
   if (!forceFull && currentTime < proj.launch_t) return;
 
+  const effectiveEndT = getEffectiveProjectileEndT(proj, points);
+  if (options.minActionTime != null && Math.max(proj.launch_t, effectiveEndT) < options.minActionTime) {
+    return;
+  }
   const isHovered = Boolean(options.isHovered);
   const isDimmed = Boolean(options.isDimmed);
-  const isInFlight = !forceFull && currentTime >= proj.launch_t && currentTime <= proj.end_t;
-  const isRecentImpact = !forceFull && currentTime > proj.end_t && currentTime - proj.end_t <= 15;
+  const isInFlight = !forceFull && currentTime >= proj.launch_t && currentTime <= effectiveEndT;
+  const isRecentImpact = !forceFull && currentTime > effectiveEndT && currentTime - effectiveEndT <= 15;
   const dashPattern =
     proj.kind === 'bomb' ? [7, 4] : proj.kind === 'sam_atgm' ? [4, 3] : [6, 3];
 
@@ -1635,7 +1641,7 @@ function drawProjectileTrajectory(
   if (proj.weapon) {
     lines.push(`Оружие: ${formatVehicleName(proj.weapon)}`);
   }
-  lines.push(`Время полёта: ${Math.max(0, proj.end_t - proj.launch_t).toFixed(1)} с`);
+  lines.push(`Время полёта: ${Math.max(0, effectiveEndT - proj.launch_t).toFixed(1)} с`);
   lines.push(`Дистанция: ${Math.round(pathDist)} м`);
   lines.push(`Макс. высота: ${Math.round(maxY)} м`);
 
@@ -2006,7 +2012,7 @@ function renderSingleBattle(
       if (!isProjectileAllowed(proj.kind, filters)) continue;
       if (proj.launch_t > currentTime) continue;
       if (tailSeconds != null && Math.max(proj.launch_t, proj.end_t) < minActionTime) continue;
-      if (!proj.points || proj.points.length === 0) continue;
+      if (!proj.points || proj.points.length < 2) continue;
 
       const isOwnerTarget = Boolean(proj.owner_uid && proj.owner_uid === targetUid);
       const ownerPlayer = proj.owner_uid ? playersByUid.get(proj.owner_uid) : undefined;
@@ -2039,6 +2045,7 @@ function renderSingleBattle(
 
       drawProjectileTrajectory(ctx, proj, currentTime, activeBounds, vp, color, hitTargets, {
         baseAlpha: 0.42,
+        minActionTime: tailSeconds != null ? minActionTime : undefined,
       });
       renderedProjIds.add(proj.id);
     }
@@ -2664,7 +2671,7 @@ function renderOverlayMode(
       if (filters.myActionsOnly && !proj.is_target_owner) continue;
       if (filters.trailMode !== 'full' && proj.launch_t > currentTime) continue;
       if (tailSeconds != null && Math.max(proj.launch_t, proj.end_t) < minActionTime) continue;
-      if (!proj.points || proj.points.length === 0) continue;
+      if (!proj.points || proj.points.length < 2) continue;
       visibleProjs.push(proj);
     }
 
@@ -2687,6 +2694,7 @@ function renderOverlayMode(
         isDimmed,
         forceFull: filters.trailMode === 'full',
         battleLabel: `Бой ${battleNum}`,
+        minActionTime: tailSeconds != null ? minActionTime : undefined,
       });
       renderedOverlayProjIds.add(`${proj.session_id}:${proj.id}`);
     }

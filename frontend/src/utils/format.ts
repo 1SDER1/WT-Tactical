@@ -101,6 +101,43 @@ export function formatMissionMode(mode?: string, missionFile?: string): string {
   return MISSION_MODE_LABELS[key] || '';
 }
 
+export type BattleDomain = 'ground' | 'air' | 'naval';
+
+export function inferBattleDomain(b: {
+  level_id?: string;
+  mission_file?: string;
+  mission_mode?: string;
+}): BattleDomain {
+  const mode = inferMissionMode(b.mission_mode, b.mission_file);
+  const file = (b.mission_file || '').toLowerCase();
+  const levelId = (b.level_id || '').toLowerCase();
+
+  if (
+    mode === 'ndom' ||
+    mode === 'nconq' ||
+    mode === 'nbttl' ||
+    mode === 'nenc' ||
+    file.includes('/ships/') ||
+    file.includes('_ndom') ||
+    file.includes('_nconq') ||
+    file.includes('_nbttl') ||
+    file.includes('_nenc') ||
+    levelId.startsWith('avn_')
+  ) {
+    return 'naval';
+  }
+
+  if (
+    file.includes('/tanks/') ||
+    file.includes('tank_') ||
+    levelId.startsWith('avg_')
+  ) {
+    return 'ground';
+  }
+
+  return 'air';
+}
+
 export function extractServerSessionId(sessionId: string): string {
   return (sessionId || '').replace(/_local$/i, '').trim();
 }

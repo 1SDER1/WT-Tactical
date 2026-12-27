@@ -17,10 +17,106 @@ import (
 const (
 	projectileMinDistMeters   = 15.0
 	projectileDownsampleMinDt = float32(0.20)
-	projectileMaxLifetimeSec  = float32(90.0)
+	projectileMaxLifetimeSec  = float32(120.0)
 	projectileDestroyGraceSec = float32(0.25)
 	projectileMinEntryStepBit = 350
+	projectileMaxAbsXZ        = 150000.0
+	projectileMinY            = -250.0
+	projectileMaxY            = 35000.0
+	projectileMaxExactSpeed   = 2400.0
+	projectileMaxFallbackDt   = 2.0
+	projectileMaxFallbackSpd  = 1800.0
 )
+
+var projectileFallbackMaxTurnCos = math.Cos(110.0 * math.Pi / 180.0)
+
+type decodedShellEntry struct {
+	section  int
+	flagByte byte
+	eidIdx   uint32
+	isFloat  bool
+	x, y, z  float64
+}
+
+func decodeShellsDataExact(body []byte) ([]decodedShellEntry, bool) {
+	br := danet.NewBitReader(body)
+	nbits, err := br.ReadCompressed()
+	if err != nil || nbits == 0 {
+		return nil, false
+	}
+	totalBits := len(body) * 8
+	if br.BitOffset > totalBits || nbits > uint64(totalBits-br.BitOffset) {
+		return nil, false
+	}
+	endBit := br.BitOffset + int(nbits)
+
+	var out []decodedShellEntry
+	for section := 0; section < 4 && br.BitOffset+8 <= endBit; section++ {
+		cnt, err := br.ReadByte()
+		if err != nil {
+			return nil, false
+		}
+		for i := 0; i < int(cnt); i++ {
+			if br.BitOffset+8+91 > endBit {
+				return nil, false
+			}
+			fb, err := br.ReadByte()
+			if err != nil {
+				return nil, false
+			}
+			eidBit := br.BitOffset
+			eidIdx := readEIDFromBitsFast(br.Data, eidBit)
+			posFlag := (br.Data[(eidBit+26)>>3] >> (7 - ((eidBit + 26) & 7))) & 1
+			x, y, z, ok := unpackShellsPosWithFlag(br.Data, eidBit, endBit)
+			if !ok {
+				return nil, false
+			}
+			if posFlag == 0 {
+				br.BitOffset = eidBit + 27 + 64
+			} else {
+				br.BitOffset = eidBit + 27 + 96
+			}
+
+			// Tick counter
+			if _, err := br.ReadCompressed(); err != nil || br.BitOffset > endBit {
+				return nil, false
+			}
+			// 192 bits fixed physics + 9 bits header
+			if br.BitOffset+201 > endBit {
+				return nil, false
+			}
+			br.BitOffset += 201
+			// Flight tick counter
+			if _, err := br.ReadCompressed(); err != nil || br.BitOffset > endBit {
+				return nil, false
+			}
+			// 3 bytes + 32-bit fixed field + 1 bit = 57 bits, followed by uint16 LE bit length
+			if br.BitOffset+57+16 > endBit {
+				return nil, false
+			}
+			br.BitOffset += 57
+			tb, err := br.ReadBytes(2)
+			if err != nil {
+				return nil, false
+			}
+			n := int(binary.LittleEndian.Uint16(tb))
+			if br.BitOffset+n > endBit {
+				return nil, false
+			}
+			br.BitOffset += n
+			out = append(out, decodedShellEntry{
+				section:  section,
+				flagByte: fb,
+				eidIdx:   eidIdx,
+				isFloat:  posFlag == 1,
+				x:        x,
+				y:        y,
+				z:        z,
+			})
+		}
+	}
+	return out, br.BitOffset == endBit
+}
 
 // RocketRaw holds the parsed binary fields of ECS Rocket/Bomb/Payload/Torpedo/Jettisoned components.
 type RocketRaw struct {
@@ -313,6 +409,30 @@ func (p *ProjectileParser) parseShellsData(tSec float32, body []byte) {
 		return
 	}
 
+	// Prefer the exact deterministic multi-section ShellsData decoder.
+	if entries, ok := decodeShellsDataExact(body); ok {
+		var matched map[uint32]bool
+		for _, e := range entries {
+			if matched != nil && matched[e.eidIdx] {
+				continue
+			}
+			ap := p.active[e.eidIdx]
+			if ap == nil {
+				continue
+			}
+			if !isPlausibleProjectileStep(ap, tSec, e.x, e.y, e.z, true) {
+				continue
+			}
+			appendProjectileSample(ap, tSec, e.x, e.y, e.z)
+			if matched == nil {
+				matched = make(map[uint32]bool, len(entries))
+			}
+			matched[e.eidIdx] = true
+		}
+		return
+	}
+
+	// Hardened fallback for synthetic/truncated packets or future patch drift.
 	br := danet.NewBitReader(body)
 	if _, err := br.ReadCompressed(); err != nil {
 		return
@@ -340,17 +460,22 @@ func (p *ProjectileParser) parseShellsData(tSec float32, body []byte) {
 	}
 
 	var matched map[uint32]bool
-	eidIdx1 := readEIDFromBitsFast(body, eidBit1)
-	if ap := p.active[eidIdx1]; ap != nil {
-		if x, y, z, ok := unpackShellsPos(body, eidBit1+27); ok && isPlausibleProjectileStep(ap, tSec, x, y, z) {
-			appendProjectileSample(ap, tSec, x, y, z)
-			matched = map[uint32]bool{eidIdx1: true}
+	if hasZeroEIDPadBits(body, eidBit1) {
+		eidIdx1 := readEIDFromBitsFast(body, eidBit1)
+		if ap := p.active[eidIdx1]; ap != nil {
+			if x, y, z, ok := unpackShellsPosWithFlag(body, eidBit1, totalBits); ok && isPlausibleProjectileStep(ap, tSec, x, y, z, false) {
+				appendProjectileSample(ap, tSec, x, y, z)
+				matched = map[uint32]bool{eidIdx1: true}
+			}
 		}
 	}
 
 	// Multi-entry packets (either rc+bc > 1 or combined rocket+bomb payloads > ~65B)
 	if totalBits >= eidBit1+projectileMinEntryStepBit+91 && len(p.active) > len(matched) {
 		for bit := eidBit1 + projectileMinEntryStepBit; bit+91 <= totalBits; bit++ {
+			if !hasZeroEIDPadBits(body, bit) {
+				continue
+			}
 			eidIdx := readEIDFromBitsFast(body, bit)
 			if matched != nil && matched[eidIdx] {
 				continue
@@ -359,8 +484,8 @@ func (p *ProjectileParser) parseShellsData(tSec float32, body []byte) {
 			if ap == nil {
 				continue
 			}
-			x, y, z, ok := unpackShellsPos(body, bit+27)
-			if !ok || !isPlausibleProjectileStep(ap, tSec, x, y, z) {
+			x, y, z, ok := unpackShellsPosWithFlag(body, bit, totalBits)
+			if !ok || !isPlausibleProjectileStep(ap, tSec, x, y, z, false) {
 				continue
 			}
 			appendProjectileSample(ap, tSec, x, y, z)
@@ -381,8 +506,8 @@ func (p *ProjectileParser) pruneActive(tSec float32) {
 	}
 }
 
-func isPlausibleProjectileStep(ap *activeProjectile, tSec float32, x, y, z float64) bool {
-	if !isFiniteCoord(x, y, z) {
+func isPlausibleProjectileStep(ap *activeProjectile, tSec float32, x, y, z float64, exact bool) bool {
+	if !isFiniteCoord(x, y, z) || math.Abs(x) > projectileMaxAbsXZ || math.Abs(z) > projectileMaxAbsXZ || y < projectileMinY || y > projectileMaxY {
 		return false
 	}
 	dt := float64(tSec - ap.lastT)
@@ -393,11 +518,52 @@ func isPlausibleProjectileStep(ap *activeProjectile, tSec float32, x, y, z float
 	dy := y - float64(ap.lastY)
 	dz := z - float64(ap.lastZ)
 	dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
-	maxDist := 400.0
-	if dt > 0.25 {
-		maxDist = math.Max(400.0, 1800.0*dt)
+	if exact {
+		maxDist := math.Max(500.0, projectileMaxExactSpeed*math.Max(dt, 0.25))
+		if dist > maxDist {
+			return false
+		}
+		if dt > 4.0 && dist > 6000.0 {
+			return false
+		}
+		return true
 	}
-	return dist <= maxDist
+
+	if dt > projectileMaxFallbackDt {
+		return false
+	}
+	maxDist := math.Max(400.0, projectileMaxFallbackSpd*dt)
+	if dist > maxDist {
+		return false
+	}
+	if len(ap.samples) >= 2 && dist > 250.0 {
+		s0 := ap.samples[len(ap.samples)-2]
+		s1 := ap.samples[len(ap.samples)-1]
+		pdx := float64(s1.X - s0.X)
+		pdy := float64(s1.Y - s0.Y)
+		pdz := float64(s1.Z - s0.Z)
+		prevDist := math.Sqrt(pdx*pdx + pdy*pdy + pdz*pdz)
+		if prevDist > 1.0 {
+			cosAngle := (dx*pdx + dy*pdy + dz*pdz) / (dist * prevDist)
+			if cosAngle < projectileFallbackMaxTurnCos {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// hasZeroEIDPadBits verifies bits [18..25] following the 18-bit packed EID are all zero.
+func hasZeroEIDPadBits(buf []byte, eidBit int) bool {
+	bitOff := eidBit + 18
+	idx := bitOff >> 3
+	off := bitOff & 7
+	if off == 0 {
+		return buf[idx] == 0
+	}
+	shift := uint(off)
+	rshift := uint(8 - off)
+	return ((buf[idx] << shift) | (buf[idx+1] >> rshift)) == 0
 }
 
 func appendProjectileSample(ap *activeProjectile, tSec float32, x, y, z float64) {
@@ -442,6 +608,29 @@ func readDanetBits32(buf []byte, bitOff int) uint32 {
 		b3 = (buf[idx+3] << shift) | (buf[idx+4] >> rshift)
 	}
 	return uint32(b0) | (uint32(b1) << 8) | (uint32(b2) << 16) | (uint32(b3) << 24)
+}
+
+// unpackShellsPosWithFlag checks bit eidBit+26 and decodes either a 64-bit packed position
+// (posFlag == 0, [-15000, +15000] m) or a 96-bit raw IEEE-754 float32[3] position (posFlag == 1).
+func unpackShellsPosWithFlag(buf []byte, eidBit int, endBit int) (x, y, z float64, ok bool) {
+	if endBit > len(buf)*8 {
+		endBit = len(buf) * 8
+	}
+	if eidBit < 0 || eidBit+27+64 > endBit {
+		return 0, 0, 0, false
+	}
+	posFlag := (buf[(eidBit+26)>>3] >> (7 - ((eidBit + 26) & 7))) & 1
+	posBit := eidBit + 27
+	if posFlag == 0 {
+		return unpackShellsPos(buf, posBit)
+	}
+	if posBit+96 > endBit {
+		return 0, 0, 0, false
+	}
+	x = float64(math.Float32frombits(readDanetBits32(buf, posBit)))
+	y = float64(math.Float32frombits(readDanetBits32(buf, posBit+32)))
+	z = float64(math.Float32frombits(readDanetBits32(buf, posBit+64)))
+	return x, y, z, true
 }
 
 // unpackShellsPos unpacks a 64-bit (tv1, tv2) Dagor world position starting at tv1Bit.

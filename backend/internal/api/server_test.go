@@ -6,6 +6,7 @@ import (
 	"compress/zlib"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -1242,8 +1243,12 @@ func TestUpgradeLocalReplays(t *testing.T) {
 	if err := json.Unmarshal(rrImp.Body.Bytes(), &impResp); err != nil {
 		t.Fatal(err)
 	}
-	if impResp.Battle.SourcePath != directPath {
-		t.Fatalf("expected source_path=%q after import/local, got %q", directPath, impResp.Battle.SourcePath)
+	expectedArchivedDirect := filepath.Join(srv.DataDir, "replays_archive", "0000000000003333.wrpl")
+	if impResp.Battle.SourcePath != expectedArchivedDirect {
+		t.Fatalf("expected archived source_path=%q after import/local, got %q", expectedArchivedDirect, impResp.Battle.SourcePath)
+	}
+	if _, err := os.Stat(expectedArchivedDirect); err != nil {
+		t.Fatalf("expected archived replay file at %q: %v", expectedArchivedDirect, err)
 	}
 
 	// Seed battles covering every upgrade path and skip rule
@@ -1466,13 +1471,17 @@ func TestResolveGeographicSpawnSideAndStrictVariantSeparation(t *testing.T) {
 	if len(ov.AvailableMissionVariants) != 3 {
 		t.Fatalf("expected 3 distinct variants (arctic_dom, arctic_02_dom, arctic_conq1), got %+v", ov.AvailableMissionVariants)
 	}
+	if ov.SpawnSideAllCount != 2 || ov.SpawnSide1Count != 2 || ov.SpawnSide2Count != 0 {
+		t.Fatalf("expected spawn counts all=2 side1=2 side2=0, got all=%d side1=%d side2=%d", ov.SpawnSideAllCount, ov.SpawnSide1Count, ov.SpawnSide2Count)
+	}
 	for _, tr := range ov.PlayerTracks {
 		if tr.SpawnSide != 1 || tr.SpawnSideLabel != "ЮЗ спаун" || tr.MissionVariant != "arctic_dom" {
 			t.Fatalf("unexpected track metadata: %+v", tr)
 		}
 	}
 
-	// Filtering team_filter=2 on arctic_dom must return 0 battles (since both spawned SW).
+	// Filtering team_filter=2 on arctic_dom must return 0 battles (since both spawned SW),
+	// while still preserving total spawn side counts.
 	rr2 := httptest.NewRecorder()
 	srv.ServeHTTP(rr2, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(`{
 		"level_id": "avg_arctic",
@@ -1484,6 +1493,9 @@ func TestResolveGeographicSpawnSideAndStrictVariantSeparation(t *testing.T) {
 	_ = json.Unmarshal(rr2.Body.Bytes(), &ov2)
 	if ov2.BattleCount != 0 {
 		t.Fatalf("expected 0 battles on NE spawn for arctic_dom, got %d", ov2.BattleCount)
+	}
+	if ov2.SpawnSideAllCount != 2 || ov2.SpawnSide1Count != 2 || ov2.SpawnSide2Count != 0 {
+		t.Fatalf("expected preserved spawn counts all=2 side1=2 side2=0 under team_filter=2, got all=%d side1=%d side2=%d", ov2.SpawnSideAllCount, ov2.SpawnSide1Count, ov2.SpawnSide2Count)
 	}
 
 	// Requesting arctic_02_dom strictly returns only b3 with NW/SE labels.
@@ -1497,6 +1509,66 @@ func TestResolveGeographicSpawnSideAndStrictVariantSeparation(t *testing.T) {
 	_ = json.Unmarshal(rr3.Body.Bytes(), &ov3)
 	if ov3.BattleCount != 1 || ov3.PlayerTracks[0].SessionID != "0000spwn00000003" || ov3.SpawnSide1Label != "СЗ спаун" || ov3.SpawnSide2Label != "ЮВ спаун" {
 		t.Fatalf("unexpected arctic_02_dom overlay: count=%d tracks=%+v labels=%q/%q", ov3.BattleCount, ov3.PlayerTracks, ov3.SpawnSide1Label, ov3.SpawnSide2Label)
+	}
+}
+
+func TestOverlaySpawnSideCountsPreservedAcrossTeamFilter(t *testing.T) {
+	srv := newTestServer(t, "")
+	zones := []model.MapZone{
+		{ID: "A", Kind: "capture", X: 2000, Z: 2000, Radius: 40},
+		{ID: "T1-1", Kind: "spawn_t1", X: 500, Z: 2000, Radius: 80, Team: 1},
+		{ID: "T2-1", Kind: "spawn_t2", X: 3500, Z: 2000, Radius: 80, Team: 2},
+	}
+	makeBattle := func(id string, start int64, spawnX float32) *model.BattleRecord {
+		return &model.BattleRecord{
+			SessionID:   id,
+			LevelID:     "avg_test_counts",
+			MissionFile: "gamedata/missions/cta/tanks/test/test_dom.blk",
+			MissionMode: "dom",
+			StartTime:   start,
+			DurationSec: 300,
+			Bounds:      model.MapBounds{MapMin: [2]float64{0, 0}, MapMax: [2]float64{4000, 4000}},
+			Zones:       zones,
+			Players:     []model.PlayerSummary{{UID: "u_hero", Name: "Hero", Team: 1, Vehicles: []string{"ussr_t_80u"}}},
+			Tracks: map[string][]model.TrackPoint{
+				"u_hero": {{T: 10, X: spawnX, Z: 2000, Alive: true, VehicleClass: "medium_tank"}},
+			},
+		}
+	}
+	for _, rec := range []*model.BattleRecord{
+		makeBattle("0000cnt000000001", 1734401100, 520),  // side 1
+		makeBattle("0000cnt000000002", 1734401200, 540),  // side 1
+		makeBattle("0000cnt000000003", 1734401300, 3480), // side 2
+	} {
+		if err := srv.Store.Save(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		teamFilter  int
+		wantBattles int
+	}{
+		{teamFilter: 0, wantBattles: 3},
+		{teamFilter: 1, wantBattles: 2},
+		{teamFilter: 2, wantBattles: 1},
+	} {
+		rr := httptest.NewRecorder()
+		body := fmt.Sprintf(`{"level_id":"avg_test_counts","player_name":"Hero","team_filter":%d}`, tc.teamFilter)
+		srv.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/overlay", bytes.NewBufferString(body)))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("team_filter=%d status=%d body=%s", tc.teamFilter, rr.Code, rr.Body.String())
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := int(raw["battle_count"].(float64)); got != tc.wantBattles {
+			t.Fatalf("team_filter=%d: expected battle_count=%d, got %d", tc.teamFilter, tc.wantBattles, got)
+		}
+		if gotAll, got1, got2 := int(raw["spawn_side_all_count"].(float64)), int(raw["spawn_side_1_count"].(float64)), int(raw["spawn_side_2_count"].(float64)); gotAll != 3 || got1 != 2 || got2 != 1 {
+			t.Fatalf("team_filter=%d: expected spawn_side_all_count=3, spawn_side_1_count=2, spawn_side_2_count=1, got (%d, %d, %d)", tc.teamFilter, gotAll, got1, got2)
+		}
 	}
 }
 

@@ -43,7 +43,7 @@ func getECSHashMaps() (*packetecs2.ComponentHashMaps, error) {
 }
 
 // CurrentParserEngine identifies the active full-fidelity WRPL decoder version.
-const CurrentParserEngine = "wrpl_v3_fm9_localcam"
+const CurrentParserEngine = "wrpl_v3_fm10_shells"
 
 const wrplV2HeaderSize = 1234 // 0x4D2 exact size of wrpl.WRPLHeader
 

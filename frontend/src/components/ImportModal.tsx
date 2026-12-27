@@ -8,12 +8,14 @@ import {
 } from '../api/client';
 import type { BattleMeta, LocalReplayInfo } from '../types/api';
 import {
+  type BattleDomain,
   formatBattleType,
   formatFileSize,
   formatFlexibleDate,
   formatMapLabel,
   formatMapNameShort,
   formatMissionMode,
+  inferBattleDomain,
   shortSessionId,
 } from '../utils/format';
 
@@ -24,8 +26,64 @@ interface ImportModalProps {
 }
 
 type ImportTab = 'url' | 'files' | 'local';
+type BattleTypeKey = 'arcade' | 'realistic' | 'simulator';
 
 const DEFAULT_LOCAL_DIR = '';
+const DOMAIN_STORAGE_KEY = 'wt_tactical_import_domains';
+const BATTLE_TYPE_STORAGE_KEY = 'wt_tactical_import_battle_types';
+
+const DEFAULT_DOMAINS: Record<BattleDomain, boolean> = {
+  ground: true,
+  air: true,
+  naval: true,
+};
+
+const DEFAULT_BATTLE_TYPES: Record<BattleTypeKey, boolean> = {
+  arcade: true,
+  realistic: true,
+  simulator: true,
+};
+
+const DOMAIN_OPTIONS: { key: BattleDomain; label: string }[] = [
+  { key: 'ground', label: 'Танки' },
+  { key: 'air', label: 'Авиа' },
+  { key: 'naval', label: 'Корабли' },
+];
+
+const BATTLE_TYPE_OPTIONS: { key: BattleTypeKey; label: string }[] = [
+  { key: 'arcade', label: 'АБ' },
+  { key: 'realistic', label: 'РБ' },
+  { key: 'simulator', label: 'СБ' },
+];
+
+function inferBattleTypeKey(bt?: string): BattleTypeKey | null {
+  const lower = (bt || '').toLowerCase();
+  if (lower.includes('arcad')) return 'arcade';
+  if (lower.includes('real')) return 'realistic';
+  if (lower.includes('sim')) return 'simulator';
+  return null;
+}
+
+function loadStoredFlags<K extends string>(
+  key: string,
+  defaults: Record<K, boolean>
+): Record<K, boolean> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return { ...defaults };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return { ...defaults };
+    const result = { ...defaults };
+    for (const k of Object.keys(defaults) as K[]) {
+      if (typeof parsed[k] === 'boolean') {
+        result[k] = parsed[k] as boolean;
+      }
+    }
+    return result;
+  } catch {
+    return { ...defaults };
+  }
+}
 
 export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [activeTab, setActiveTab] = useState<ImportTab>('url');
@@ -42,8 +100,12 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
   const [importingLocalPath, setImportingLocalPath] = useState<string | null>(null);
   const [selectedMaps, setSelectedMaps] = useState<string[]>([]);
   const [mapSearch, setMapSearch] = useState<string>('');
-  const [localBattleType, setLocalBattleType] = useState<string>('');
-  const [localTanksOnly, setLocalTanksOnly] = useState<boolean>(true);
+  const [selectedDomains, setSelectedDomains] = useState<Record<BattleDomain, boolean>>(() =>
+    loadStoredFlags(DOMAIN_STORAGE_KEY, DEFAULT_DOMAINS)
+  );
+  const [selectedBattleTypes, setSelectedBattleTypes] = useState<Record<BattleTypeKey, boolean>>(
+    () => loadStoredFlags(BATTLE_TYPE_STORAGE_KEY, DEFAULT_BATTLE_TYPES)
+  );
   const [localOnlyNew, setLocalOnlyNew] = useState<boolean>(false);
 
   const [busyAction, setBusyAction] = useState<'url' | 'files' | 'local' | 'batch' | null>(null);
@@ -80,13 +142,55 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     }
   }, [open, activeTab, localScanned, scanningLocal, localDir, handleScanLocal]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(DOMAIN_STORAGE_KEY, JSON.stringify(selectedDomains));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [selectedDomains]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BATTLE_TYPE_STORAGE_KEY, JSON.stringify(selectedBattleTypes));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [selectedBattleTypes]);
+
+  const localFilterCounts = useMemo(() => {
+    const domains: Record<BattleDomain, number> = { ground: 0, air: 0, naval: 0 };
+    const battleTypes: Record<BattleTypeKey, number> = {
+      arcade: 0,
+      realistic: 0,
+      simulator: 0,
+    };
+    for (const item of localReplays) {
+      domains[inferBattleDomain(item)] += 1;
+      const btKey = inferBattleTypeKey(item.battle_type);
+      if (btKey) {
+        battleTypes[btKey] += 1;
+      }
+    }
+    return { domains, battleTypes };
+  }, [localReplays]);
+
   const baseLocalReplays = useMemo(() => {
+    const allBattleTypesSelected =
+      selectedBattleTypes.arcade &&
+      selectedBattleTypes.realistic &&
+      selectedBattleTypes.simulator;
     return localReplays.filter((item) => {
-      if (localTanksOnly && item.is_tank === false) return false;
-      if (localBattleType && (item.battle_type || '').toLowerCase() !== localBattleType) return false;
+      if (!selectedDomains[inferBattleDomain(item)]) return false;
+      const btKey = inferBattleTypeKey(item.battle_type);
+      if (btKey !== null) {
+        if (!selectedBattleTypes[btKey]) return false;
+      } else if (!allBattleTypesSelected) {
+        return false;
+      }
       return true;
     });
-  }, [localReplays, localTanksOnly, localBattleType]);
+  }, [localReplays, selectedDomains, selectedBattleTypes]);
 
   const localMapCounts = useMemo(() => {
     const counts = new Map<string, { total: number; fresh: number }>();
@@ -188,6 +292,14 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     setSelectedMaps((prev) =>
       prev.includes(lvl) ? prev.filter((id) => id !== lvl) : [...prev, lvl]
     );
+  };
+
+  const toggleDomain = (domain: BattleDomain) => {
+    setSelectedDomains((prev) => ({ ...prev, [domain]: !prev[domain] }));
+  };
+
+  const toggleBattleType = (bt: BattleTypeKey) => {
+    setSelectedBattleTypes((prev) => ({ ...prev, [bt]: !prev[bt] }));
   };
 
   const selectVisibleMaps = () => {
@@ -432,6 +544,47 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
 
               {!scanningLocal && localReplays.length > 0 && (
                 <>
+                  <div className="local-type-filters">
+                    <div className="local-type-filter-group">
+                      <span className="local-type-filter-label">Тип:</span>
+                      {DOMAIN_OPTIONS.map(({ key, label }) => {
+                        const active = selectedDomains[key];
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            className={`chip-btn ${active ? 'active' : ''}`}
+                            aria-pressed={active}
+                            onClick={() => toggleDomain(key)}
+                          >
+                            <span>{label}</span>
+                            <span className="chip-count">({localFilterCounts.domains[key]})</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="local-type-filter-group">
+                      <span className="local-type-filter-label">Режим:</span>
+                      {BATTLE_TYPE_OPTIONS.map(({ key, label }) => {
+                        const active = selectedBattleTypes[key];
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            className={`chip-btn ${active ? 'active' : ''}`}
+                            aria-pressed={active}
+                            onClick={() => toggleBattleType(key)}
+                          >
+                            <span>{label}</span>
+                            <span className="chip-count">
+                              ({localFilterCounts.battleTypes[key]})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div className="local-map-filter-box">
                     <div className="local-map-filter-head">
                       <div className="local-map-filter-title">
@@ -499,25 +652,6 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
                   </div>
 
                   <div className="local-batch-bar">
-                    <select
-                      className="select input-sm local-bt-select"
-                      value={localBattleType}
-                      onChange={(e) => setLocalBattleType(e.target.value)}
-                      aria-label="Режим боя"
-                    >
-                      <option value="">Все режимы</option>
-                      <option value="realistic">РБ</option>
-                      <option value="arcade">АБ</option>
-                      <option value="simulator">СБ</option>
-                    </select>
-                    <label className="sidebar-toggle-row">
-                      <input
-                        type="checkbox"
-                        checked={localTanksOnly}
-                        onChange={(e) => setLocalTanksOnly(e.target.checked)}
-                      />
-                      <span>Только ТРБ/танки</span>
-                    </label>
                     <label className="sidebar-toggle-row">
                       <input
                         type="checkbox"

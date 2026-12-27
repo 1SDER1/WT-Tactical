@@ -8,21 +8,21 @@ import {
   formatMapNameShort,
   formatMissionMode,
   formatTime,
+  inferBattleDomain,
   inferMissionMode,
-  shortSessionId,
+  type BattleDomain,
 } from '../utils/format';
 
-type BattleSortKey =
-  | 'date_desc'
-  | 'date_asc'
-  | 'duration_desc'
-  | 'duration_asc'
-  | 'br_desc'
-  | 'br_asc'
-  | 'server_first'
-  | 'local_first';
-type SourceFilter = 'all' | 'server' | 'local';
-type ResultFilter = 'all' | 'win' | 'loss';
+type SortKey = 'date' | 'count' | 'duration' | 'alpha';
+type SortDir = 'desc' | 'asc';
+type DomainFilter = 'all' | BattleDomain;
+
+const DOMAIN_OPTIONS: { value: DomainFilter; label: string }[] = [
+  { value: 'all', label: 'Все' },
+  { value: 'ground', label: 'Танки' },
+  { value: 'air', label: 'Авиа' },
+  { value: 'naval', label: 'Флот' },
+];
 
 const WT_BR_STEPS = [
   1.0, 1.3, 1.7, 2.0, 2.3, 2.7, 3.0, 3.3, 3.7, 4.0, 4.3, 4.7, 5.0, 5.3, 5.7, 6.0, 6.3, 6.7, 7.0,
@@ -30,30 +30,52 @@ const WT_BR_STEPS = [
   13.0, 13.3, 13.7, 14.0,
 ];
 
-function getSourceRank(b: BattleMeta, mode: 'server_first' | 'local_first'): number {
-  if (b.source === 'demo') return 2;
-  if (mode === 'server_first') return b.is_server_replay ? 0 : 1;
-  return !b.is_server_replay ? 0 : 1;
+const MISSION_MODE_ORDER = [
+  'dom',
+  'conq',
+  'bttl',
+  'bto',
+  'ec',
+  'air_dom',
+  'air_gs',
+  'ndom',
+  'nconq',
+  'nbttl',
+  'nenc',
+] as const;
+
+interface MapGroup {
+  key: string;
+  levelId: string;
+  nameRu: string;
+  missionVariant: string;
+  isLarge: boolean;
+  displayTitle: string;
+  displaySub: string;
+  count: number;
+  latestDate: number;
+  earliestDate: number;
+  maxDuration: number;
+  minDuration: number;
+  battles: BattleMeta[];
 }
 
 interface BattleSidebarProps {
   mode: AppMode;
   battles: BattleMeta[];
   loading: boolean;
-  searchPlayer: string;
-  onSearchPlayerChange: (v: string) => void;
-  filterLevelId: string;
-  onFilterLevelIdChange: (v: string) => void;
-  filterBattleType: string;
-  onFilterBattleTypeChange: (v: string) => void;
   selectedSessionId: string | null;
   onSelectBattle: (sessionId: string) => void;
   overlayLevelId: string;
   overlayMissionVariant?: string;
   overlaySelectedIds: string[];
   onToggleOverlayBattle: (battle: BattleMeta) => void;
-  onSelectAllOnMap: (levelId: string) => void;
+  onSelectOverlayGroup: (levelId: string, missionVariant: string, sessionIds: string[]) => void;
   onClearOverlaySelection: () => void;
+  overlayHoveredSessionId?: string | null;
+  onHoverOverlaySession?: (sessionId: string | null) => void;
+  overlayTrackColors?: Record<string, string>;
+  onOpenBattle?: (sessionId: string) => void;
   onDeleteBattle: (sessionId: string) => void;
   onDeleteBattles?: (params: { all?: boolean; sessionIds?: string[] }) => void;
   deletingAll?: boolean;
@@ -68,20 +90,18 @@ export function BattleSidebar({
   mode,
   battles,
   loading,
-  searchPlayer,
-  onSearchPlayerChange,
-  filterLevelId,
-  onFilterLevelIdChange,
-  filterBattleType,
-  onFilterBattleTypeChange,
   selectedSessionId,
   onSelectBattle,
   overlayLevelId,
   overlayMissionVariant,
   overlaySelectedIds,
   onToggleOverlayBattle,
-  onSelectAllOnMap,
+  onSelectOverlayGroup,
   onClearOverlaySelection,
+  overlayHoveredSessionId,
+  onHoverOverlaySession,
+  overlayTrackColors,
+  onOpenBattle,
   onDeleteBattle,
   onDeleteBattles,
   deletingAll,
@@ -91,194 +111,247 @@ export function BattleSidebar({
   upgradingLocal,
   onUpgradeLocalReplays,
 }: BattleSidebarProps) {
-  const [hideDemo, setHideDemo] = useState(false);
-  const [sortBy, setSortBy] = useState<BattleSortKey>('date_desc');
-  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
-  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
-  const [advFiltersOpen, setAdvFiltersOpen] = useState(false);
+  const [domainFilter, setDomainFilter] = useState<DomainFilter>('all');
+  const [missionFilter, setMissionFilter] = useState<string>('');
   const [minBr, setMinBr] = useState<number>(0);
   const [maxBr, setMaxBr] = useState<number>(0);
-  const [missionFilter, setMissionFilter] = useState<string>('');
-  const [resultFilter, setResultFilter] = useState<ResultFilter>('all');
-  const [onlyWithAir, setOnlyWithAir] = useState(false);
-  const [onlyWithProj, setOnlyWithProj] = useState(false);
+  const [sortKey, setSortKey] = useState<SortKey>('date');
+  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
-  const uniqueLevels = useMemo(() => {
-    const map = new Map<string, { count: number; nameRu?: string }>();
-    for (const b of battles) {
-      if (hideDemo && b.source === 'demo') continue;
-      if (!b.level_id) continue;
-      const existing = map.get(b.level_id);
-      if (existing) {
-        existing.count += 1;
-        if (!existing.nameRu && b.level_name_ru) existing.nameRu = b.level_name_ru;
-      } else {
-        map.set(b.level_id, { count: 1, nameRu: b.level_name_ru });
+  const domainBattles = useMemo(() => {
+    if (domainFilter === 'all') return battles;
+    return battles.filter((b) => inferBattleDomain(b) === domainFilter);
+  }, [battles, domainFilter]);
+
+  const { missionModeOptions, missionLabelOptions } = useMemo(() => {
+    const modeCounts = new Map<string, number>();
+    const labelCounts = new Map<string, number>();
+
+    for (const b of domainBattles) {
+      const m = inferMissionMode(b.mission_mode, b.mission_file);
+      if (m && (MISSION_MODE_ORDER as readonly string[]).includes(m)) {
+        modeCounts.set(m, (modeCounts.get(m) ?? 0) + 1);
+      }
+      const lbl = (b.mission_label || '').trim();
+      if (lbl) {
+        labelCounts.set(lbl, (labelCounts.get(lbl) ?? 0) + 1);
       }
     }
-    return Array.from(map.entries()).sort(
-      (a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0])
-    );
-  }, [battles, hideDemo]);
 
-  const mapVariants = useMemo(() => {
-    if (!filterLevelId) return [];
-    const map = new Map<string, { variant: string; label: string; count: number }>();
-    for (const b of battles) {
-      if (hideDemo && b.source === 'demo') continue;
-      if (b.level_id !== filterLevelId || !b.mission_variant) continue;
-      const existing = map.get(b.mission_variant);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        const label =
-          b.mission_label ||
-          formatMissionMode(b.mission_mode, b.mission_file) ||
-          b.mission_variant;
-        map.set(b.mission_variant, { variant: b.mission_variant, label, count: 1 });
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.variant.localeCompare(b.variant));
-  }, [battles, filterLevelId, hideDemo]);
+    const modes = MISSION_MODE_ORDER.filter((m) => (modeCounts.get(m) ?? 0) > 0)
+      .map((m) => ({
+        value: `mode:${m}`,
+        label: `${formatMissionMode(m)} (${modeCounts.get(m) ?? 0})`,
+      }));
 
-  const { demoCount, serverCount, localCount } = useMemo(() => {
-    let demo = 0;
-    let server = 0;
-    let local = 0;
-    for (const b of battles) {
-      if (b.source === 'demo') {
-        demo++;
-      } else if (b.is_server_replay) {
-        server++;
-      } else {
-        local++;
-      }
-    }
-    return { demoCount: demo, serverCount: server, localCount: local };
-  }, [battles]);
+    const labels = Array.from(labelCounts.entries())
+      .sort((a, b) => a[0].localeCompare(b[0], 'ru'))
+      .map(([lbl, count]) => ({
+        value: `label:${lbl}`,
+        label: `${lbl} (${count})`,
+      }));
 
-  const activeAdvFilterCount =
-    (minBr > 0 || maxBr > 0 ? 1 : 0) +
-    (missionFilter ? 1 : 0) +
-    (resultFilter !== 'all' ? 1 : 0) +
-    (onlyWithAir ? 1 : 0) +
-    (onlyWithProj ? 1 : 0);
-
-  const isAdvOpen = advFiltersOpen || activeAdvFilterCount > 0;
-
-  const resetAdvFilters = () => {
-    setMinBr(0);
-    setMaxBr(0);
-    setMissionFilter('');
-    setResultFilter('all');
-    setOnlyWithAir(false);
-    setOnlyWithProj(false);
-  };
+    return { missionModeOptions: modes, missionLabelOptions: labels };
+  }, [domainBattles]);
 
   const filteredBattles = useMemo(() => {
-    const q = searchPlayer.trim().toLowerCase();
-    const filtered = battles.filter((b) => {
-      if (hideDemo && b.source === 'demo') return false;
-      if (sourceFilter === 'server' && (!b.is_server_replay || b.source === 'demo')) return false;
-      if (sourceFilter === 'local' && (b.is_server_replay || b.source === 'demo')) return false;
-      if (filterLevelId && b.level_id !== filterLevelId) return false;
-      if (filterBattleType && !b.battle_type.toLowerCase().includes(filterBattleType)) {
-        return false;
-      }
-
+    return domainBattles.filter((b) => {
       const br = b.battle_rating ?? 0;
       if (minBr > 0 && br < minBr) return false;
       if (maxBr > 0 && (br <= 0 || br > maxBr)) return false;
 
       if (missionFilter) {
-        if (missionFilter.startsWith('variant:')) {
-          const targetVar = missionFilter.slice('variant:'.length);
-          if (b.mission_variant !== targetVar) return false;
-        } else {
+        if (missionFilter.startsWith('mode:')) {
+          const targetMode = missionFilter.slice('mode:'.length);
           const modeKey = inferMissionMode(b.mission_mode, b.mission_file);
-          if (modeKey !== missionFilter) return false;
+          if (modeKey !== targetMode) return false;
+        } else if (missionFilter.startsWith('label:')) {
+          const targetLabel = missionFilter.slice('label:'.length);
+          if ((b.mission_label || '').trim() !== targetLabel) return false;
         }
       }
 
-      if (resultFilter !== 'all' && b.result !== resultFilter) return false;
-      if (onlyWithAir && !b.has_air) return false;
-      if (onlyWithProj && !b.telemetry_quality?.has_projectiles) return false;
-
-      if (q) {
-        const hitName = (b.player_names || []).some((n) => n.toLowerCase().includes(q));
-        const hitVehicle = (b.player_vehicles || []).some((v) => v.toLowerCase().includes(q));
-        const hitId = b.session_id.toLowerCase().includes(q);
-        const hitMap =
-          b.level_id.toLowerCase().includes(q) ||
-          formatMapNameShort(b.level_id, b.level_name_ru).toLowerCase().includes(q);
-        if (!hitName && !hitVehicle && !hitId && !hitMap) return false;
-      }
       return true;
     });
+  }, [domainBattles, minBr, maxBr, missionFilter]);
 
-    return filtered.sort((a, b) => {
-      switch (sortBy) {
-        case 'date_desc':
-          return (b.start_time || 0) - (a.start_time || 0) || a.session_id.localeCompare(b.session_id);
-        case 'date_asc':
-          return (a.start_time || 0) - (b.start_time || 0) || a.session_id.localeCompare(b.session_id);
-        case 'duration_desc':
+  const mapGroups = useMemo(() => {
+    const byGroup = new Map<string, BattleMeta[]>();
+    for (const b of filteredBattles) {
+      const groupKey = `${b.level_id}::${
+        b.mission_variant || inferMissionMode(b.mission_mode, b.mission_file) || 'default'
+      }`;
+      const arr = byGroup.get(groupKey);
+      if (arr) {
+        arr.push(b);
+      } else {
+        byGroup.set(groupKey, [b]);
+      }
+    }
+
+    const mult = sortDir === 'desc' ? -1 : 1;
+    const groups: MapGroup[] = [];
+
+    for (const [key, list] of byGroup.entries()) {
+      const rep = list[0];
+      const levelId = rep.level_id || 'unknown';
+      const missionVariant = rep.mission_variant || '';
+      let firstNameRu: string | undefined;
+      let firstLabel: string | undefined;
+      let latestDate = -Infinity;
+      let earliestDate = Infinity;
+      let maxDuration = -Infinity;
+      let minDuration = Infinity;
+
+      for (const b of list) {
+        if (!firstNameRu && b.level_name_ru) {
+          firstNameRu = b.level_name_ru;
+        }
+        if (!firstLabel && b.mission_label) {
+          firstLabel = b.mission_label;
+        }
+        const st = b.start_time || 0;
+        if (st > latestDate) latestDate = st;
+        if (st < earliestDate) earliestDate = st;
+
+        const dur = b.duration_sec || 0;
+        if (dur > maxDuration) maxDuration = dur;
+        if (dur < minDuration) minDuration = dur;
+      }
+
+      const baseMapName = formatMapNameShort(levelId, firstNameRu);
+      const rawLabel =
+        firstLabel || formatMissionMode(rep.mission_mode, rep.mission_file) || '';
+      const isLarge = rawLabel.includes('Большая');
+      const cleanLabel = rawLabel.replace(/\s*·\s*Большая\b/g, '').trim();
+
+      let displayTitle = baseMapName;
+      let displaySub = cleanLabel;
+      const sepIdx = cleanLabel.indexOf(' · ');
+      if (sepIdx !== -1) {
+        displayTitle = cleanLabel.slice(0, sepIdx).trim() || baseMapName;
+        displaySub = cleanLabel.slice(sepIdx + 3).trim();
+      }
+
+      const sortedBattles = [...list].sort((a, b) => {
+        switch (sortKey) {
+          case 'date':
+            return (
+              ((a.start_time || 0) - (b.start_time || 0)) * mult ||
+              a.session_id.localeCompare(b.session_id)
+            );
+          case 'count':
+          case 'alpha':
+            return (
+              (b.start_time || 0) - (a.start_time || 0) ||
+              a.session_id.localeCompare(b.session_id)
+            );
+          case 'duration':
+            return (
+              ((a.duration_sec || 0) - (b.duration_sec || 0)) * mult ||
+              (b.start_time || 0) - (a.start_time || 0) ||
+              a.session_id.localeCompare(b.session_id)
+            );
+        }
+      });
+
+      groups.push({
+        key,
+        levelId,
+        nameRu: baseMapName,
+        missionVariant,
+        isLarge,
+        displayTitle,
+        displaySub,
+        count: list.length,
+        latestDate: Number.isFinite(latestDate) ? latestDate : 0,
+        earliestDate: Number.isFinite(earliestDate) ? earliestDate : 0,
+        maxDuration: Number.isFinite(maxDuration) ? maxDuration : 0,
+        minDuration: Number.isFinite(minDuration) ? minDuration : 0,
+        battles: sortedBattles,
+      });
+    }
+
+    groups.sort((a, b) => {
+      switch (sortKey) {
+        case 'date':
           return (
-            (b.duration_sec || 0) - (a.duration_sec || 0) ||
-            (b.start_time || 0) - (a.start_time || 0) ||
-            a.session_id.localeCompare(b.session_id)
+            (sortDir === 'desc'
+              ? b.latestDate - a.latestDate
+              : a.earliestDate - b.earliestDate) ||
+            a.displayTitle.localeCompare(b.displayTitle, 'ru') ||
+            a.displaySub.localeCompare(b.displaySub, 'ru')
           );
-        case 'duration_asc':
+        case 'count':
           return (
-            (a.duration_sec || 0) - (b.duration_sec || 0) ||
-            (b.start_time || 0) - (a.start_time || 0) ||
-            a.session_id.localeCompare(b.session_id)
+            (a.count - b.count) * mult ||
+            b.latestDate - a.latestDate ||
+            a.displayTitle.localeCompare(b.displayTitle, 'ru') ||
+            a.displaySub.localeCompare(b.displaySub, 'ru')
           );
-        case 'br_desc':
+        case 'duration':
           return (
-            (b.battle_rating || 0) - (a.battle_rating || 0) ||
-            (b.start_time || 0) - (a.start_time || 0) ||
-            a.session_id.localeCompare(b.session_id)
+            (sortDir === 'desc'
+              ? b.maxDuration - a.maxDuration
+              : a.minDuration - b.minDuration) ||
+            b.latestDate - a.latestDate ||
+            a.displayTitle.localeCompare(b.displayTitle, 'ru') ||
+            a.displaySub.localeCompare(b.displaySub, 'ru')
           );
-        case 'br_asc':
-          return (
-            (a.battle_rating && a.battle_rating > 0 ? a.battle_rating : 999) -
-              (b.battle_rating && b.battle_rating > 0 ? b.battle_rating : 999) ||
-            (b.start_time || 0) - (a.start_time || 0) ||
-            a.session_id.localeCompare(b.session_id)
-          );
-        case 'server_first':
-          return (
-            getSourceRank(a, 'server_first') - getSourceRank(b, 'server_first') ||
-            (b.start_time || 0) - (a.start_time || 0) ||
-            a.session_id.localeCompare(b.session_id)
-          );
-        case 'local_first':
-          return (
-            getSourceRank(a, 'local_first') - getSourceRank(b, 'local_first') ||
-            (b.start_time || 0) - (a.start_time || 0) ||
-            a.session_id.localeCompare(b.session_id)
-          );
+        case 'alpha': {
+          const cmp =
+            a.displayTitle.localeCompare(b.displayTitle, 'ru') ||
+            (a.isLarge === b.isLarge ? 0 : a.isLarge ? 1 : -1) ||
+            a.displaySub.localeCompare(b.displaySub, 'ru') ||
+            b.latestDate - a.latestDate;
+          return sortDir === 'asc' ? cmp : -cmp;
+        }
       }
     });
-  }, [
-    battles,
-    hideDemo,
-    sourceFilter,
-    sortBy,
-    searchPlayer,
-    filterLevelId,
-    filterBattleType,
-    minBr,
-    maxBr,
-    missionFilter,
-    resultFilter,
-    onlyWithAir,
-    onlyWithProj,
-  ]);
 
-  const activeMapForBulk = filterLevelId || overlayLevelId || uniqueLevels[0]?.[0] || '';
+    return groups;
+  }, [filteredBattles, sortKey, sortDir]);
+
   const selectedSet = useMemo(() => new Set(overlaySelectedIds), [overlaySelectedIds]);
+
+  const overlayMapNameRu = useMemo(() => {
+    if (!overlayLevelId) return undefined;
+    return battles.find((b) => b.level_id === overlayLevelId && b.level_name_ru)?.level_name_ru;
+  }, [battles, overlayLevelId]);
+
+  const handleSortClick = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'alpha' ? 'asc' : 'desc');
+    }
+  };
+
+  const handleDomainChange = (next: DomainFilter) => {
+    setDomainFilter(next);
+    if (!missionFilter) return;
+    const nextBattles =
+      next === 'all' ? battles : battles.filter((b) => inferBattleDomain(b) === next);
+    const stillValid = nextBattles.some((b) => {
+      if (missionFilter.startsWith('mode:')) {
+        return inferMissionMode(b.mission_mode, b.mission_file) === missionFilter.slice(5);
+      }
+      if (missionFilter.startsWith('label:')) {
+        return (b.mission_label || '').trim() === missionFilter.slice(6);
+      }
+      return false;
+    });
+    if (!stillValid) {
+      setMissionFilter('');
+    }
+  };
+
+  const toggleGroup = (groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
 
   return (
     <aside className="sidebar sidebar-left">
@@ -340,240 +413,124 @@ export function BattleSidebar({
       )}
 
       <div className="sidebar-filters">
-        <div className="field">
-          <input
-            type="text"
-            className="input"
-            placeholder="Ник, техника или ID боя…"
-            value={searchPlayer}
-            onChange={(e) => onSearchPlayerChange(e.target.value)}
-          />
+        <div className="segmented-4" role="group" aria-label="Тип боёв">
+          {DOMAIN_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              className={`seg-btn ${domainFilter === opt.value ? 'active' : ''}`}
+              onClick={() => handleDomainChange(opt.value)}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
-        <div className="filter-row-2">
+
+        <div className="sidebar-filter-row">
           <select
-            className="select"
-            value={filterLevelId}
-            onChange={(e) => {
-              const nextLevel = e.target.value;
-              if (missionFilter.startsWith('variant:')) {
-                setMissionFilter('');
-              }
-              onFilterLevelIdChange(nextLevel);
-            }}
-            aria-label="Фильтр по карте"
+            className="select input-sm"
+            value={missionFilter}
+            onChange={(e) => setMissionFilter(e.target.value)}
+            aria-label="Режим игры"
           >
-            <option value="">Все карты</option>
-            {uniqueLevels.map(([lvl, info]) => (
-              <option key={lvl} value={lvl}>
-                {formatMapLabel(lvl, info.nameRu)} ({info.count})
+            <option value="">Режим игры: все</option>
+            {missionModeOptions.length > 0 && (
+              <optgroup label="Тип режима">
+                {missionModeOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {missionLabelOptions.length > 0 && (
+              <optgroup label="Раскладка и точки">
+                {missionLabelOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+        </div>
+
+        <div className="sidebar-br-row">
+          <span className="sidebar-br-label">БР</span>
+          <select
+            className="select input-sm"
+            value={minBr}
+            onChange={(e) => setMinBr(Number(e.target.value))}
+            aria-label="БР от"
+          >
+            <option value={0}>от</option>
+            {WT_BR_STEPS.map((br) => (
+              <option key={br} value={br}>
+                {br.toFixed(1)}
               </option>
             ))}
           </select>
-          <select
-            className="select"
-            value={filterBattleType}
-            onChange={(e) => onFilterBattleTypeChange(e.target.value)}
-            aria-label="Фильтр по режиму"
-          >
-            <option value="">Все режимы</option>
-            <option value="realistic">РБ (Realistic)</option>
-            <option value="arcade">АБ (Arcade)</option>
-            <option value="simulator">СБ (Simulator)</option>
-          </select>
-        </div>
-
-        <div className="sidebar-sort-row">
-          <span className="sidebar-sort-label">Сортировка:</span>
+          <span className="sidebar-br-sep">—</span>
           <select
             className="select input-sm"
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as BattleSortKey)}
-            aria-label="Сортировка библиотеки боёв"
+            value={maxBr}
+            onChange={(e) => setMaxBr(Number(e.target.value))}
+            aria-label="БР до"
           >
-            <option value="date_desc">Дата боя: новые</option>
-            <option value="date_asc">Дата боя: старые</option>
-            <option value="duration_desc">Время боя: дольше</option>
-            <option value="duration_asc">Время боя: короче</option>
-            <option value="br_desc">БР: выше сначала</option>
-            <option value="br_asc">БР: ниже сначала</option>
-            <option value="server_first">Сначала серверные</option>
-            <option value="local_first">Сначала локальные</option>
+            <option value={0}>до</option>
+            {WT_BR_STEPS.map((br) => (
+              <option key={br} value={br}>
+                {br.toFixed(1)}
+              </option>
+            ))}
           </select>
         </div>
 
-        <div className="segmented-3" role="group" aria-label="Фильтр по источнику реплея">
+        <div className="sidebar-sort-bar" role="group" aria-label="Сортировка боёв">
           <button
             type="button"
-            className={`seg-btn ${sourceFilter === 'all' ? 'active' : ''}`}
-            onClick={() => setSourceFilter('all')}
-            title={`Все бои (${battles.length})`}
+            className={`sort-pill-btn ${sortKey === 'date' ? 'active' : ''}`}
+            onClick={() => handleSortClick('date')}
           >
-            Все
+            <span>По дате</span>
+            {sortKey === 'date' && (
+              <span className="sort-arrow">{sortDir === 'desc' ? '▾' : '▴'}</span>
+            )}
           </button>
           <button
             type="button"
-            className={`seg-btn ${sourceFilter === 'server' ? 'active' : ''}`}
-            onClick={() => setSourceFilter('server')}
-            title={`Только серверные реплеи (${serverCount})`}
+            className={`sort-pill-btn ${sortKey === 'count' ? 'active' : ''}`}
+            onClick={() => handleSortClick('count')}
+            title="По количеству боёв на одинаковой карте с тем же режимом и точками"
           >
-            Серверные
+            <span>По боям</span>
+            {sortKey === 'count' && (
+              <span className="sort-arrow">{sortDir === 'desc' ? '▾' : '▴'}</span>
+            )}
           </button>
           <button
             type="button"
-            className={`seg-btn ${sourceFilter === 'local' ? 'active' : ''}`}
-            onClick={() => setSourceFilter('local')}
-            title={`Только локальные реплеи (${localCount})`}
+            className={`sort-pill-btn ${sortKey === 'duration' ? 'active' : ''}`}
+            onClick={() => handleSortClick('duration')}
+            title="По длительности боя"
           >
-            Локальные
+            <span>По времени</span>
+            {sortKey === 'duration' && (
+              <span className="sort-arrow">{sortDir === 'desc' ? '▾' : '▴'}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`sort-pill-btn ${sortKey === 'alpha' ? 'active' : ''}`}
+            onClick={() => handleSortClick('alpha')}
+            title="По алфавиту (название карты)"
+          >
+            <span>А–Я</span>
+            {sortKey === 'alpha' && (
+              <span className="sort-arrow">{sortDir === 'desc' ? '▾' : '▴'}</span>
+            )}
           </button>
         </div>
-
-        <div className="sidebar-adv-toggle-row">
-          <button
-            type="button"
-            className={`btn-adv-toggle ${isAdvOpen ? 'open' : ''}`}
-            onClick={() => setAdvFiltersOpen((prev) => !prev)}
-            aria-expanded={isAdvOpen}
-          >
-            <span>
-              Фильтры{activeAdvFilterCount > 0 ? ` (${activeAdvFilterCount})` : ''}
-            </span>
-            <span className="adv-caret">{isAdvOpen ? '▴' : '▾'}</span>
-          </button>
-          {activeAdvFilterCount > 0 && (
-            <button
-              type="button"
-              className="btn-link btn-link-muted"
-              onClick={resetAdvFilters}
-            >
-              Сбросить
-            </button>
-          )}
-        </div>
-
-        {isAdvOpen && (
-          <div className="sidebar-adv-filters">
-            <div className="adv-br-row">
-              <div className="adv-field">
-                <label className="adv-label" htmlFor="filter-br-min">
-                  БР от
-                </label>
-                <select
-                  id="filter-br-min"
-                  className="select input-sm"
-                  value={minBr}
-                  onChange={(e) => setMinBr(Number(e.target.value))}
-                >
-                  <option value={0}>Любой</option>
-                  {WT_BR_STEPS.map((br) => (
-                    <option key={br} value={br}>
-                      {br.toFixed(1)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="adv-field">
-                <label className="adv-label" htmlFor="filter-br-max">
-                  БР до
-                </label>
-                <select
-                  id="filter-br-max"
-                  className="select input-sm"
-                  value={maxBr}
-                  onChange={(e) => setMaxBr(Number(e.target.value))}
-                >
-                  <option value={0}>Любой</option>
-                  {WT_BR_STEPS.map((br) => (
-                    <option key={br} value={br}>
-                      {br.toFixed(1)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="adv-field">
-              <label className="adv-label" htmlFor="filter-mission-mode">
-                Миссия / точки
-              </label>
-              <select
-                id="filter-mission-mode"
-                className="select input-sm"
-                value={missionFilter}
-                onChange={(e) => setMissionFilter(e.target.value)}
-              >
-                <option value="">Все миссии</option>
-                <option value="dom">Превосходство (3 точки)</option>
-                <option value="conq">Захват (1 точка)</option>
-                <option value="bttl">Сражение (2 точки)</option>
-                <option value="bto">Прорыв</option>
-                {filterLevelId && mapVariants.length > 1 && (
-                  <optgroup label="Варианты на карте">
-                    {mapVariants.map((mv) => (
-                      <option key={mv.variant} value={`variant:${mv.variant}`}>
-                        {mv.label} · {mv.variant} ({mv.count})
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </select>
-            </div>
-
-            <div className="adv-field">
-              <span className="adv-label">Исход боя</span>
-              <div className="segmented-3" role="group" aria-label="Фильтр по исходу боя">
-                <button
-                  type="button"
-                  className={`seg-btn ${resultFilter === 'all' ? 'active' : ''}`}
-                  onClick={() => setResultFilter('all')}
-                >
-                  Все
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${resultFilter === 'win' ? 'active' : ''}`}
-                  onClick={() => setResultFilter('win')}
-                >
-                  Победы
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${resultFilter === 'loss' ? 'active' : ''}`}
-                  onClick={() => setResultFilter('loss')}
-                >
-                  Пораж.
-                </button>
-              </div>
-            </div>
-
-            <div className="adv-chips-row">
-              <button
-                type="button"
-                className={`chip-btn ${onlyWithAir ? 'active' : ''}`}
-                onClick={() => setOnlyWithAir((v) => !v)}
-              >
-                Авиация
-              </button>
-              <button
-                type="button"
-                className={`chip-btn ${onlyWithProj ? 'active' : ''}`}
-                onClick={() => setOnlyWithProj((v) => !v)}
-              >
-                Снаряды 3D
-              </button>
-            </div>
-          </div>
-        )}
-
-        <label className="sidebar-toggle-row">
-          <input
-            type="checkbox"
-            checked={hideDemo}
-            onChange={(e) => setHideDemo(e.target.checked)}
-          />
-          <span>Скрыть DEMO</span>
-          {demoCount > 0 && <span className="count-muted">({demoCount})</span>}
-        </label>
 
         {(outdatedLocalCount ?? 0) > 0 && onUpgradeLocalReplays && (
           <div className="sidebar-upgrade-bar">
@@ -592,12 +549,16 @@ export function BattleSidebar({
           </div>
         )}
 
-        {mode === 'overlay' && (
+        {mode === 'overlay' && overlaySelectedIds.length > 0 && (
           <div className="overlay-bulk-bar">
             <div className="overlay-bulk-info">
               <span>Выбрано: {overlaySelectedIds.length}</span>
               <div className="overlay-bulk-tags">
-                {overlayLevelId && <span className="mono-tag">{overlayLevelId}</span>}
+                {overlayLevelId && (
+                  <span className="mono-tag" title={overlayLevelId}>
+                    {formatMapNameShort(overlayLevelId, overlayMapNameRu)}
+                  </span>
+                )}
                 {overlayMissionVariant && (
                   <span className="mono-tag overlay-variant-tag" title="Активный вариант миссии">
                     {overlayMissionVariant}
@@ -606,24 +567,13 @@ export function BattleSidebar({
               </div>
             </div>
             <div className="overlay-bulk-btns">
-              {activeMapForBulk && (
-                <button
-                  type="button"
-                  className="btn-link"
-                  onClick={() => onSelectAllOnMap(activeMapForBulk)}
-                >
-                  Выбрать все на этой карте
-                </button>
-              )}
-              {overlaySelectedIds.length > 0 && (
-                <button
-                  type="button"
-                  className="btn-link btn-link-muted"
-                  onClick={onClearOverlaySelection}
-                >
-                  Сбросить
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn-link btn-link-muted"
+                onClick={onClearOverlaySelection}
+              >
+                Сбросить
+              </button>
             </div>
           </div>
         )}
@@ -633,151 +583,240 @@ export function BattleSidebar({
         {loading && battles.length === 0 && (
           <div className="sidebar-empty">Загрузка библиотеки…</div>
         )}
-        {!loading && filteredBattles.length === 0 && (
+        {!loading && mapGroups.length === 0 && (
           <div className="sidebar-empty">
             Бои не найдены. Нажмите «Импорт реплея», чтобы добавить серверные или локальные
             реплеи.
           </div>
         )}
 
-        {filteredBattles.map((b) => {
-          const isSelectedSingle = mode === 'single' && selectedSessionId === b.session_id;
-          const isCheckedOverlay = mode === 'overlay' && selectedSet.has(b.session_id);
-          const isDifferentMap =
+        {mapGroups.map((g) => {
+          const isOpen = Boolean(expandedGroups[g.key]);
+          const hasSelectedInGroup =
+            mode === 'overlay' && g.battles.some((b) => selectedSet.has(b.session_id));
+          const allSelected =
             mode === 'overlay' &&
-            overlayLevelId !== '' &&
-            overlaySelectedIds.length > 0 &&
-            b.level_id !== overlayLevelId;
-          const isDifferentVariant =
-            mode === 'overlay' &&
-            overlayLevelId !== '' &&
-            overlaySelectedIds.length > 0 &&
-            b.level_id === overlayLevelId &&
-            Boolean(overlayMissionVariant) &&
-            Boolean(b.mission_variant) &&
-            b.mission_variant !== overlayMissionVariant;
-          const isDimmed = isDifferentMap || isDifferentVariant;
-          const cardTitle = isDifferentVariant
-            ? 'Другой вариант миссии — клик переключит выборку на этот вариант'
-            : undefined;
-          const missing = b.telemetry_quality?.missing_chunks;
-          const isDemo = b.source === 'demo';
-          const isLocal = !b.is_server_replay && !isDemo;
-          const missionModeRu = b.mission_label || formatMissionMode(b.mission_mode, b.mission_file);
-          const serverSid = extractServerSessionId(b.session_id);
-          const isDownloadingThis = downloadingServerId === b.session_id;
+            g.battles.length > 0 &&
+            g.battles.every((b) => selectedSet.has(b.session_id));
 
           return (
             <div
-              key={b.session_id}
-              title={cardTitle}
-              className={`battle-card ${isSelectedSingle || isCheckedOverlay ? 'selected' : ''} ${
-                isDimmed ? 'dimmed' : ''
+              key={g.key}
+              className={`map-group ${isOpen ? 'open' : ''} ${
+                hasSelectedInGroup ? 'has-selected' : ''
               }`}
-              onClick={() => {
-                if (mode === 'single') {
-                  onSelectBattle(b.session_id);
-                } else {
-                  onToggleOverlayBattle(b);
-                }
-              }}
             >
-              <div className="battle-card-top">
-                <div className="battle-card-title-wrap">
-                  {mode === 'overlay' && (
-                    <input
-                      type="checkbox"
-                      className="card-checkbox"
-                      checked={isCheckedOverlay}
-                      onChange={() => onToggleOverlayBattle(b)}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                  )}
-                  <span className="battle-map-name" title={formatMapLabel(b.level_id, b.level_name_ru)}>
-                    {formatMapNameShort(b.level_id, b.level_name_ru)}
-                  </span>
-                  <span className="mode-pill">{formatBattleType(b.battle_type)}</span>
-                  {Boolean(b.battle_rating && b.battle_rating > 0) && (
-                    <span className="br-pill">БР {b.battle_rating!.toFixed(1)}</span>
-                  )}
-                </div>
+              <div className="map-group-header">
                 <button
                   type="button"
-                  className="icon-btn icon-btn-danger"
-                  title="Удалить бой из библиотеки"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteBattle(b.session_id);
-                  }}
+                  className="map-group-trigger"
+                  onClick={() => toggleGroup(g.key)}
+                  aria-expanded={isOpen}
                 >
-                  ×
+                  <span className="map-group-chevron">{isOpen ? '▾' : '▸'}</span>
+                  <div className="map-group-title-col">
+                    <div className="map-group-title-row">
+                      <span className="map-group-title" title={formatMapLabel(g.levelId, g.nameRu)}>
+                        {g.displayTitle}
+                      </span>
+                      {g.isLarge && <span className="map-group-large-pill">Большая</span>}
+                    </div>
+                    {g.displaySub && <div className="map-group-sub">{g.displaySub}</div>}
+                  </div>
+                  <span className="map-group-count">{g.count}</span>
                 </button>
-              </div>
-
-              {missionModeRu && <div className="battle-card-mode">{missionModeRu}</div>}
-
-              <div className="battle-card-meta">
-                <span>{formatDate(b.start_time)}</span>
-                <span>{formatTime(b.duration_sec)}</span>
-                <span>{b.player_count} игр.</span>
-              </div>
-
-              <div className="battle-card-badges">
-                {isDemo ? (
-                  <span className="badge badge-demo">DEMO</span>
-                ) : b.is_server_replay ? (
-                  <span className="badge badge-server">Серверный</span>
-                ) : (
-                  <span
-                    className="badge badge-local"
-                    title="В локальных клиентских реплеях враги за пределами зоны видимости не записываются сервером"
-                  >
-                    Локальный
-                  </span>
-                )}
-                {b.telemetry_quality?.has_positions ? (
-                  <span className="badge badge-ok">Позиции</span>
-                ) : (
-                  <span className="badge badge-muted">Без позиций</span>
-                )}
-                {b.telemetry_quality?.has_look_angles && (
-                  <span className="badge badge-info">Взгляд</span>
-                )}
-                {b.telemetry_quality?.has_events && (
-                  <span className="badge badge-info">События</span>
-                )}
-                {b.telemetry_quality?.chunks_count > 0 && (
-                  <span className="badge badge-neutral">
-                    Частей: {b.telemetry_quality.chunks_count}
-                  </span>
-                )}
-                {missing && missing.length > 0 && (
-                  <span
-                    className="badge badge-warn"
-                    title={`Пропущенные части: ${missing.join(', ')}`}
-                  >
-                    Пропущено: {missing.length}
-                  </span>
-                )}
-              </div>
-
-              <div className="battle-card-foot">
-                <span className="session-mono">{shortSessionId(b.session_id)}</span>
-                {isLocal && serverSid && (
+                {mode === 'overlay' && (
                   <button
                     type="button"
-                    className="btn-card-server"
-                    disabled={Boolean(downloadingServerId)}
-                    title={`Скачать полный серверный реплей (${serverSid}) со всеми игроками`}
+                    className={`map-group-overlay-btn ${allSelected ? 'is-active' : ''}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onDownloadServerReplay(b.session_id);
+                      if (allSelected) {
+                        onClearOverlaySelection();
+                      } else {
+                        onSelectOverlayGroup(
+                          g.levelId,
+                          g.missionVariant,
+                          g.battles.map((b) => b.session_id)
+                        );
+                      }
                     }}
+                    title={
+                      allSelected
+                        ? 'Снять выбор со всех боёв группы'
+                        : 'Выбрать все бои этой совместимой раскладки для наложения'
+                    }
                   >
-                    {isDownloadingThis ? 'Загрузка…' : 'Скачать серверный'}
+                    {allSelected ? 'Снять' : 'Выбрать все'}
                   </button>
                 )}
               </div>
+
+              {isOpen && (
+                <div className="map-group-body">
+                  {g.battles.map((b) => {
+                    const isSelectedSingle =
+                      mode === 'single' && selectedSessionId === b.session_id;
+                    const isCheckedOverlay = mode === 'overlay' && selectedSet.has(b.session_id);
+                    const isHoveredOverlay =
+                      mode === 'overlay' && overlayHoveredSessionId === b.session_id;
+                    const trackColor = isCheckedOverlay
+                      ? overlayTrackColors?.[b.session_id]
+                      : undefined;
+                    const isDifferentMap =
+                      mode === 'overlay' &&
+                      overlayLevelId !== '' &&
+                      overlaySelectedIds.length > 0 &&
+                      b.level_id !== overlayLevelId;
+                    const isDifferentVariant =
+                      mode === 'overlay' &&
+                      overlayLevelId !== '' &&
+                      overlaySelectedIds.length > 0 &&
+                      b.level_id === overlayLevelId &&
+                      Boolean(overlayMissionVariant) &&
+                      Boolean(b.mission_variant) &&
+                      b.mission_variant !== overlayMissionVariant;
+                    const isDimmed = isDifferentMap || isDifferentVariant;
+                    const cardTitle = isDifferentVariant
+                      ? 'Другой вариант миссии — клик переключит выборку на этот вариант'
+                      : undefined;
+                    const missing = b.telemetry_quality?.missing_chunks;
+                    const isLocal = !b.is_server_replay && b.source !== 'demo';
+                    const serverSid = extractServerSessionId(b.session_id);
+                    const isDownloadingThis = downloadingServerId === b.session_id;
+                    const dateLabel = formatDate(b.start_time);
+
+                    return (
+                      <div
+                        key={b.session_id}
+                        title={cardTitle}
+                        className={`battle-card ${
+                          isSelectedSingle || isCheckedOverlay ? 'selected' : ''
+                        } ${isDimmed ? 'dimmed' : ''} ${
+                          isHoveredOverlay ? 'battle-card-hovered' : ''
+                        }`}
+                        onMouseEnter={
+                          mode === 'overlay'
+                            ? () => onHoverOverlaySession?.(b.session_id)
+                            : undefined
+                        }
+                        onMouseLeave={
+                          mode === 'overlay' ? () => onHoverOverlaySession?.(null) : undefined
+                        }
+                        onClick={() => {
+                          if (mode === 'single') {
+                            onSelectBattle(b.session_id);
+                          } else {
+                            onToggleOverlayBattle(b);
+                          }
+                        }}
+                      >
+                        <div className="battle-card-top">
+                          <div className="battle-card-title-wrap">
+                            {mode === 'overlay' && (
+                              <input
+                                type="checkbox"
+                                className="card-checkbox"
+                                checked={isCheckedOverlay}
+                                onChange={() => onToggleOverlayBattle(b)}
+                                onClick={(e) => e.stopPropagation()}
+                              />
+                            )}
+                            {trackColor && (
+                              <span
+                                className="color-swatch"
+                                style={{ backgroundColor: trackColor }}
+                              />
+                            )}
+                            <span className="battle-map-name" title={dateLabel}>
+                              {dateLabel}
+                            </span>
+                            <span className="mode-pill">{formatBattleType(b.battle_type)}</span>
+                            {Boolean(b.battle_rating && b.battle_rating > 0) && (
+                              <span className="br-pill">БР {b.battle_rating!.toFixed(1)}</span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            className="icon-btn icon-btn-danger"
+                            title="Удалить бой из библиотеки"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDeleteBattle(b.session_id);
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+
+                        <div className="battle-card-meta">
+                          <span>{formatTime(b.duration_sec)}</span>
+                          <div className="battle-card-badges">
+                            {b.is_server_replay ? (
+                              <span className="badge badge-server">Серверный</span>
+                            ) : (
+                              <span
+                                className="badge badge-local"
+                                title="В локальных клиентских реплеях враги за пределами зоны видимости не записываются сервером"
+                              >
+                                Локальный
+                              </span>
+                            )}
+                            {b.result === 'win' && (
+                              <span className="badge badge-win">Победа</span>
+                            )}
+                            {b.result === 'loss' && (
+                              <span className="badge badge-loss">Пораж.</span>
+                            )}
+                            {missing && missing.length > 0 && (
+                              <span
+                                className="badge badge-warn"
+                                title={`Пропущенные части: ${missing.join(', ')}`}
+                              >
+                                Пропущено: {missing.length}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {((isLocal && serverSid) || (mode === 'overlay' && onOpenBattle)) && (
+                          <div className="battle-card-foot">
+                            {isLocal && serverSid ? (
+                              <button
+                                type="button"
+                                className="btn-card-server"
+                                disabled={Boolean(downloadingServerId)}
+                                title={`Скачать полный серверный реплей (${serverSid}) со всеми игроками`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDownloadServerReplay(b.session_id);
+                                }}
+                              >
+                                {isDownloadingThis ? 'Загрузка…' : '↓ Скачать серверный'}
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+                            {mode === 'overlay' && onOpenBattle && (
+                              <button
+                                type="button"
+                                className="battle-card-open-btn"
+                                title="Открыть разбор этого боя"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenBattle(b.session_id);
+                                }}
+                              >
+                                Разбор →
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           );
         })}

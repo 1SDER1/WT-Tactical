@@ -299,3 +299,281 @@ func TestMatchKillProjectileAndAirGunBoundary(t *testing.T) {
 		t.Fatalf("expected missile p_1 to match unspotted kill, got %+v", m2)
 	}
 }
+
+type testShellEntry struct {
+	flagByte byte
+	eidIdx   uint32
+	isFloat  bool
+	x, y, z  float64
+	tick1    byte
+	tick2    byte
+	varBits  uint16
+}
+
+func encodeShellsFloatPos(buf []byte, posBit int, x, y, z float64) {
+	writeDanet32(buf, posBit, math.Float32bits(float32(x)))
+	writeDanet32(buf, posBit+32, math.Float32bits(float32(y)))
+	writeDanet32(buf, posBit+64, math.Float32bits(float32(z)))
+}
+
+func writeCompressedSmall(buf []byte, bitOff *int, val byte) {
+	// danet ReadCompressed encodes values < 128 in 1 byte.
+	writeBitsMSB(buf, *bitOff, uint32(val), 8)
+	*bitOff += 8
+}
+
+func writeCompressed2B(buf []byte, bitOff *int, val uint16) {
+	// danet ReadCompressed encodes 7-bit LEB128-style varints: LSB-first 7-bit chunks with bit 7 continuation flag.
+	b0 := byte(val&0x7f) | 0x80
+	b1 := byte((val >> 7) & 0x7f)
+	writeBitsMSB(buf, *bitOff, uint32(b0), 8)
+	*bitOff += 8
+	writeBitsMSB(buf, *bitOff, uint32(b1), 8)
+	*bitOff += 8
+}
+
+func makeExactShellsPacket(timeMs uint32, mid uint16, sections [][]testShellEntry) *packet.Packet {
+	// Build payload bits into a generous temporary buffer first, then prefix nbits.
+	payload := make([]byte, 2048)
+	bitOff := 0
+	for _, entries := range sections {
+		writeBitsMSB(payload, bitOff, uint32(len(entries)), 8)
+		bitOff += 8
+		for _, e := range entries {
+			writeBitsMSB(payload, bitOff, uint32(e.flagByte), 8)
+			bitOff += 8
+			encodeEIDBits(payload, bitOff, e.eidIdx)
+			if e.isFloat {
+				pos := bitOff + 26
+				payload[pos>>3] |= 1 << uint(7-(pos&7))
+				encodeShellsFloatPos(payload, bitOff+27, e.x, e.y, e.z)
+				bitOff += 27 + 96
+			} else {
+				encodeShellsPos(payload, bitOff+27, e.x, e.y, e.z)
+				bitOff += 27 + 64
+			}
+			writeCompressedSmall(payload, &bitOff, e.tick1)
+			bitOff += 201
+			writeCompressedSmall(payload, &bitOff, e.tick2)
+			bitOff += 57
+			var lenBytes [2]byte
+			binary.LittleEndian.PutUint16(lenBytes[:], e.varBits)
+			writeBitsMSB(payload, bitOff, uint32(lenBytes[0]), 8)
+			writeBitsMSB(payload, bitOff+8, uint32(lenBytes[1]), 8)
+			bitOff += 16
+			bitOff += int(e.varBits)
+		}
+	}
+
+	nbits := uint16(bitOff)
+	body := make([]byte, 2+(bitOff+7)/8+2)
+	hdrBit := 0
+	if nbits < 128 {
+		writeCompressedSmall(body, &hdrBit, byte(nbits))
+	} else {
+		writeCompressed2B(body, &hdrBit, nbits)
+	}
+	for i := 0; i < bitOff; i++ {
+		bit := (payload[i>>3] >> uint(7-(i&7))) & 1
+		if bit == 1 {
+			dst := hdrBit + i
+			body[dst>>3] |= 1 << uint(7-(dst&7))
+		}
+	}
+	body = body[:(hdrBit+bitOff+7)/8]
+
+	pl := make([]byte, 4+len(body))
+	pl[0] = 0x02
+	pl[1] = 0x58
+	binary.LittleEndian.PutUint16(pl[2:4], mid)
+	copy(pl[4:], body)
+	return &packet.Packet{
+		PacketType:    4,
+		CurrentTime:   timeMs,
+		PacketPayload: pl,
+	}
+}
+
+func TestDecodeShellsDataExactMultiSectionAndFloat32(t *testing.T) {
+	pk := makeExactShellsPacket(10500, 0xF11A, [][]testShellEntry{
+		{
+			{flagByte: 0x01, eidIdx: 0x027f, isFloat: false, x: 1200.5, y: 450.25, z: -3400.75, tick1: 5, tick2: 2, varBits: 13},
+			{flagByte: 0x03, eidIdx: 0x0311, isFloat: true, x: 25600.0, y: 6670.0, z: -29700.0, tick1: 9, tick2: 4, varBits: 7},
+		},
+		{
+			{flagByte: 0x02, eidIdx: 0x05f1, isFloat: false, x: -500.0, y: 1200.0, z: 800.0, tick1: 3, tick2: 1, varBits: 0},
+		},
+	})
+
+	entries, ok := decodeShellsDataExact(pk.PacketPayload[4:])
+	if !ok {
+		t.Fatalf("expected decodeShellsDataExact ok=true")
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].section != 0 || entries[0].flagByte != 0x01 || entries[0].eidIdx != 0x027f || entries[0].isFloat {
+		t.Fatalf("unexpected entry[0]: %+v", entries[0])
+	}
+	if math.Abs(entries[0].x-1200.5) > 0.05 || math.Abs(entries[0].y-450.25) > 0.05 || math.Abs(entries[0].z+3400.75) > 0.05 {
+		t.Fatalf("unexpected entry[0] coords: %+v", entries[0])
+	}
+	if entries[1].section != 0 || entries[1].flagByte != 0x03 || entries[1].eidIdx != 0x0311 || !entries[1].isFloat {
+		t.Fatalf("unexpected entry[1]: %+v", entries[1])
+	}
+	if entries[1].x != 25600.0 || entries[1].y != 6670.0 || entries[1].z != -29700.0 {
+		t.Fatalf("unexpected entry[1] float32 coords: %+v", entries[1])
+	}
+	if entries[2].section != 1 || entries[2].flagByte != 0x02 || entries[2].eidIdx != 0x05f1 || entries[2].isFloat {
+		t.Fatalf("unexpected entry[2]: %+v", entries[2])
+	}
+
+	// Corrupt trailing length by truncating 1 byte -> must return ok=false.
+	truncated := pk.PacketPayload[4 : len(pk.PacketPayload)-1]
+	if _, ok := decodeShellsDataExact(truncated); ok {
+		t.Fatalf("expected truncated packet to fail exact decode")
+	}
+}
+
+func TestProjectileParserBVRFloat32AndBoundaryCrossing(t *testing.T) {
+	pp := NewProjectileParser()
+
+	// BVR missile launched far outside +-15000m (posFlag=1) and flying for 110s (< 120s max lifetime).
+	pp.HandleECSPackets(10000, []packetecs2.ParsedPacketECS{
+		makeRocketEntity(0x00400301, 0x10, "rocket", 25600, 6670, -29700, 10.0, 0, 0, 56),
+	})
+	// Missile crossing the +-15000m encoding boundary from packed (posFlag=0) to raw float32 (posFlag=1).
+	pp.HandleECSPackets(20000, []packetecs2.ParsedPacketECS{
+		makeRocketEntity(0x00400402, 0x20, "rocket", -14947, 5200, 1000, 20.0, 0, 0, 56),
+	})
+
+	// BVR samples at high speed outside +-15km, including long flight time within 120s lifetime.
+	bvrSteps := []struct {
+		tMs     uint32
+		x, y, z float64
+	}{
+		{10250, 25750, 6690, -29500},
+		{10500, 25900, 6710, -29300},
+		{11000, 26300, 6750, -28700},
+		{11250, 26550, 6770, -28400},
+	}
+	for _, s := range bvrSteps {
+		pp.ParsePacket(makeExactShellsPacket(s.tMs, 0xF0DB, [][]testShellEntry{
+			{{flagByte: 0x01, eidIdx: 0x0301, isFloat: true, x: s.x, y: s.y, z: s.z, tick1: 1, tick2: 1, varBits: 5}},
+		}))
+	}
+
+	// Boundary crossing: -14981 (packed) -> -15015 (float32) -> -15049 (float32).
+	crossSteps := []struct {
+		tMs     uint32
+		isFloat bool
+		x, y, z float64
+	}{
+		{20250, false, -14981, 5200, 1000},
+		{20500, true, -15015, 5200, 1000},
+		{20750, true, -15049, 5200, 1000},
+	}
+	for _, s := range crossSteps {
+		pp.ParsePacket(makeExactShellsPacket(s.tMs, 0xF11A, [][]testShellEntry{
+			{{flagByte: 0x01, eidIdx: 0x0402, isFloat: s.isFloat, x: s.x, y: s.y, z: s.z, tick1: 2, tick2: 2, varBits: 11}},
+		}))
+	}
+
+	tracks := pp.BuildTracks(nil)
+	if len(tracks) != 2 {
+		t.Fatalf("expected 2 tracks, got %d: %+v", len(tracks), tracks)
+	}
+	bvr := tracks[0]
+	if bvr.Points[len(bvr.Points)-1].X != 26550 || bvr.Points[len(bvr.Points)-1].Z != -28400 {
+		t.Fatalf("unexpected BVR endpoint: %+v", bvr.Points[len(bvr.Points)-1])
+	}
+	cross := tracks[1]
+	if len(cross.Points) != 4 {
+		t.Fatalf("expected 4 points across +-15km boundary crossing, got %d: %+v", len(cross.Points), cross.Points)
+	}
+	if math.Abs(float64(cross.Points[1].X)+14981) > 0.1 || cross.Points[2].X != -15015 || cross.Points[3].X != -15049 {
+		t.Fatalf("unexpected boundary crossing points: %+v", cross.Points)
+	}
+
+	// Verify 120s lifetime allows samples at launchT+110s and prunes at launchT+121s.
+	ppLife := NewProjectileParser()
+	ppLife.HandleECSPackets(0, []packetecs2.ParsedPacketECS{
+		makeRocketEntity(0x00400505, 0x30, "rocket", 0, 5000, 0, 0.0, 0, 0, 56),
+	})
+	ppLife.ParsePacket(makeExactShellsPacket(1000, 0xF11A, [][]testShellEntry{
+		{{flagByte: 0x01, eidIdx: 0x0505, isFloat: false, x: 500, y: 5000, z: 0, varBits: 3}},
+	}))
+	ap := ppLife.active[0x0505]
+	if ap == nil {
+		t.Fatalf("expected active projectile at t=1s")
+	}
+	// Exact mode allows high-speed 2200 m/s (dt=1s, dist=2200m).
+	if !isPlausibleProjectileStep(ap, 2.0, 2700, 5000, 0, true) {
+		t.Fatalf("expected exact mode to accept 2200 m/s BVR step")
+	}
+	// Exact mode rejects dt>4s && dist>6000m teleport.
+	if isPlausibleProjectileStep(ap, 6.0, 7500, 5000, 0, true) {
+		t.Fatalf("expected exact mode to reject dt=5s dist=7000m jump")
+	}
+	ppLife.pruneActive(110.0)
+	if ppLife.active[0x0505] == nil {
+		t.Fatalf("expected projectile to stay active at t=110s (<120s lifetime)")
+	}
+	ppLife.pruneActive(121.0)
+	if ppLife.active[0x0505] != nil {
+		t.Fatalf("expected projectile to be pruned at t=121s (>120s lifetime)")
+	}
+}
+
+func TestProjectileParserFallbackHardening(t *testing.T) {
+	pp := NewProjectileParser()
+	pp.HandleECSPackets(10000, []packetecs2.ParsedPacketECS{
+		makeRocketEntity(0x00400601, 0x10, "rocket", 0, 500, 0, 10.0, 0, 0, 56),
+		makeRocketEntity(0x00400602, 0x10, "rocket", 1000, 500, 1000, 10.0, 0, 0, 56),
+	})
+
+	// 1. Underground coordinate (Y=-5000) in fallback packet must be rejected.
+	pp.ParsePacket(makeShellsPacket(10500, 0xF0DB, 1, 0, 40, func(body []byte, bOff int) {
+		encodeEIDBits(body, (bOff+2)*8, 0x0601)
+		encodeShellsPos(body, (bOff+2)*8+27, 50, -5000, 50)
+	}))
+	// 2. Large dt (dt=10s) in fallback packet must be rejected.
+	pp.ParsePacket(makeShellsPacket(20000, 0xF0DB, 1, 0, 40, func(body []byte, bOff int) {
+		encodeEIDBits(body, (bOff+2)*8, 0x0601)
+		encodeShellsPos(body, (bOff+2)*8+27, 500, 500, 500)
+	}))
+	// 3. Non-zero EID pad bits [18..25] in fallback scan must be rejected.
+	pp.ParsePacket(makeShellsPacket(10500, 0xF0DB, 1, 0, 120, func(body []byte, bOff int) {
+		encodeEIDBits(body, (bOff+2)*8, 0x0601)
+		writeBitsMSB(body, (bOff+2)*8+18, 0x01, 8)
+		encodeShellsPos(body, (bOff+2)*8+27, 100, 500, 0)
+	}))
+	// 4. Valid fallback step using posFlag=1 float32 for eid 0x0602, then >110 deg reversal >250m rejected.
+	pp.ParsePacket(makeShellsPacket(10200, 0xF0DB, 1, 0, 40, func(body []byte, bOff int) {
+		eidBit := (bOff + 2) * 8
+		encodeEIDBits(body, eidBit, 0x0602)
+		pos := eidBit + 26
+		body[pos>>3] |= 1 << uint(7-(pos&7))
+		encodeShellsFloatPos(body, eidBit+27, 1200, 500, 1000)
+	}))
+	pp.ParsePacket(makeShellsPacket(10400, 0xF0DB, 1, 0, 40, func(body []byte, bOff int) {
+		eidBit := (bOff + 2) * 8
+		encodeEIDBits(body, eidBit, 0x0602)
+		encodeShellsPos(body, eidBit+27, 1450, 500, 1000)
+	}))
+	// Now reverse sharply (-180 deg, dist=300m > 250m) -> must be rejected!
+	pp.ParsePacket(makeShellsPacket(10600, 0xF0DB, 1, 0, 40, func(body []byte, bOff int) {
+		eidBit := (bOff + 2) * 8
+		encodeEIDBits(body, eidBit, 0x0602)
+		encodeShellsPos(body, eidBit+27, 1150, 500, 1000)
+	}))
+
+	tracks := pp.BuildTracks(nil)
+	if len(tracks) != 1 {
+		t.Fatalf("expected only eid 0x0602 to survive fallback checks, got %d: %+v", len(tracks), tracks)
+	}
+	last := tracks[0].Points[len(tracks[0].Points)-1]
+	if math.Abs(float64(last.X)-1450) > 0.1 {
+		t.Fatalf("expected sharp reversal to be rejected leaving last.X=1450, got %+v", last)
+	}
+}
