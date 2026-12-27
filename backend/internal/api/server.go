@@ -613,7 +613,7 @@ func quickReadWRPLHeader(filePath string) (quickHeaderInfo, bool) {
 				SessionID:   hdr.SessionHEX(),
 				LevelID:     normalizeHeaderLevelID(levelStr),
 				MissionFile: missionStr,
-				MissionMode: inferHeaderMissionMode(missionStr, battleTypeRaw),
+				MissionMode: parser.InferMissionMode(missionStr, battleTypeRaw),
 				BattleType:  normalizeHeaderBattleType(hdr.Difficulty, battleTypeRaw),
 				IsServer:    hdr.IsServer(),
 				StartTime:   int64(hdr.StartTime),
@@ -627,7 +627,7 @@ func quickReadWRPLHeader(filePath string) (quickHeaderInfo, bool) {
 			SessionID:   hdr.SessionHex(),
 			LevelID:     hdr.LevelID(),
 			MissionFile: hdr.LevelSettings,
-			MissionMode: inferHeaderMissionMode(hdr.LevelSettings, hdr.BattleType),
+			MissionMode: parser.InferMissionMode(hdr.LevelSettings, hdr.BattleType),
 			BattleType:  hdr.DifficultyName(),
 			IsServer:    hdr.IsServerFlag,
 			StartTime:   int64(hdr.StartTime),
@@ -656,22 +656,6 @@ func normalizeHeaderLevelID(level string) string {
 		return "unknown"
 	}
 	return strings.ToLower(base)
-}
-
-func inferHeaderMissionMode(missionFile, battleType string) string {
-	s := strings.ToLower(missionFile + " " + battleType)
-	switch {
-	case strings.Contains(s, "_dom") || strings.Contains(s, "domination"):
-		return "dom"
-	case strings.Contains(s, "_conq") || strings.Contains(s, "conquest"):
-		return "conq"
-	case strings.Contains(s, "_bttl") || strings.Contains(s, "battle"):
-		return "bttl"
-	case strings.Contains(s, "_bto") || strings.Contains(s, "break"):
-		return "bto"
-	default:
-		return "other"
-	}
 }
 
 func normalizeHeaderBattleType(diff byte, raw string) string {
@@ -1308,12 +1292,16 @@ func (s *Server) handleOverlay(w http.ResponseWriter, r *http.Request) {
 					capPoints = parser.CountCaptureZones(mm.Zones)
 				}
 				if label == "" {
-					label = parser.FormatMissionVariantLabel(variant, mode, capPoints, mm.UseAltMapCoord)
+					submapLabel := mm.SubmapLabel
+					if submapLabel == "" {
+						submapLabel = parser.InferSubmapLabel(rec.MissionFile, levelID)
+					}
+					label = parser.FormatMissionVariantLabelFull(variant, mode, submapLabel, capPoints, mm.IsLargeLayout)
 				}
 			}
 		}
 		if label == "" {
-			label = parser.FormatMissionVariantLabel(variant, mode, capPoints, false)
+			label = parser.FormatMissionVariantLabelFull(variant, mode, parser.InferSubmapLabel(rec.MissionFile, levelID), capPoints, false)
 		}
 
 		vi, ok := variantAgg[variant]
@@ -1923,7 +1911,7 @@ func effectiveMissionMode(rec *model.BattleRecord) string {
 	if m := strings.ToLower(strings.TrimSpace(rec.MissionMode)); m != "" {
 		return m
 	}
-	return inferHeaderMissionMode(rec.MissionFile, rec.BattleType)
+	return parser.InferMissionMode(rec.MissionFile, rec.BattleType)
 }
 
 func effectiveMissionVariant(rec *model.BattleRecord, mode string) string {
@@ -2218,7 +2206,7 @@ func sortMissionModes(modeSet map[string]bool) []string {
 	if len(modeSet) == 0 {
 		return nil
 	}
-	order := []string{"dom", "conq", "bttl", "bto", "other"}
+	order := []string{"dom", "conq", "bttl", "bto", "ec", "air_dom", "air_gs", "ndom", "nconq", "nbttl", "nenc", "other"}
 	out := make([]string, 0, len(modeSet))
 	seen := make(map[string]bool, len(modeSet))
 	for _, m := range order {

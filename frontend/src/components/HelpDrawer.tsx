@@ -208,8 +208,7 @@ const HELP_SLIDES: HelpSlideMeta[] = [
           </div>
           <p className="help-text">
             В 3D-панели доступны пресеты вида (<strong>«Сверху»</strong>, <strong>«3D»</strong>,{' '}
-            <strong>«Горизонт»</strong>) и регулятор <strong>Масштаб высоты (1x / 2x / 3x)</strong> для
-            наглядного разделения эшелонов авиации и ракет.
+            <strong>«Горизонт»</strong>).
           </p>
         </div>
 

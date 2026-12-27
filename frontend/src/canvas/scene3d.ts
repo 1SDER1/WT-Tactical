@@ -6183,8 +6183,7 @@ export class TacticalScene3D {
     }
 
     const pitchDeg = Math.round((this.camState.pitch * 180) / Math.PI);
-    const altText = `${Number.isInteger(this.camState.altScale) ? this.camState.altScale : this.camState.altScale.toFixed(1)}x`;
-    const chipText = `${coordText}  |  Наклон: ${pitchDeg}°  |  Высота: ${altText}`;
+    const chipText = `${coordText}  |  Наклон: ${pitchDeg}°`;
 
     ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     const chipW = Math.max(250, ctx.measureText(chipText).width + 20);

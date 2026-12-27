@@ -5,6 +5,7 @@ import {
   formatBattleType,
   formatDate,
   formatMapLabel,
+  formatMapNameShort,
   formatMissionMode,
   formatTime,
   inferMissionMode,
@@ -103,12 +104,21 @@ export function BattleSidebar({
   const [onlyWithProj, setOnlyWithProj] = useState(false);
 
   const uniqueLevels = useMemo(() => {
-    const counts = new Map<string, number>();
+    const map = new Map<string, { count: number; nameRu?: string }>();
     for (const b of battles) {
       if (hideDemo && b.source === 'demo') continue;
-      if (b.level_id) counts.set(b.level_id, (counts.get(b.level_id) ?? 0) + 1);
+      if (!b.level_id) continue;
+      const existing = map.get(b.level_id);
+      if (existing) {
+        existing.count += 1;
+        if (!existing.nameRu && b.level_name_ru) existing.nameRu = b.level_name_ru;
+      } else {
+        map.set(b.level_id, { count: 1, nameRu: b.level_name_ru });
+      }
     }
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    return Array.from(map.entries()).sort(
+      (a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0])
+    );
   }, [battles, hideDemo]);
 
   const mapVariants = useMemo(() => {
@@ -198,7 +208,9 @@ export function BattleSidebar({
         const hitName = (b.player_names || []).some((n) => n.toLowerCase().includes(q));
         const hitVehicle = (b.player_vehicles || []).some((v) => v.toLowerCase().includes(q));
         const hitId = b.session_id.toLowerCase().includes(q);
-        const hitMap = b.level_id.toLowerCase().includes(q);
+        const hitMap =
+          b.level_id.toLowerCase().includes(q) ||
+          formatMapNameShort(b.level_id, b.level_name_ru).toLowerCase().includes(q);
         if (!hitName && !hitVehicle && !hitId && !hitMap) return false;
       }
       return true;
@@ -351,9 +363,9 @@ export function BattleSidebar({
             aria-label="Фильтр по карте"
           >
             <option value="">Все карты</option>
-            {uniqueLevels.map(([lvl, cnt]) => (
+            {uniqueLevels.map(([lvl, info]) => (
               <option key={lvl} value={lvl}>
-                {formatMapLabel(lvl)} ({cnt})
+                {formatMapLabel(lvl, info.nameRu)} ({info.count})
               </option>
             ))}
           </select>
@@ -681,8 +693,8 @@ export function BattleSidebar({
                       onClick={(e) => e.stopPropagation()}
                     />
                   )}
-                  <span className="battle-map-name" title={formatMapLabel(b.level_id)}>
-                    {b.level_id}
+                  <span className="battle-map-name" title={formatMapLabel(b.level_id, b.level_name_ru)}>
+                    {formatMapNameShort(b.level_id, b.level_name_ru)}
                   </span>
                   <span className="mode-pill">{formatBattleType(b.battle_type)}</span>
                   {Boolean(b.battle_rating && b.battle_rating > 0) && (

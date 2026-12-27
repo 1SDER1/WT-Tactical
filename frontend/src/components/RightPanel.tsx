@@ -153,6 +153,8 @@ function TrailSecondsControl({ inputId, trailSeconds, onCommit }: TrailSecondsCo
   );
 }
 
+type SinglePanelTab = 'layers' | 'players' | 'events';
+
 export function RightPanel({
   mode,
   battle,
@@ -170,6 +172,10 @@ export function RightPanel({
   onShowAllOverlayTracks,
   onOpenBattle,
 }: RightPanelProps) {
+  const [singleTab, setSingleTab] = useState<SinglePanelTab>('layers');
+  const [alliesOpen, setAlliesOpen] = useState(false);
+  const [enemiesOpen, setEnemiesOpen] = useState(false);
+
   const {
     targetTeam,
     targetPlayer,
@@ -376,16 +382,7 @@ export function RightPanel({
                       Все
                     </button>
                     {(overlay?.available_mission_modes ?? []).map((m) => {
-                      const modeLabel =
-                        m === 'dom'
-                          ? 'Превосходство'
-                          : m === 'conq'
-                            ? 'Захват'
-                            : m === 'bttl'
-                              ? 'Сражение'
-                              : m === 'bto'
-                                ? 'Прорыв'
-                                : m.toUpperCase();
+                      const modeLabel = formatMissionMode(m) || m.toUpperCase();
                       return (
                         <button
                           key={m}
@@ -886,6 +883,8 @@ export function RightPanel({
 
   // Single Battle Mode
   const isolationActive = singleFilters.onlyTarget || (singleFilters.onlySquad && squadCount >= 2);
+  const alliesVisibleCount = allies.filter((p) => !singleFilters.hiddenPlayerUids[p.uid]).length;
+  const enemiesVisibleCount = enemies.filter((p) => !singleFilters.hiddenPlayerUids[p.uid]).length;
 
   return (
     <aside className="sidebar sidebar-right">
@@ -896,14 +895,14 @@ export function RightPanel({
       {!battle ? (
         <div className="sidebar-empty">Выберите бой слева, чтобы настроить слои и игроков.</div>
       ) : (
-        <div className="panel-scroll">
-          <section className="panel-section">
+        <>
+          <div className="right-panel-top">
             <label className="section-label" htmlFor="single-target-player">
               Целевой игрок
             </label>
             <select
               id="single-target-player"
-              className="select"
+              className="select select-compact"
               value={singleFilters.targetPlayerUid}
               onChange={(e) => onChangeSingleFilters({ targetPlayerUid: e.target.value })}
             >
@@ -913,384 +912,497 @@ export function RightPanel({
                 </option>
               ))}
             </select>
-          </section>
+          </div>
 
-          <section className="panel-section">
-            <div className="section-label">Быстрые слои</div>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.onlyTarget}
-                onChange={(e) =>
-                  onChangeSingleFilters({
-                    onlyTarget: e.target.checked,
-                    onlySquad: e.target.checked ? false : singleFilters.onlySquad,
-                  })
-                }
-              />
-              <span>Только целевой игрок</span>
-            </label>
-            <label className={`toggle-row ${squadCount < 2 ? 'disabled' : ''}`}>
-              <input
-                type="checkbox"
-                checked={singleFilters.onlySquad && squadCount >= 2}
-                disabled={squadCount < 2}
-                onChange={(e) =>
-                  onChangeSingleFilters({
-                    onlySquad: e.target.checked,
-                    onlyTarget: e.target.checked ? false : singleFilters.onlyTarget,
-                  })
-                }
-              />
-              <span className="dot dot-squad" />
-              <span>
-                Только отряд
-                {squadCount >= 2 ? (
-                  <em className="inline-note">
-                    {' '}({squadCount}{isRealSquad ? '' : ', авто'})
-                  </em>
+          <div className="right-panel-tabs" role="tablist" aria-label="Разделы панели">
+            <button
+              type="button"
+              role="tab"
+              id="right-tab-layers"
+              aria-selected={singleTab === 'layers'}
+              aria-controls="right-tabpanel-layers"
+              className={`right-panel-tab ${singleTab === 'layers' ? 'active' : ''}`}
+              onClick={() => setSingleTab('layers')}
+            >
+              Быстрые слои
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="right-tab-players"
+              aria-selected={singleTab === 'players'}
+              aria-controls="right-tabpanel-players"
+              className={`right-panel-tab ${singleTab === 'players' ? 'active' : ''}`}
+              onClick={() => setSingleTab('players')}
+            >
+              Союзники/Враги
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="right-tab-events"
+              aria-selected={singleTab === 'events'}
+              aria-controls="right-tabpanel-events"
+              className={`right-panel-tab ${singleTab === 'events' ? 'active' : ''}`}
+              onClick={() => setSingleTab('events')}
+            >
+              <span>События</span>
+              <span className="right-panel-tab-count">{sortedEvents.length}</span>
+            </button>
+          </div>
+
+          <div
+            className="panel-scroll right-panel-tab-body"
+            role="tabpanel"
+            id={`right-tabpanel-${singleTab}`}
+            aria-labelledby={`right-tab-${singleTab}`}
+          >
+            {singleTab === 'layers' && (
+              <section className="panel-section panel-section-flush">
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.onlyTarget}
+                    onChange={(e) =>
+                      onChangeSingleFilters({
+                        onlyTarget: e.target.checked,
+                        onlySquad: e.target.checked ? false : singleFilters.onlySquad,
+                      })
+                    }
+                  />
+                  <span>Только целевой игрок</span>
+                </label>
+                <label className={`toggle-row ${squadCount < 2 ? 'disabled' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.onlySquad && squadCount >= 2}
+                    disabled={squadCount < 2}
+                    onChange={(e) =>
+                      onChangeSingleFilters({
+                        onlySquad: e.target.checked,
+                        onlyTarget: e.target.checked ? false : singleFilters.onlyTarget,
+                      })
+                    }
+                  />
+                  <span className="dot dot-squad" />
+                  <span>
+                    Только отряд
+                    {squadCount >= 2 ? (
+                      <em className="inline-note">
+                        {' '}({squadCount}{isRealSquad ? '' : ', авто'})
+                      </em>
+                    ) : (
+                      <em className="inline-note"> (нет отряда)</em>
+                    )}
+                  </span>
+                </label>
+                <label className={`toggle-row ${isolationActive ? 'disabled' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showAllies}
+                    disabled={isolationActive}
+                    onChange={(e) => onChangeSingleFilters({ showAllies: e.target.checked })}
+                  />
+                  <span className="dot dot-ally" />
+                  <span>Союзники (К{targetTeam})</span>
+                </label>
+                <label className={`toggle-row ${isolationActive ? 'disabled' : ''}`}>
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showEnemies}
+                    disabled={isolationActive}
+                    onChange={(e) => onChangeSingleFilters({ showEnemies: e.target.checked })}
+                  />
+                  <span className="dot dot-enemy" />
+                  <span>Враги (К{targetTeam === 1 ? 2 : 1})</span>
+                </label>
+                <div className={`subfilter-chips-row ${isolationActive ? 'is-disabled' : ''}`}>
+                  <button
+                    type="button"
+                    className={`chip-btn ${singleFilters.showGround ? 'active' : ''}`}
+                    disabled={isolationActive}
+                    aria-pressed={singleFilters.showGround}
+                    onClick={() =>
+                      onChangeSingleFilters({ showGround: !singleFilters.showGround })
+                    }
+                  >
+                    Наземка
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip-btn ${singleFilters.showAir ? 'active' : ''}`}
+                    disabled={isolationActive}
+                    aria-pressed={singleFilters.showAir}
+                    onClick={() => onChangeSingleFilters({ showAir: !singleFilters.showAir })}
+                  >
+                    Авиация
+                  </button>
+                </div>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showLookCones}
+                    onChange={(e) => onChangeSingleFilters({ showLookCones: e.target.checked })}
+                  />
+                  <span>
+                    Конусы взгляда
+                    {!battle.telemetry_quality.has_look_angles && (
+                      <em className="inline-note"> (нет данных)</em>
+                    )}
+                  </span>
+                </label>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showEvents}
+                    onChange={(e) => onChangeSingleFilters({ showEvents: e.target.checked })}
+                  />
+                  <span>События (килы / смерти)</span>
+                </label>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showShotLines}
+                    onChange={(e) => onChangeSingleFilters({ showShotLines: e.target.checked })}
+                  />
+                  <span>Траектории выстрелов и сбросов</span>
+                </label>
+                {singleFilters.showShotLines && (
+                  <ShotSubfilterChips
+                    showProjSamAtgm={singleFilters.showProjSamAtgm}
+                    showProjBombs={singleFilters.showProjBombs}
+                    showProjMissiles={singleFilters.showProjMissiles}
+                    showGunShots={singleFilters.showGunShots}
+                    onToggle={(key, next) => onChangeSingleFilters({ [key]: next })}
+                  />
+                )}
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showWrecks}
+                    onChange={(e) => onChangeSingleFilters({ showWrecks: e.target.checked })}
+                  />
+                  <span>Трупы техники (подбитые)</span>
+                </label>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showZones}
+                    onChange={(e) => onChangeSingleFilters({ showZones: e.target.checked })}
+                  />
+                  <span>Зоны A/B/C</span>
+                </label>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showBarriers}
+                    onChange={(e) => onChangeSingleFilters({ showBarriers: e.target.checked })}
+                  />
+                  <span>Барьеры зоны боя</span>
+                </label>
+                <label className="toggle-row">
+                  <input
+                    type="checkbox"
+                    checked={singleFilters.showAirBases}
+                    onChange={(e) => onChangeSingleFilters({ showAirBases: e.target.checked })}
+                  />
+                  <span>Аэродромы и вертодромы</span>
+                </label>
+
+                <div className="trail-mode-row">
+                  <span className="trail-label">Режим следа:</span>
+                  <div className="segmented-2">
+                    {(
+                      [
+                        ['full', 'Весь'],
+                        ['tail', 'След'],
+                      ] as [TrailMode, string][]
+                    ).map(([tm, label]) => (
+                      <button
+                        key={tm}
+                        type="button"
+                        className={`seg-btn ${singleFilters.trailMode === tm ? 'active' : ''}`}
+                        onClick={() => onChangeSingleFilters({ trailMode: tm })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {singleFilters.trailMode === 'tail' && (
+                  <TrailSecondsControl
+                    inputId="single-trail-seconds"
+                    trailSeconds={singleFilters.trailSeconds}
+                    onCommit={(sec) => onChangeSingleFilters({ trailSeconds: sec })}
+                  />
+                )}
+              </section>
+            )}
+
+            {singleTab === 'players' && (
+              <div className="players-accordion">
+                {/* Collapsible Allies dropdown */}
+                <section className={`player-dropdown ${alliesOpen ? 'is-open' : ''}`}>
+                  <div
+                    className="player-dropdown-header"
+                    onClick={() => setAlliesOpen((v) => !v)}
+                  >
+                    <button
+                      type="button"
+                      className="player-dropdown-trigger"
+                      aria-expanded={alliesOpen}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setAlliesOpen((v) => !v);
+                      }}
+                    >
+                      <span className="player-dropdown-chevron" aria-hidden="true">
+                        {alliesOpen ? '▾' : '▸'}
+                      </span>
+                      <span className="section-label text-ally">Союзники</span>
+                      <span className="player-dropdown-count">
+                        {alliesVisibleCount}/{allies.length}
+                      </span>
+                    </button>
+                    <div className="mini-actions">
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSetGroupVisibility(
+                            allies.map((p) => p.uid),
+                            true
+                          );
+                        }}
+                      >
+                        Все
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-link btn-link-muted"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSetGroupVisibility(
+                            allies
+                              .filter((p) => p.uid !== singleFilters.targetPlayerUid)
+                              .map((p) => p.uid),
+                            false
+                          );
+                        }}
+                      >
+                        Скрыть
+                      </button>
+                    </div>
+                  </div>
+                  {alliesOpen && (
+                    <div className="player-dropdown-body">
+                      <div className="checklist">
+                        {allies.map((p) => {
+                          const isTarget =
+                            p.uid === (targetPlayer?.uid ?? singleFilters.targetPlayerUid);
+                          const isSquadmate = !isTarget && squadMemberUids.has(p.uid);
+                          const checked = !singleFilters.hiddenPlayerUids[p.uid];
+                          const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
+                          const iconColor = isTarget
+                            ? '#f59e0b'
+                            : isSquadmate
+                              ? '#22c55e'
+                              : '#38bdf8';
+                          return (
+                            <label
+                              key={p.uid}
+                              className={`player-row ${
+                                isTarget
+                                  ? 'player-row-target'
+                                  : isSquadmate
+                                    ? 'player-row-squad'
+                                    : ''
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => onTogglePlayerVisibility(p.uid)}
+                              />
+                              <VehicleClassIcon
+                                vehicleClass={primaryClass}
+                                color={iconColor}
+                                size={16}
+                              />
+                              <div className="player-info">
+                                <div className="player-name-line">
+                                  <span className="player-name">{p.name}</span>
+                                  {isSquadmate && <span className="squad-pill">Отряд</span>}
+                                  <span className="player-kd">
+                                    {p.kills}/{p.deaths}
+                                  </span>
+                                </div>
+                                <div className="player-veh">
+                                  {p.vehicles?.length ? formatVehicleName(p.vehicles[0]) : '—'}
+                                </div>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                {/* Collapsible Enemies dropdown */}
+                <section className={`player-dropdown ${enemiesOpen ? 'is-open' : ''}`}>
+                  <div
+                    className="player-dropdown-header"
+                    onClick={() => setEnemiesOpen((v) => !v)}
+                  >
+                    <button
+                      type="button"
+                      className="player-dropdown-trigger"
+                      aria-expanded={enemiesOpen}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEnemiesOpen((v) => !v);
+                      }}
+                    >
+                      <span className="player-dropdown-chevron" aria-hidden="true">
+                        {enemiesOpen ? '▾' : '▸'}
+                      </span>
+                      <span className="section-label text-enemy">Враги</span>
+                      <span className="player-dropdown-count">
+                        {enemiesVisibleCount}/{enemies.length}
+                      </span>
+                    </button>
+                    <div className="mini-actions">
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSetGroupVisibility(
+                            enemies.map((p) => p.uid),
+                            true
+                          );
+                        }}
+                      >
+                        Все
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-link btn-link-muted"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSetGroupVisibility(
+                            enemies.map((p) => p.uid),
+                            false
+                          );
+                        }}
+                      >
+                        Скрыть
+                      </button>
+                    </div>
+                  </div>
+                  {enemiesOpen && (
+                    <div className="player-dropdown-body">
+                      <div className="checklist">
+                        {enemies.map((p) => {
+                          const checked = !singleFilters.hiddenPlayerUids[p.uid];
+                          const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
+                          return (
+                            <label key={p.uid} className="player-row">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => onTogglePlayerVisibility(p.uid)}
+                              />
+                              <VehicleClassIcon
+                                vehicleClass={primaryClass}
+                                color="#ef4444"
+                                size={16}
+                              />
+                              <div className="player-info">
+                                <div className="player-name-line">
+                                  <span className="player-name">{p.name}</span>
+                                  <span className="player-kd">
+                                    {p.kills}/{p.deaths}
+                                  </span>
+                                </div>
+                                <div className="player-veh">
+                                  {p.vehicles?.length ? formatVehicleName(p.vehicles[0]) : '—'}
+                                </div>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {singleTab === 'events' && (
+              <section className="panel-section panel-section-flush panel-section-events">
+                {sortedEvents.length === 0 ? (
+                  <div className="muted-empty">События в этом реплее отсутствуют.</div>
                 ) : (
-                  <em className="inline-note"> (нет отряда)</em>
+                  <div className="events-feed events-feed-full">
+                    {sortedEvents.map((ev, idx) => (
+                      <button
+                        key={`${ev.t}-${ev.type}-${idx}`}
+                        type="button"
+                        className={`event-item event-${ev.type}`}
+                        onClick={() => onJumpToEvent(ev.t)}
+                        title="Нажмите, чтобы перейти к этому моменту на таймлайне"
+                      >
+                        <span className="event-time">{formatTime(ev.t)}</span>
+                        <div className="event-body">
+                          <div className="event-main">
+                            {ev.type === 'kill' && (
+                              <>
+                                <span className="ev-badge ev-kill">КИЛЛ</span>
+                                <span>
+                                  {ev.actor_name || '?'} → {ev.target_name || '?'}
+                                </span>
+                              </>
+                            )}
+                            {ev.type === 'death' && (
+                              <>
+                                <span className="ev-badge ev-death">СМЕРТЬ</span>
+                                <span>
+                                  {ev.target_name || '?'} от {ev.actor_name || '?'}
+                                </span>
+                              </>
+                            )}
+                            {ev.type === 'capture' && (
+                              <>
+                                <span className="ev-badge ev-cap">ЗАХВАТ</span>
+                                <span>
+                                  {ev.actor_name ? `${ev.actor_name} · ` : ''}
+                                  {ev.text || 'Точка захвачена'}
+                                </span>
+                              </>
+                            )}
+                            {ev.type !== 'kill' &&
+                              ev.type !== 'death' &&
+                              ev.type !== 'capture' && (
+                                <>
+                                  <span className="ev-badge ev-other">{ev.type}</span>
+                                  <span>{ev.text || ev.actor_name || 'Событие'}</span>
+                                </>
+                              )}
+                          </div>
+                          {ev.weapon && <div className="event-sub">{ev.weapon}</div>}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
                 )}
-              </span>
-            </label>
-            <label className={`toggle-row ${isolationActive ? 'disabled' : ''}`}>
-              <input
-                type="checkbox"
-                checked={singleFilters.showAllies}
-                disabled={isolationActive}
-                onChange={(e) => onChangeSingleFilters({ showAllies: e.target.checked })}
-              />
-              <span className="dot dot-ally" />
-              <span>Союзники (К{targetTeam})</span>
-            </label>
-            <label className={`toggle-row ${isolationActive ? 'disabled' : ''}`}>
-              <input
-                type="checkbox"
-                checked={singleFilters.showEnemies}
-                disabled={isolationActive}
-                onChange={(e) => onChangeSingleFilters({ showEnemies: e.target.checked })}
-              />
-              <span className="dot dot-enemy" />
-              <span>Враги (К{targetTeam === 1 ? 2 : 1})</span>
-            </label>
-            <div className={`subfilter-chips-row ${isolationActive ? 'is-disabled' : ''}`}>
-              <button
-                type="button"
-                className={`chip-btn ${singleFilters.showGround ? 'active' : ''}`}
-                disabled={isolationActive}
-                aria-pressed={singleFilters.showGround}
-                onClick={() => onChangeSingleFilters({ showGround: !singleFilters.showGround })}
-              >
-                Наземка
-              </button>
-              <button
-                type="button"
-                className={`chip-btn ${singleFilters.showAir ? 'active' : ''}`}
-                disabled={isolationActive}
-                aria-pressed={singleFilters.showAir}
-                onClick={() => onChangeSingleFilters({ showAir: !singleFilters.showAir })}
-              >
-                Авиация
-              </button>
-            </div>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showLookCones}
-                onChange={(e) => onChangeSingleFilters({ showLookCones: e.target.checked })}
-              />
-              <span>
-                Конусы взгляда
-                {!battle.telemetry_quality.has_look_angles && (
-                  <em className="inline-note"> (нет данных)</em>
-                )}
-              </span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showEvents}
-                onChange={(e) => onChangeSingleFilters({ showEvents: e.target.checked })}
-              />
-              <span>События (килы / смерти)</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showShotLines}
-                onChange={(e) => onChangeSingleFilters({ showShotLines: e.target.checked })}
-              />
-              <span>Траектории выстрелов и сбросов</span>
-            </label>
-            {singleFilters.showShotLines && (
-              <ShotSubfilterChips
-                showProjSamAtgm={singleFilters.showProjSamAtgm}
-                showProjBombs={singleFilters.showProjBombs}
-                showProjMissiles={singleFilters.showProjMissiles}
-                showGunShots={singleFilters.showGunShots}
-                onToggle={(key, next) => onChangeSingleFilters({ [key]: next })}
-              />
+              </section>
             )}
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showWrecks}
-                onChange={(e) => onChangeSingleFilters({ showWrecks: e.target.checked })}
-              />
-              <span>Трупы техники (подбитые)</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showZones}
-                onChange={(e) => onChangeSingleFilters({ showZones: e.target.checked })}
-              />
-              <span>Зоны A/B/C</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showBarriers}
-                onChange={(e) => onChangeSingleFilters({ showBarriers: e.target.checked })}
-              />
-              <span>Барьеры зоны боя</span>
-            </label>
-            <label className="toggle-row">
-              <input
-                type="checkbox"
-                checked={singleFilters.showAirBases}
-                onChange={(e) => onChangeSingleFilters({ showAirBases: e.target.checked })}
-              />
-              <span>Аэродромы и вертодромы</span>
-            </label>
-
-            <div className="trail-mode-row">
-              <span className="trail-label">Режим следа:</span>
-              <div className="segmented-2">
-                {(
-                  [
-                    ['full', 'Весь'],
-                    ['tail', 'След'],
-                  ] as [TrailMode, string][]
-                ).map(([tm, label]) => (
-                  <button
-                    key={tm}
-                    type="button"
-                    className={`seg-btn ${singleFilters.trailMode === tm ? 'active' : ''}`}
-                    onClick={() => onChangeSingleFilters({ trailMode: tm })}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {singleFilters.trailMode === 'tail' && (
-              <TrailSecondsControl
-                inputId="single-trail-seconds"
-                trailSeconds={singleFilters.trailSeconds}
-                onCommit={(sec) => onChangeSingleFilters({ trailSeconds: sec })}
-              />
-            )}
-          </section>
-
-          {/* Per-player checklist: Allies */}
-          <section className="panel-section">
-            <div className="section-header-row">
-              <span className="section-label text-ally">Союзники ({allies.length})</span>
-              <div className="mini-actions">
-                <button
-                  type="button"
-                  className="btn-link"
-                  onClick={() =>
-                    onSetGroupVisibility(
-                      allies.map((p) => p.uid),
-                      true
-                    )
-                  }
-                >
-                  Все
-                </button>
-                <button
-                  type="button"
-                  className="btn-link btn-link-muted"
-                  onClick={() =>
-                    onSetGroupVisibility(
-                      allies
-                        .filter((p) => p.uid !== singleFilters.targetPlayerUid)
-                        .map((p) => p.uid),
-                      false
-                    )
-                  }
-                >
-                  Скрыть
-                </button>
-              </div>
-            </div>
-            <div className="checklist">
-              {allies.map((p) => {
-                const isTarget = p.uid === (targetPlayer?.uid ?? singleFilters.targetPlayerUid);
-                const isSquadmate = !isTarget && squadMemberUids.has(p.uid);
-                const checked = !singleFilters.hiddenPlayerUids[p.uid];
-                const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
-                const iconColor = isTarget ? '#f59e0b' : isSquadmate ? '#22c55e' : '#38bdf8';
-                return (
-                  <label
-                    key={p.uid}
-                    className={`player-row ${
-                      isTarget ? 'player-row-target' : isSquadmate ? 'player-row-squad' : ''
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => onTogglePlayerVisibility(p.uid)}
-                    />
-                    <VehicleClassIcon
-                      vehicleClass={primaryClass}
-                      color={iconColor}
-                      size={16}
-                    />
-                    <div className="player-info">
-                      <div className="player-name-line">
-                        <span className="player-name">{p.name}</span>
-                        {isSquadmate && <span className="squad-pill">Отряд</span>}
-                        <span className="player-kd">
-                          {p.kills}/{p.deaths}
-                        </span>
-                      </div>
-                      <div className="player-veh">
-                        {p.vehicles?.length ? formatVehicleName(p.vehicles[0]) : '—'}
-                      </div>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Per-player checklist: Enemies */}
-          <section className="panel-section">
-            <div className="section-header-row">
-              <span className="section-label text-enemy">Враги ({enemies.length})</span>
-              <div className="mini-actions">
-                <button
-                  type="button"
-                  className="btn-link"
-                  onClick={() =>
-                    onSetGroupVisibility(
-                      enemies.map((p) => p.uid),
-                      true
-                    )
-                  }
-                >
-                  Все
-                </button>
-                <button
-                  type="button"
-                  className="btn-link btn-link-muted"
-                  onClick={() =>
-                    onSetGroupVisibility(
-                      enemies.map((p) => p.uid),
-                      false
-                    )
-                  }
-                >
-                  Скрыть
-                </button>
-              </div>
-            </div>
-            <div className="checklist">
-              {enemies.map((p) => {
-                const checked = !singleFilters.hiddenPlayerUids[p.uid];
-                const primaryClass = p.vehicle_class || p.vehicle_classes?.[0];
-                return (
-                  <label key={p.uid} className="player-row">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => onTogglePlayerVisibility(p.uid)}
-                    />
-                    <VehicleClassIcon vehicleClass={primaryClass} color="#ef4444" size={16} />
-                    <div className="player-info">
-                      <div className="player-name-line">
-                        <span className="player-name">{p.name}</span>
-                        <span className="player-kd">
-                          {p.kills}/{p.deaths}
-                        </span>
-                      </div>
-                      <div className="player-veh">
-                        {p.vehicles?.length ? formatVehicleName(p.vehicles[0]) : '—'}
-                      </div>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Clickable Events feed */}
-          <section className="panel-section">
-            <div className="section-header-row">
-              <span className="section-label">Лента событий</span>
-              <span className="count-muted">{sortedEvents.length}</span>
-            </div>
-            {sortedEvents.length === 0 ? (
-              <div className="muted-empty">События в этом реплее отсутствуют.</div>
-            ) : (
-              <div className="events-feed">
-                {sortedEvents.map((ev, idx) => (
-                  <button
-                    key={`${ev.t}-${ev.type}-${idx}`}
-                    type="button"
-                    className={`event-item event-${ev.type}`}
-                    onClick={() => onJumpToEvent(ev.t)}
-                    title="Нажмите, чтобы перейти к этому моменту на таймлайне"
-                  >
-                    <span className="event-time">{formatTime(ev.t)}</span>
-                    <div className="event-body">
-                      <div className="event-main">
-                        {ev.type === 'kill' && (
-                          <>
-                            <span className="ev-badge ev-kill">КИЛЛ</span>
-                            <span>
-                              {ev.actor_name || '?'} → {ev.target_name || '?'}
-                            </span>
-                          </>
-                        )}
-                        {ev.type === 'death' && (
-                          <>
-                            <span className="ev-badge ev-death">СМЕРТЬ</span>
-                            <span>
-                              {ev.target_name || '?'} от {ev.actor_name || '?'}
-                            </span>
-                          </>
-                        )}
-                        {ev.type === 'capture' && (
-                          <>
-                            <span className="ev-badge ev-cap">ЗАХВАТ</span>
-                            <span>
-                              {ev.actor_name ? `${ev.actor_name} · ` : ''}
-                              {ev.text || 'Точка захвачена'}
-                            </span>
-                          </>
-                        )}
-                        {ev.type !== 'kill' && ev.type !== 'death' && ev.type !== 'capture' && (
-                          <>
-                            <span className="ev-badge ev-other">{ev.type}</span>
-                            <span>{ev.text || ev.actor_name || 'Событие'}</span>
-                          </>
-                        )}
-                      </div>
-                      {ev.weapon && <div className="event-sub">{ev.weapon}</div>}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
+          </div>
+        </>
       )}
     </aside>
   );

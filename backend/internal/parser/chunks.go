@@ -165,9 +165,9 @@ func ParseMultiPart(inputs []NamedChunk, source string) (*model.BattleRecord, er
 	}
 
 	levelID := first.Header.LevelID()
-	missionMode := inferMissionMode(first.Header.LevelSettings, first.Header.BattleType)
+	missionMode := InferMissionMode(first.Header.LevelSettings, first.Header.BattleType)
 	missionVariant := NormalizeMissionVariantWithMode(first.Header.LevelSettings, levelID, missionMode)
-	missionLabel := FormatMissionVariantLabel(missionVariant, missionMode, 0, false)
+	missionLabel := FormatMissionVariantLabelFull(missionVariant, missionMode, InferSubmapLabel(first.Header.LevelSettings, levelID), 0, false)
 	bounds := DefaultMapBounds(levelID)
 	duration := maxTimestampSec
 	if duration <= 0 && first.Header.TimeLimit > 0 {

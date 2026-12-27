@@ -57,31 +57,48 @@ export function formatBattleTypeLong(bt: string): string {
   return bt || 'Неизвестно';
 }
 
+const MISSION_MODES = [
+  'ndom',
+  'nconq',
+  'nbttl',
+  'nenc',
+  'ec',
+  'air_dom',
+  'air_gs',
+  'dom',
+  'conq',
+  'bttl',
+  'bto',
+] as const;
+
+const MISSION_MODE_LABELS: Record<string, string> = {
+  ndom: 'Морское превосходство',
+  nconq: 'Морской захват',
+  nbttl: 'Морское сражение',
+  nenc: 'Морское столкновение',
+  ec: 'Противостояние',
+  air_dom: 'Превосходство в воздухе',
+  air_gs: 'Авиабой',
+  dom: 'Превосходство (3 точки)',
+  conq: 'Захват (1 точка)',
+  bttl: 'Сражение (2 точки)',
+  bto: 'Прорыв',
+};
+
 export function inferMissionMode(mode?: string, missionFile?: string): string {
   const m = (mode || '').trim().toLowerCase();
-  if (m === 'dom' || m === 'conq' || m === 'bttl' || m === 'bto') return m;
+  if ((MISSION_MODES as readonly string[]).includes(m)) return m;
   const f = (missionFile || '').toLowerCase();
-  if (/_dom(\d+)?(\.|$)/.test(f)) return 'dom';
-  if (/_conq(\d+)?(\.|$)/.test(f)) return 'conq';
-  if (/_bttl(\d+)?(\.|$)/.test(f)) return 'bttl';
-  if (/_bto(\d+)?(\.|$)/.test(f)) return 'bto';
+  for (const candidate of MISSION_MODES) {
+    const re = new RegExp(`(?:^|_)${candidate}\\d*(?:\\.|_|$)`);
+    if (re.test(f)) return candidate;
+  }
   return m;
 }
 
 export function formatMissionMode(mode?: string, missionFile?: string): string {
   const key = inferMissionMode(mode, missionFile);
-  switch (key) {
-    case 'dom':
-      return 'Превосходство (3 точки)';
-    case 'conq':
-      return 'Захват (1 точка)';
-    case 'bttl':
-      return 'Сражение (2 точки)';
-    case 'bto':
-      return 'Прорыв';
-    default:
-      return '';
-  }
+  return MISSION_MODE_LABELS[key] || '';
 }
 
 export function extractServerSessionId(sessionId: string): string {
@@ -89,75 +106,95 @@ export function extractServerSessionId(sessionId: string): string {
 }
 
 const KNOWN_MAPS: Record<string, string> = {
-  avg_poland: 'Польша',
-  avg_normandy: 'Нормандия',
-  avg_berlin: 'Берлин',
-  avg_rheinland: 'Переправа через Рейн',
-  avg_eastern_europe: 'Восточная Европа',
-  avg_mozdok: 'Моздок',
-  avg_kursk: 'Огненная дуга',
-  avg_sinai: 'Синай',
-  avg_egypt_sinai: 'Пески Синая',
-  avg_tunisia_desert: 'Тунис',
-  avg_africa_desert: 'Тунис (Пустыня)',
-  avg_karelia_forest_a: 'Карелия',
-  avg_kuban: 'Кубань',
-  avg_karpaty_passage: 'Карпаты',
-  avg_finland: 'Финляндия',
-  avg_stalingrad_factory: 'Сталинград',
-  avg_volokolamsk: 'Волоколамск',
-  avg_fulda: 'Фульда',
-  avg_maginot: 'Линия Мажино',
-  avg_american_valley: 'Американская пустыня',
-  avg_italy: 'Кампания (Италия)',
-  avg_lazzaro_italy_new_city: 'Кампания',
-  avg_sweden: 'Швеция',
-  avg_alaska_town: 'Аляска',
-  avg_vietnam_hills: 'Вьетнам',
-  avg_breslau: 'Бреслау',
-  avg_sun_city: 'Солнечный город',
-  avg_seversk_13: 'Северск-13',
-  avg_soviet_suburban: 'Северск-13',
-  avg_soviet_suburban_snow: 'Северск-13 (Зима)',
-  avg_soviet_range: 'Тестовый полигон-2271',
   avg_abandoned_factory: 'Заброшенный завод',
   avg_abandoned_town: 'Заброшенный город',
+  avg_africa_desert: 'Эль-Аламейн',
+  avg_alaska_town: 'Аляска',
+  avg_american_valley: 'Американская пустыня',
+  avg_aral_sea: 'Аральское море',
+  avg_arctic: 'Арктика',
+  avg_ardennes: 'Арденны',
+  avg_ardennes_snow: 'Арденны (Зима)',
+  avg_berlin: 'Берлин',
+  avg_breslau: 'Бреслау',
+  avg_container_port: 'Грузовой порт',
+  avg_cargo_port: 'Грузовой порт',
+  avg_eastern_europe: 'Восточная Европа',
+  avg_egypt_sinai: 'Синай',
+  avg_sinai: 'Синай',
+  avg_european_fortress: 'Белая скала',
+  avg_falklands: 'Фолклендские острова',
+  avg_finland: 'Финляндия',
+  avg_football_field: 'Футбольное поле',
+  avg_fulda: 'Фульда',
+  avg_greece: 'Аттика',
+  avg_guadalcanal: 'Джунгли',
+  avg_jungle: 'Джунгли',
+  avg_hurtgen: 'Хюртгенский лес',
+  avg_iberian_castle: 'Иберийская крепость',
+  avg_ireland: 'Пепельная река',
+  avg_ash_river: 'Пепельная река',
+  avg_israel: 'Солнечный город',
+  avg_sun_city: 'Солнечный город',
+  avg_japan: 'Япония',
+  avg_karantan: 'Карантан',
+  avg_karelia_forest_a: 'Карелия',
+  avg_karpaty_passage: 'Карпаты',
+  avg_korea_lake: '38-я параллель',
+  avg_krymsk: 'Кубань',
+  avg_kuban: 'Кубань',
+  avg_kursk_villages: 'Огненная дуга',
+  avg_kursk: 'Огненная дуга',
+  avg_lazzaro_italy_new_city: 'Кампания',
+  avg_italy: 'Кампания',
+  avg_maginot_rework: 'Линия Мажино',
+  avg_maginot: 'Линия Мажино',
+  avg_mozdok: 'Моздок',
+  avg_netherlands: 'Северная Голландия',
+  avg_holland: 'Северная Голландия',
+  avg_normandy: 'Нормандия',
+  avg_northern_india: 'Прув',
+  avg_northern_valley: 'Золотой карьер',
+  avg_golden_quarry: 'Золотой карьер',
+  avg_nuclear_incident: 'Космодром',
+  avg_spaceport: 'Космодром',
+  avg_poland: 'Польша',
+  avg_poland_snow: 'Польша (Зима)',
+  avg_port_novorossiysk: 'Порт Новороссийск',
+  avg_red_desert: 'Красная пустыня',
+  avg_rheinland: 'Переправа через Рейн',
+  avg_rheinland_snow: 'Переправа через Рейн (Зима)',
+  avg_sector_montmedy: 'Линия Мажино',
+  avg_sector_montmedy_snow: 'Линия Мажино (Зима)',
+  avg_snow_alps: 'Ледяной перевал',
+  avg_frozen_pass: 'Ледяной перевал',
+  avg_soviet_range: 'Тестовый полигон-2271',
+  avg_soviet_suburban: 'Северск-13',
+  avg_seversk_13: 'Северск-13',
+  avg_soviet_suburban_snow: 'Северск-13 (Зима)',
+  avg_stalingrad_factory: 'Сталинград',
+  avg_sweden: 'Швеция',
   avg_syria: 'Ближний Восток',
   avg_middle_east: 'Ближний Восток',
-  avg_cargo_port: 'Грузовой порт',
-  avg_container_port: 'Грузовой порт',
-  avg_port_novorossiysk: 'Порт Новороссийск',
-  avg_arctic: 'Арктика',
-  avg_iberian_castle: 'Иберийская крепость',
-  avg_holland: 'Северная Голландия',
-  avg_netherlands: 'Северная Голландия',
-  avg_flanders: 'Фландрия',
+  avg_training_ground: 'Полигон',
+  avg_tunisia_desert: 'Тунис',
+  avg_vietnam_hills: 'Вьетнам',
   avg_vlaanderen: 'Фландрия',
-  avg_western_europe: 'Европейская провинция',
-  avg_northern_india: 'Прув (Северная Индия)',
-  avg_northern_valley: 'Северная долина',
-  avg_ardennes: 'Арденны',
-  avg_red_desert: 'Красная пустыня',
-  avg_aral_sea: 'Аральское море',
-  avg_spaceport: 'Космодром',
-  avg_golden_quarry: 'Золотой карьер',
-  avg_hurtgen: 'Хюртгенский лес',
+  avg_flanders: 'Фландрия',
+  avg_volokolamsk: 'Волоколамск',
+  avg_western_europe: 'Поля Нормандии',
   avg_el_alamein: 'Эль-Аламейн',
-  avg_frozen_pass: 'Ледяной перевал',
-  avg_ash_river: 'Пепельная река',
-  avg_jungle: 'Джунгли',
-  avg_falklands: 'Фолклендские острова',
 };
 
-export function formatMapLabel(levelId: string): string {
+export function formatMapLabel(levelId: string, nameRu?: string): string {
   if (!levelId) return 'Неизвестная карта';
-  const ru = KNOWN_MAPS[levelId];
-  return ru ? `${ru} (${levelId})` : levelId;
+  const ru = nameRu?.trim() || KNOWN_MAPS[levelId];
+  return ru && ru !== levelId ? `${ru} (${levelId})` : levelId;
 }
 
-export function formatMapNameShort(levelId: string): string {
+export function formatMapNameShort(levelId: string, nameRu?: string): string {
   if (!levelId) return 'Неизвестная карта';
-  return KNOWN_MAPS[levelId] || levelId;
+  return nameRu?.trim() || KNOWN_MAPS[levelId] || levelId;
 }
 
 export function formatVehicleName(raw: string): string {

@@ -11,7 +11,8 @@ type BattleRecord struct {
 	Source           string                  `json:"source"` // "server_cdn" | "server_local" | "client_local" | "demo"
 	SourcePath       string                  `json:"source_path,omitempty"`
 	IsServerReplay   bool                    `json:"is_server_replay"`
-	LevelID          string                  `json:"level_id"`     // e.g. "avg_poland", "avg_syria"
+	LevelID            string                  `json:"level_id"`     // e.g. "avg_poland", "avg_syria"
+	LevelNameRU        string                  `json:"level_name_ru,omitempty"`
 	MissionFile        string                  `json:"mission_file"` // e.g. "gamedata/missions/cta/tanks/middle_east/middle_east_dom.blk"
 	MissionMode        string                  `json:"mission_mode,omitempty"` // "dom" | "conq" | "bttl" | "bto" | "other"
 	MissionVariant     string                  `json:"mission_variant,omitempty"`
@@ -51,7 +52,8 @@ type BattleMeta struct {
 	Source           string           `json:"source"`
 	SourcePath       string           `json:"source_path,omitempty"`
 	IsServerReplay   bool             `json:"is_server_replay"`
-	LevelID          string           `json:"level_id"`
+	LevelID            string           `json:"level_id"`
+	LevelNameRU        string           `json:"level_name_ru,omitempty"`
 	MissionFile        string           `json:"mission_file"`
 	MissionMode        string           `json:"mission_mode,omitempty"`
 	MissionVariant     string           `json:"mission_variant,omitempty"`
@@ -321,6 +323,7 @@ func (b *BattleRecord) ToMeta() BattleMeta {
 		SourcePath:         b.SourcePath,
 		IsServerReplay:     b.IsServerReplay,
 		LevelID:            b.LevelID,
+		LevelNameRU:        b.LevelNameRU,
 		MissionFile:        b.MissionFile,
 		MissionMode:        b.MissionMode,
 		MissionVariant:     b.MissionVariant,

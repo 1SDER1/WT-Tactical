@@ -198,15 +198,13 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 	envStr := readCString(first.Header.Raw_Environment[:])
 	visStr := readCString(first.Header.Raw_Visibility[:])
 	levelID := normalizeLevelID(levelStr)
-	missionMode := inferMissionMode(missionStr, battleTypeStr)
+	missionMode := InferMissionMode(missionStr, battleTypeStr)
 
 	// 1. Parse m_set & rez BLKs using wrpl.ParseBlk
 	var msetFallbackBR float64
-	var msetUseAltMap bool
 	if len(settingsBlob) > 0 {
 		if settingsMap, err := wrpl.ParseBlk(settingsBlob); err == nil {
 			msetFallbackBR = extractBRFromMSet(settingsMap)
-			msetUseAltMap = extractUseAltMapFromMSet(settingsMap)
 		} else {
 			notes = append(notes, fmt.Sprintf("m_set BLK parse warning: %v", err))
 		}
@@ -1327,7 +1325,7 @@ func tryParseWithWrplV2(inputs []NamedChunk, source string) (*model.BattleRecord
 	}
 
 	missionVariant := NormalizeMissionVariantWithMode(missionStr, levelID, missionMode)
-	missionLabel := FormatMissionVariantLabel(missionVariant, missionMode, 0, msetUseAltMap)
+	missionLabel := FormatMissionVariantLabelFull(missionVariant, missionMode, InferSubmapLabel(missionStr, levelID), 0, false)
 
 	rec := &model.BattleRecord{
 		SessionID:      first.Header.SessionHEX(),
@@ -1641,22 +1639,6 @@ func cleanVehicleID(raw string) string {
 	}
 	s = strings.TrimSuffix(s, ".blk")
 	return strings.ToLower(strings.TrimSpace(s))
-}
-
-func inferMissionMode(missionFile, battleType string) string {
-	s := strings.ToLower(missionFile + " " + battleType)
-	switch {
-	case strings.Contains(s, "_dom") || strings.Contains(s, "domination"):
-		return "dom"
-	case strings.Contains(s, "_conq") || strings.Contains(s, "conquest"):
-		return "conq"
-	case strings.Contains(s, "_bttl") || strings.Contains(s, "battle"):
-		return "bttl"
-	case strings.Contains(s, "_bto") || strings.Contains(s, "break"):
-		return "bto"
-	default:
-		return "other"
-	}
 }
 
 func decompressPayload(payload []byte) ([]byte, string, string) {

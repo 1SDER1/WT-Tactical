@@ -54,10 +54,17 @@ func writeTestCatalogs(t *testing.T, dataDir string) {
 	levelsJSON := `{
 	  "avg_syria": {
 	    "level_id": "avg_syria",
+	    "name_ru": "Ближний Восток",
 	    "tank_bounds": {"map_min": [-180, -1610], "map_max": [1868, 438], "grid_steps": [205, 205]},
 	    "air_bounds": {"map_min": [-16380, -16380], "map_max": [16380, 16380], "grid_steps": [1024, 1024]},
 	    "tankmap_image": "avg_syria_tankmap.webp",
 	    "map_image": "avg_syria_map.webp"
+	  },
+	  "avg_poland": {
+	    "level_id": "avg_poland",
+	    "name_ru": "Польша",
+	    "tank_bounds": {"map_min": [0, 0], "map_max": [4096, 4096], "grid_steps": [410, 410]},
+	    "tankmap_image": "avg_poland_tankmap.webp"
 	  },
 	  "air_afghan": {
 	    "level_id": "air_afghan",
@@ -100,6 +107,32 @@ func writeTestCatalogs(t *testing.T, dataDir string) {
 	    "exclude_areas": [],
 	    "airfields": [{"id": "t1_af", "team": 1, "x": -5000, "z": 2000, "yaw": 1.2, "length": 1800, "rank_tier": "mid"}],
 	    "helipads": [{"id": "t1_hp", "team": 1, "x": -2000, "z": 1000, "far": false}]
+	  },
+	  "gamedata/missions/cta/tanks/poland/poland_dom": {
+	    "level_id": "avg_poland",
+	    "mission_file": "gamedata/missions/cta/tanks/poland/poland_dom",
+	    "mode_kind": "dom",
+	    "use_alt_map_coord": true,
+	    "capture_zones": [
+	      {"id": "A", "kind": "capture", "x": 1800, "z": 2000, "radius": 25, "team": 0},
+	      {"id": "B", "kind": "capture", "x": 2000, "z": 2000, "radius": 25, "team": 0},
+	      {"id": "C", "kind": "capture", "x": 2200, "z": 2000, "radius": 25, "team": 0}
+	    ],
+	    "spawns": [],
+	    "battle_area": [[[1000, 1000], [2400, 1000], [2400, 2400], [1000, 2400]]]
+	  },
+	  "gamedata/missions/cta/tanks/poland_fields/poland_02_dom": {
+	    "level_id": "avg_poland",
+	    "mission_file": "gamedata/missions/cta/tanks/poland_fields/poland_02_dom",
+	    "mode_kind": "dom",
+	    "use_alt_map_coord": false,
+	    "capture_zones": [
+	      {"id": "A", "kind": "capture", "x": 1000, "z": 2000, "radius": 25, "team": 0},
+	      {"id": "B", "kind": "capture", "x": 2000, "z": 2000, "radius": 25, "team": 0},
+	      {"id": "C", "kind": "capture", "x": 3000, "z": 2000, "radius": 25, "team": 0}
+	    ],
+	    "spawns": [],
+	    "battle_area": [[[0, 0], [3600, 0], [3600, 3600], [0, 3600]]]
 	  }
 	}`
 	if err := os.WriteFile(filepath.Join(catDir, "missions_catalog.json"), []byte(missionsJSON), 0o644); err != nil {
@@ -215,6 +248,35 @@ func TestManagerCatalogMissionImagesAndEnrich(t *testing.T) {
 	}
 	if rec.Players[0].VehicleClass != "light_tank" || len(rec.Players[0].VehicleClasses) != 2 || rec.Players[0].VehicleClasses[1] != "helicopter" {
 		t.Fatalf("expected re-classified vehicles, got class=%q classes=%v", rec.Players[0].VehicleClass, rec.Players[0].VehicleClasses)
+	}
+	if rec.LevelNameRU != "Ближний Восток" || rec.ToMeta().LevelNameRU != "Ближний Восток" {
+		t.Fatalf("expected LevelNameRU='Ближний Восток', got rec=%q meta=%q", rec.LevelNameRU, rec.ToMeta().LevelNameRU)
+	}
+
+	// 7. Fallback battle_area_span/is_large_layout ignores use_alt_map_coord on small map and sets submap prefix on large map
+	smallPoland := &model.BattleRecord{
+		SessionID:   "0000000000001111",
+		Source:      "server_cdn",
+		LevelID:     "avg_poland",
+		MissionFile: "gamedata/missions/cta/tanks/poland/poland_dom.blk",
+	}
+	mgr.EnrichBattle(smallPoland)
+	if smallPoland.LevelNameRU != "Польша" {
+		t.Fatalf("expected Польша, got %q", smallPoland.LevelNameRU)
+	}
+	if smallPoland.MissionLabel != "Превосходство (3 точки)" {
+		t.Fatalf("use_alt_map_coord=true on small layout must not mark Большая, got %q", smallPoland.MissionLabel)
+	}
+
+	largePoland := &model.BattleRecord{
+		SessionID:   "0000000000002222",
+		Source:      "server_cdn",
+		LevelID:     "avg_poland",
+		MissionFile: "gamedata/missions/cta/tanks/poland_fields/poland_02_dom.blk",
+	}
+	mgr.EnrichBattle(largePoland)
+	if largePoland.MissionLabel != "Поля Польши · Превосходство #2 (3 точки) · Большая" {
+		t.Fatalf("unexpected largePoland label: %q", largePoland.MissionLabel)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -35,8 +36,12 @@ var (
 // MapAssetMeta describes minimap imagery, world-meter bounds, static zones, barriers, and airfields.
 type MapAssetMeta struct {
 	LevelID           string           `json:"level_id"`
+	NameRU            string           `json:"name_ru,omitempty"`
 	MissionFile       string           `json:"mission_file,omitempty"`
 	MissionMode       string           `json:"mission_mode,omitempty"`
+	SubmapLabel       string           `json:"submap_label,omitempty"`
+	BattleAreaSpan    float64          `json:"battle_area_span,omitempty"`
+	IsLargeLayout     bool             `json:"is_large_layout,omitempty"`
 	UseAltMapCoord    bool             `json:"use_alt_map_coord,omitempty"`
 	Bounds            model.MapBounds  `json:"bounds"`
 	AirBounds         *model.MapBounds `json:"air_bounds,omitempty"`
@@ -62,6 +67,7 @@ type MissionBrief struct {
 
 type levelCatalogEntry struct {
 	LevelID      string           `json:"level_id"`
+	NameRU       string           `json:"name_ru,omitempty"`
 	TankBounds   *model.MapBounds `json:"tank_bounds,omitempty"`
 	AltBounds    *model.MapBounds `json:"alt_bounds,omitempty"`
 	AirBounds    *model.MapBounds `json:"air_bounds,omitempty"`
@@ -73,6 +79,9 @@ type missionCatalogEntry struct {
 	LevelID        string           `json:"level_id"`
 	MissionFile    string           `json:"mission_file"`
 	ModeKind       string           `json:"mode_kind"`
+	SubmapLabel    string           `json:"submap_label,omitempty"`
+	BattleAreaSpan float64          `json:"battle_area_span,omitempty"`
+	IsLargeLayout  bool             `json:"is_large_layout,omitempty"`
 	UseAltMapCoord bool             `json:"use_alt_map_coord"`
 	CaptureZones   []model.MapZone  `json:"capture_zones"`
 	Spawns         []model.MapZone  `json:"spawns"`
@@ -235,16 +244,21 @@ func (m *Manager) loadCatalogs() {
 				entry.MissionFile = normKey
 				entry.LevelID = sanitizeLevelID(entry.LevelID)
 				entry.ModeKind = strings.ToLower(strings.TrimSpace(entry.ModeKind))
+				if entry.SubmapLabel == "" {
+					entry.SubmapLabel = parser.InferSubmapLabel(entry.MissionFile, entry.LevelID)
+				}
 				ptr := &entry
 				m.missions[normKey] = ptr
 				if entry.LevelID != "" {
 					m.missionsByLevel[entry.LevelID] = append(m.missionsByLevel[entry.LevelID], ptr)
 				}
 			}
-			for lvl := range m.missionsByLevel {
-				sort.Slice(m.missionsByLevel[lvl], func(i, j int) bool {
-					return m.missionsByLevel[lvl][i].MissionFile < m.missionsByLevel[lvl][j].MissionFile
+			for lvl, list := range m.missionsByLevel {
+				sort.Slice(list, func(i, j int) bool {
+					return list[i].MissionFile < list[j].MissionFile
 				})
+				computeFallbackMissionLayoutStats(list)
+				m.missionsByLevel[lvl] = list
 			}
 		}
 	}
@@ -314,10 +328,12 @@ func (m *Manager) getMetaForMissionLocked(lvl, missionFile string) MapAssetMeta 
 
 	// Layer 1: Catalog metadata & pre-downloaded WebP imagery
 	if le, ok := m.levels[lvl]; ok && le != nil {
+		meta.NameRU = le.NameRU
 		if le.AirBounds != nil && isValidBounds(*le.AirBounds) {
 			ab := normalizeGridSteps(*le.AirBounds, lvl)
 			meta.AirBounds = &ab
 		}
+		// Keep TankBounds rather than AltBounds because the tankmap WebP image is georeferenced to tank_bounds.
 		if le.TankBounds != nil && isValidBounds(*le.TankBounds) {
 			meta.Bounds = normalizeGridSteps(*le.TankBounds, lvl)
 			meta.Source = "catalog"
@@ -394,6 +410,9 @@ func (m *Manager) getMetaForMissionLocked(lvl, missionFile string) MapAssetMeta 
 	if me := m.findMissionLocked(lvl, missionFile); me != nil {
 		meta.MissionFile = me.MissionFile
 		meta.MissionMode = me.ModeKind
+		meta.SubmapLabel = me.SubmapLabel
+		meta.BattleAreaSpan = me.BattleAreaSpan
+		meta.IsLargeLayout = me.IsLargeLayout
 		meta.UseAltMapCoord = me.UseAltMapCoord
 		// Use catalog mission zones unless user explicitly harvested custom zones and no specific mission was requested
 		if !hasCustomZones || strings.TrimSpace(missionFile) != "" {
@@ -611,6 +630,9 @@ func (m *Manager) EnrichBattle(rec *model.BattleRecord) {
 
 	meta := m.GetMetaForMission(rec.LevelID, rec.MissionFile)
 
+	if meta.NameRU != "" {
+		rec.LevelNameRU = meta.NameRU
+	}
 	if meta.AirBounds != nil {
 		ab := *meta.AirBounds
 		rec.AirBounds = &ab
@@ -640,11 +662,11 @@ func (m *Manager) EnrichBattle(rec *model.BattleRecord) {
 		}
 	}
 
-	// Ensure MissionMode is populated (dom / conq / bttl / bto).
+	// Ensure MissionMode is populated (dom / conq / bttl / bto / air / naval).
 	if rec.MissionMode == "" || rec.MissionMode == "other" {
 		if meta.MissionMode != "" && meta.MissionMode != "other" {
 			rec.MissionMode = meta.MissionMode
-		} else if inferred := inferMissionModeFromStrings(rec.MissionFile, rec.BattleType); inferred != "" {
+		} else if inferred := parser.InferMissionMode(rec.MissionFile, rec.BattleType); inferred != "" && inferred != "other" {
 			rec.MissionMode = inferred
 		} else if rec.MissionMode == "" && meta.MissionMode != "" {
 			rec.MissionMode = meta.MissionMode
@@ -654,11 +676,16 @@ func (m *Manager) EnrichBattle(rec *model.BattleRecord) {
 	// Populate canonical mission variant, capture count, and human-readable Russian label.
 	rec.MissionVariant = parser.NormalizeMissionVariantWithMode(rec.MissionFile, rec.LevelID, rec.MissionMode)
 	rec.CapturePointsCount = parser.CountCaptureZones(rec.Zones)
-	useAltMap := false
+	submapLabel := ""
+	isLarge := false
 	if meta.MissionFile != "" && parser.NormalizeMissionVariant(meta.MissionFile, rec.LevelID) == rec.MissionVariant {
-		useAltMap = meta.UseAltMapCoord
+		submapLabel = meta.SubmapLabel
+		isLarge = meta.IsLargeLayout
 	}
-	rec.MissionLabel = parser.FormatMissionVariantLabel(rec.MissionVariant, rec.MissionMode, rec.CapturePointsCount, useAltMap)
+	if submapLabel == "" {
+		submapLabel = parser.InferSubmapLabel(rec.MissionFile, rec.LevelID)
+	}
+	rec.MissionLabel = parser.FormatMissionVariantLabelFull(rec.MissionVariant, rec.MissionMode, submapLabel, rec.CapturePointsCount, isLarge)
 
 	// Re-classify all player vehicles using the loaded 3,560-vehicle catalog.
 	for i := range rec.Players {
@@ -780,20 +807,93 @@ func normalizeGridSteps(b model.MapBounds, lvl string) model.MapBounds {
 	return b
 }
 
-func inferMissionModeFromStrings(missionFile, battleType string) string {
-	s := strings.ToLower(missionFile + " " + battleType)
-	switch {
-	case strings.Contains(s, "_dom") || strings.Contains(s, "domination"):
-		return "dom"
-	case strings.Contains(s, "_conq") || strings.Contains(s, "conquest"):
-		return "conq"
-	case strings.Contains(s, "_bttl") || strings.Contains(s, "battle"):
-		return "bttl"
-	case strings.Contains(s, "_bto") || strings.Contains(s, "break"):
-		return "bto"
-	default:
-		return ""
+func computeFallbackMissionLayoutStats(list []*missionCatalogEntry) {
+	if len(list) == 0 {
+		return
 	}
+	needsFallback := make([]bool, len(list))
+	hasAnyFallback := false
+	for i, me := range list {
+		if me.BattleAreaSpan <= 0 && len(me.BattleArea) > 0 {
+			me.BattleAreaSpan = battleAreaDiagonal(me.BattleArea)
+			needsFallback[i] = true
+			hasAnyFallback = true
+		}
+	}
+	if !hasAnyFallback {
+		return
+	}
+
+	isSpecial := func(missionFile string) bool {
+		base := path.Base(missionFile)
+		return strings.HasPrefix(base, "aaa_") ||
+			strings.HasPrefix(base, "ctf_") ||
+			strings.Contains(base, "_dbttl") ||
+			strings.Contains(base, "_tdm") ||
+			strings.Contains(base, "_deathmatch") ||
+			strings.Contains(base, "_aslt") ||
+			strings.Contains(base, "_cnv") ||
+			strings.Contains(base, "_aadef") ||
+			strings.Contains(base, "_deepdef")
+	}
+
+	baseSpan := 0.0
+	for _, me := range list {
+		if me.BattleAreaSpan <= 0 || isSpecial(me.MissionFile) {
+			continue
+		}
+		if baseSpan == 0 || me.BattleAreaSpan < baseSpan {
+			baseSpan = me.BattleAreaSpan
+		}
+	}
+	if baseSpan == 0 {
+		for _, me := range list {
+			if me.BattleAreaSpan <= 0 {
+				continue
+			}
+			if baseSpan == 0 || me.BattleAreaSpan < baseSpan {
+				baseSpan = me.BattleAreaSpan
+			}
+		}
+	}
+
+	for i, me := range list {
+		if !needsFallback[i] || me.IsLargeLayout {
+			continue
+		}
+		if me.BattleAreaSpan >= 2800 && baseSpan > 0 && me.BattleAreaSpan >= baseSpan*1.25 {
+			me.IsLargeLayout = true
+		}
+	}
+}
+
+func battleAreaDiagonal(polys [][][2]float64) float64 {
+	minX := math.Inf(1)
+	maxX := math.Inf(-1)
+	minZ := math.Inf(1)
+	maxZ := math.Inf(-1)
+	found := false
+	for _, poly := range polys {
+		for _, pt := range poly {
+			found = true
+			if pt[0] < minX {
+				minX = pt[0]
+			}
+			if pt[0] > maxX {
+				maxX = pt[0]
+			}
+			if pt[1] < minZ {
+				minZ = pt[1]
+			}
+			if pt[1] > maxZ {
+				maxZ = pt[1]
+			}
+		}
+	}
+	if !found || (maxX <= minX && maxZ <= minZ) {
+		return 0
+	}
+	return math.Hypot(maxX-minX, maxZ-minZ)
 }
 
 func cloneZones(in []model.MapZone) []model.MapZone {

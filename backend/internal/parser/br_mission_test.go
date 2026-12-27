@@ -125,3 +125,102 @@ func TestNormalizeMissionVariantAndLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestInferMissionMode(t *testing.T) {
+	cases := []struct {
+		mission    string
+		battleType string
+		want       string
+	}{
+		// Naval modes (must win before ground)
+		{"gamedata/missions/cta/ships/coral_islands/coral_islands_ndom.blk", "", "ndom"},
+		{"gamedata/missions/cta/ships/coral_islands/coral_islands_dom.blk", "naval_dom", "ndom"},
+		{"gamedata/missions/cta/ships/ice_port/ice_port_nconq1.blk", "", "nconq"},
+		{"gamedata/missions/cta/ships/ice_port/ice_port_conq.blk", "naval_conq", "nconq"},
+		{"gamedata/missions/cta/ships/norway/norway_nbttl.blk", "", "nbttl"},
+		{"gamedata/missions/cta/ships/norway/norway_battle.blk", "naval_bttl", "nbttl"},
+		{"gamedata/missions/cta/ships/black_sea/black_sea_nenc.blk", "", "nenc"},
+		{"gamedata/missions/cta/ships/black_sea/black_sea_encounter.blk", "", "nenc"},
+		{"", "naval_enc", "nenc"},
+
+		// Air modes
+		{"gamedata/missions/cta/planes/enduring_confrontation/ec_afghanistan.blk", "", "ec"},
+		{"gamedata/missions/cta/planes/krymsk_ec_01.blk", "", "ec"},
+		{"gamedata/missions/cta/planes/krymsk_ec.blk", "", "ec"},
+		{"gamedata/missions/cta/planes/arcade/ruhr_ad_01.blk", "", "air_dom"},
+		{"gamedata/missions/cta/planes/arcade/air_dom_berlin.blk", "", "air_dom"},
+		{"gamedata/missions/cta/planes/arcade/air_domin_02.blk", "", "air_dom"},
+		{"gamedata/missions/cta/planes/arcade/gs_sicily.blk", "", "air_gs"},
+		{"gamedata/missions/cta/planes/arcade/sicily_ground_strike.blk", "", "air_gs"},
+		{"gamedata/missions/cta/planes/historical/ruhr_af_01.blk", "", "air_gs"},
+		{"gamedata/missions/cta/planes/historical/af_dom_ruhr.blk", "", "air_gs"},
+		{"", "air_battle", "air_gs"},
+		{"gamedata/missions/cta/planes/arcade/frontline_berlin.blk", "", "air_gs"},
+		{"gamedata/missions/cta/planes/arcade/berlin_fl_01.blk", "", "air_gs"},
+
+		// Ground modes & edge cases
+		{"gamedata/missions/cta/tanks/africa_desert/africa_desert_dom.blk", "", "dom"},
+		{"gamedata/missions/cta/tanks/africa_desert/africa_desert_bttl.blk", "battle", "bttl"},
+		{"gamedata/missions/cta/tanks/abandoned_factory/abandoned_factory_bttl.blk", "realistic", "bttl"},
+		{"gamedata/missions/cta/tanks/poland/poland_conq1.blk", "", "conq"},
+		{"gamedata/missions/cta/tanks/poland/poland_bto.blk", "", "bto"},
+		{"", "domination", "dom"},
+		{"", "conquest", "conq"},
+		{"", "break", "bto"},
+		{"gamedata/missions/cta/tanks/poland/poland_tdm.blk", "realistic", "other"},
+		{"", "", "other"},
+	}
+	for _, tc := range cases {
+		if got := InferMissionMode(tc.mission, tc.battleType); got != tc.want {
+			t.Fatalf("InferMissionMode(%q, %q) = %q, want %q", tc.mission, tc.battleType, got, tc.want)
+		}
+	}
+}
+
+func TestInferSubmapAndFullLabel(t *testing.T) {
+	submapCases := []struct {
+		mission string
+		level   string
+		want    string
+	}{
+		{"gamedata/missions/cta/tanks/eastern_europe_province/european_province_dom.blk", "avg_eastern_europe", "Европейская провинция"},
+		{`gamedata\missions\cta\tanks\eastern_europe_province\european_province_conq2.blk`, "avg_eastern_europe", "Европейская провинция"},
+		{"european_province_dom", "avg_eastern_europe", "Европейская провинция"},
+		{"gamedata/missions/cta/tanks/poland_fields/poland_02_dom.blk", "avg_poland", "Поля Польши"},
+		{"gamedata/missions/cta/tanks/poland_snow_fields/poland_snow_02_dom.blk", "avg_poland_snow", "Поля Польши"},
+		{"gamedata/missions/cta/tanks/sinai_sands/sinai_02_dom.blk", "avg_sinai", "Пески Синая"},
+		{"gamedata/missions/cta/tanks/volokolamsk_surroundings/volokolamsk_02_dom.blk", "avg_volokolamsk", "Окрестности Волоколамска"},
+		{"gamedata/missions/cta/tanks/poland/poland_dom.blk", "avg_poland", ""},
+	}
+	for _, tc := range submapCases {
+		if got := InferSubmapLabel(tc.mission, tc.level); got != tc.want {
+			t.Fatalf("InferSubmapLabel(%q, %q) = %q, want %q", tc.mission, tc.level, got, tc.want)
+		}
+	}
+
+	labelCases := []struct {
+		variant string
+		mode    string
+		submap  string
+		caps    int
+		large   bool
+		want    string
+	}{
+		{"european_province_dom", "dom", "Европейская провинция", 3, true, "Европейская провинция · Превосходство (3 точки) · Большая"},
+		{"poland_02_dom", "dom", "Поля Польши", 3, true, "Поля Польши · Превосходство #2 (3 точки) · Большая"},
+		{"volokolamsk_dom", "dom", "", 3, false, "Превосходство (3 точки)"},
+		{"ec_afghanistan", "ec", "", 0, false, "Противостояние"},
+		{"air_dom_berlin", "air_dom", "", 0, false, "Превосходство в воздухе"},
+		{"ruhr_gs_01", "air_gs", "", 0, false, "Авиабой"},
+		{"coral_ndom", "ndom", "", 3, false, "Морское превосходство (3 точки)"},
+		{"ice_nconq2", "nconq", "", 1, false, "Морской захват #2 (1 точка)"},
+		{"norway_nbttl", "nbttl", "", 2, false, "Морское сражение (2 точки)"},
+		{"black_sea_nenc", "nenc", "", 0, false, "Морское столкновение"},
+		{"custom_other", "other", "", 0, false, "Миссия"},
+	}
+	for _, tc := range labelCases {
+		if got := FormatMissionVariantLabelFull(tc.variant, tc.mode, tc.submap, tc.caps, tc.large); got != tc.want {
+			t.Fatalf("FormatMissionVariantLabelFull(%q, %q, %q, %d, %v) = %q, want %q", tc.variant, tc.mode, tc.submap, tc.caps, tc.large, got, tc.want)
+		}
+	}
+}

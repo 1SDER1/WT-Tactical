@@ -117,7 +117,6 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
     const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const scene3dRef = useRef<TacticalScene3D | null>(null);
 
-    const [altScale, setAltScale] = useState<number>(1);
     const [terrain3d, setTerrain3d] = useState<boolean>(true);
     const [models3d, setModels3d] = useState<boolean>(true);
     const [realScale, setRealScale] = useState<boolean>(() => {
@@ -183,8 +182,6 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       p2: null,
       locked: false,
     });
-    const altScaleRef = useRef<number>(altScale);
-    altScaleRef.current = altScale;
     const terrain3dRef = useRef<boolean>(terrain3d);
     terrain3dRef.current = terrain3d;
     const models3dRef = useRef<boolean>(models3d);
@@ -471,7 +468,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
         sizeRef.current = { w, h, dpr };
 
         scene.resize(w, h, dpr);
-        scene.setAltScale(altScaleRef.current);
+        scene.setAltScale(1);
         scene.focusOnBounds(getFocusBounds(), 'iso');
         markDirty();
       } catch (err) {
@@ -490,13 +487,7 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
       };
     }, [viewMode]);
 
-    // Sync altitude exaggeration scale & 3D toggles to 3D scene
-    useEffect(() => {
-      altScaleRef.current = altScale;
-      scene3dRef.current?.setAltScale(altScale);
-      markDirty();
-    }, [altScale]);
-
+    // Sync 3D toggles to 3D scene
     useEffect(() => {
       terrain3dRef.current = terrain3d;
       models3dRef.current = models3d;
@@ -1664,19 +1655,6 @@ export const TacticalMapCanvas = React.forwardRef<TacticalMapHandle, TacticalMap
                   </button>
                 </div>
               )}
-              <div className="map-scale-switch" role="group" aria-label="Масштаб высоты">
-                {[1, 2, 3].map((scale) => (
-                  <button
-                    key={scale}
-                    type="button"
-                    className={`map-scale-btn ${altScale === scale ? 'active' : ''}`}
-                    onClick={() => setAltScale(scale)}
-                    title={`Масштаб высоты: ${scale}x`}
-                  >
-                    {`H:${scale}x`}
-                  </button>
-                ))}
-              </div>
             </div>
 
             {/* Row 2: Quality & 3D layers */}

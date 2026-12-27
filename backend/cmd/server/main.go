@@ -172,7 +172,7 @@ func backfillMissingBattleMetadata(st *store.Store, mapMgr *maps.Manager) {
 	metas := st.List(store.ListFilter{})
 	updated := 0
 	for _, meta := range metas {
-		if meta.BattleRating != 0 && meta.MissionVariant != "" {
+		if meta.BattleRating != 0 && meta.MissionVariant != "" && meta.LevelNameRU != "" {
 			continue
 		}
 		rec, err := st.Get(meta.SessionID)

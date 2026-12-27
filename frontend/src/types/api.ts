@@ -176,6 +176,7 @@ export interface BattleRecord {
   source_path?: string;
   is_server_replay: boolean;
   level_id: string;
+  level_name_ru?: string;
   mission_file: string;
   mission_mode?: string; // "dom" | "conq" | "bttl" | "bto" | "other"
   mission_variant?: string;
@@ -214,6 +215,7 @@ export interface BattleMeta {
   source_path?: string;
   is_server_replay: boolean;
   level_id: string;
+  level_name_ru?: string;
   mission_file: string;
   mission_mode?: string;
   mission_variant?: string;
@@ -488,6 +490,9 @@ export interface GameScene3DData {
 
 export interface MapMetaResponse {
   level_id: string;
+  name_ru?: string;
+  submap_label?: string;
+  is_large_layout?: boolean;
   bounds: MapBounds;
   air_bounds?: MapBounds;
   zones?: MapZone[];

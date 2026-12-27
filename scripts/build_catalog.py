@@ -12,6 +12,7 @@ All spatial coordinates are stored STRICTLY in Dagor World Meters (X, Z) with:
 """
 from __future__ import annotations
 
+import csv
 import json
 import math
 import re
@@ -148,6 +149,117 @@ def build_vehicles_catalog(char_root: Path) -> dict[str, str]:
 # 2. Levels Catalog
 # ---------------------------------------------------------------------------
 
+LEVEL_NAMES_RU: dict[str, str] = {
+    "avg_abandoned_factory": "Заброшенный завод",
+    "avg_abandoned_town": "Заброшенный город",
+    "avg_africa_desert": "Эль-Аламейн",
+    "avg_alaska_town": "Аляска",
+    "avg_american_valley": "Американская пустыня",
+    "avg_aral_sea": "Аральское море",
+    "avg_arctic": "Арктика",
+    "avg_ardennes": "Арденны",
+    "avg_ardennes_snow": "Арденны (Зима)",
+    "avg_berlin": "Берлин",
+    "avg_breslau": "Бреслау",
+    "avg_container_port": "Грузовой порт",
+    "avg_eastern_europe": "Восточная Европа",
+    "avg_egypt_sinai": "Синай",
+    "avg_european_fortress": "Белая скала",
+    "avg_falklands": "Фолклендские острова",
+    "avg_finland": "Финляндия",
+    "avg_football_field": "Футбольное поле",
+    "avg_fulda": "Фульда",
+    "avg_greece": "Аттика",
+    "avg_guadalcanal": "Джунгли",
+    "avg_hurtgen": "Хюртгенский лес",
+    "avg_iberian_castle": "Иберийская крепость",
+    "avg_ireland": "Пепельная река",
+    "avg_israel": "Солнечный город",
+    "avg_japan": "Япония",
+    "avg_karantan": "Карантан",
+    "avg_karelia_forest_a": "Карелия",
+    "avg_karpaty_passage": "Карпаты",
+    "avg_korea_lake": "38-я параллель",
+    "avg_krymsk": "Кубань",
+    "avg_kursk_villages": "Огненная дуга",
+    "avg_lazzaro_italy_new_city": "Кампания",
+    "avg_maginot_rework": "Линия Мажино",
+    "avg_mozdok": "Моздок",
+    "avg_netherlands": "Северная Голландия",
+    "avg_normandy": "Нормандия",
+    "avg_northern_india": "Прув",
+    "avg_northern_valley": "Золотой карьер",
+    "avg_nuclear_incident": "Космодром",
+    "avg_poland": "Польша",
+    "avg_poland_snow": "Польша (Зима)",
+    "avg_port_novorossiysk": "Порт Новороссийск",
+    "avg_red_desert": "Красная пустыня",
+    "avg_rheinland": "Переправа через Рейн",
+    "avg_rheinland_snow": "Переправа через Рейн (Зима)",
+    "avg_sector_montmedy": "Линия Мажино",
+    "avg_sector_montmedy_snow": "Линия Мажино (Зима)",
+    "avg_snow_alps": "Ледяной перевал",
+    "avg_soviet_range": "Тестовый полигон-2271",
+    "avg_soviet_suburban": "Северск-13",
+    "avg_soviet_suburban_snow": "Северск-13 (Зима)",
+    "avg_stalingrad_factory": "Сталинград",
+    "avg_sweden": "Швеция",
+    "avg_syria": "Ближний Восток",
+    "avg_training_ground": "Полигон",
+    "avg_tunisia_desert": "Тунис",
+    "avg_vietnam_hills": "Вьетнам",
+    "avg_vlaanderen": "Фландрия",
+    "avg_volokolamsk": "Волоколамск",
+    "avg_western_europe": "Поля Нормандии",
+}
+
+
+def load_level_names_ru() -> dict[str, str]:
+    """
+    Return {level_id: russian_name} from LEVEL_NAMES_RU, supplemented/overridden
+    by official translations in data/unpacked/lang/.../missions_locations.csv if present.
+    """
+    names = dict(LEVEL_NAMES_RU)
+    lang_dir = UNPACKED / "lang"
+    if not lang_dir.is_dir():
+        return names
+
+    for csv_path in sorted(lang_dir.rglob("missions_locations.csv")):
+        try:
+            text = csv_path.read_text(encoding="utf-8-sig")
+        except Exception:
+            continue
+        lines = text.splitlines()
+        if not lines:
+            continue
+        delimiter = ";" if ";" in lines[0] else ","
+        reader = csv.reader(lines, delimiter=delimiter)
+        header = next(reader, None)
+        if not header:
+            continue
+
+        ru_idx: int | None = None
+        for idx, col in enumerate(header):
+            if col.strip().strip("<>").lower() == "russian":
+                ru_idx = idx
+                break
+        if ru_idx is None:
+            continue
+
+        for row in reader:
+            if len(row) <= ru_idx:
+                continue
+            key = row[0].strip()
+            if not key.startswith("location/"):
+                continue
+            level_id = key[len("location/"):].strip()
+            ru_val = row[ru_idx].strip()
+            if level_id and ru_val:
+                names[level_id] = ru_val
+
+    return names
+
+
 def _pair(val: Any) -> list[float] | None:
     if isinstance(val, (list, tuple)) and len(val) >= 2:
         # Handle duplicate BLK keys emitted as list of pairs [[x, z], [x, z]]
@@ -159,6 +271,7 @@ def _pair(val: Any) -> list[float] | None:
 
 
 def build_levels_catalog(aces_root: Path, map_index_path: Path) -> dict[str, dict[str, Any]]:
+    level_names_ru = load_level_names_ru()
     idx_by_level: dict[str, dict[str, Any]] = {}
     if map_index_path.is_file():
         mi = json.loads(map_index_path.read_text(encoding="utf-8"))
@@ -228,6 +341,8 @@ def build_levels_catalog(aces_root: Path, map_index_path: Path) -> dict[str, dic
             entry["tankmap_image"] = f"{idx_tank['image']}.webp"
         if idx_map and idx_map.get("image"):
             entry["map_image"] = f"{idx_map['image']}.webp"
+        if level_id in level_names_ru:
+            entry["name_ru"] = level_names_ru[level_id]
 
         if "tank_bounds" in entry or "air_bounds" in entry:
             levels[level_id] = entry
@@ -237,6 +352,8 @@ def build_levels_catalog(aces_root: Path, map_index_path: Path) -> dict[str, dic
         if level_id in levels:
             continue
         entry = {"level_id": level_id}
+        if level_id in level_names_ru:
+            entry["name_ru"] = level_names_ru[level_id]
         if "tankmap" in kinds and len(kinds["tankmap"].get("bounds", [])) == 4:
             b = kinds["tankmap"]["bounds"]
             entry["tank_bounds"] = {
@@ -361,9 +478,37 @@ def area_to_polygon(area: dict[str, Any], circle_segments: int = 16) -> list[lis
     return None
 
 
-def detect_mode_kind(stem_lower: str) -> str:
+SUBMAP_LABELS_RU: dict[str, str] = {
+    "eastern_europe_province": "Европейская провинция",
+    "poland_fields": "Поля Польши",
+    "poland_snow_fields": "Поля Польши",
+    "sinai_sands": "Пески Синая",
+    "volokolamsk_surroundings": "Окрестности Волоколамска",
+}
+
+
+def detect_mode_kind(stem: str) -> str:
+    stem_lower = stem.lower()
     tokens = stem_lower.split("_")
     last = tokens[-1]
+
+    # Check naval and air modes before ground modes so e.g. ndom/air_dom do not match dom.
+    if last == "ndom" or "ndom" in tokens:
+        return "ndom"
+    if last.startswith("nconq") or any(t.startswith("nconq") for t in tokens):
+        return "nconq"
+    if last == "nbttl" or "nbttl" in tokens:
+        return "nbttl"
+    if last == "nenc" or "nenc" in tokens:
+        return "nenc"
+
+    if "air_dom" in stem_lower or last == "airdom" or "airdom" in tokens:
+        return "air_dom"
+    if "air_gs" in stem_lower or last in ("gs", "airgs") or "airgs" in tokens:
+        return "air_gs"
+    if last == "ec" or "ec" in tokens:
+        return "ec"
+
     if last in ("dom", "dbldom") or "dom" in tokens:
         return "dom"
     if last.startswith("conq") or any(t.startswith("conq") for t in tokens):
@@ -373,6 +518,16 @@ def detect_mode_kind(stem_lower: str) -> str:
     if last == "bto" or "bto" in tokens:
         return "bto"
     return "other"
+
+
+def compute_battle_area_span(battle_area: list[list[list[float]]]) -> float:
+    """Return diagonal of the bounding box across all battle_area vertices, rounded to 1 decimal."""
+    pts = [pt for poly in battle_area for pt in poly]
+    if not pts:
+        return 0.0
+    xs = [p[0] for p in pts]
+    zs = [p[1] for p in pts]
+    return round(math.hypot(max(xs) - min(xs), max(zs) - min(zs)), 1)
 
 
 def area_difficulty_tag(name_lower: str) -> str:
@@ -880,8 +1035,10 @@ def build_missions_catalog(mis_root: Path, aces_root: Path) -> dict[str, dict[st
                 apply_difficulty=True,
             )
             airfields, helipads = extract_airfields_and_helipads(object_groups, dynaf_specs)
+            submap_label = SUBMAP_LABELS_RU.get(map_dir.name.lower(), "")
+            battle_area_span = compute_battle_area_span(battle_area)
 
-            missions[rel_no_ext] = {
+            entry: dict[str, Any] = {
                 "level_id": level_id,
                 "mission_file": rel_no_ext,
                 "mode_kind": mode_kind,
@@ -894,6 +1051,39 @@ def build_missions_catalog(mis_root: Path, aces_root: Path) -> dict[str, dict[st
                 "airfields": airfields,
                 "helipads": helipads,
             }
+            if submap_label:
+                entry["submap_label"] = submap_label
+            if battle_area_span > 0:
+                entry["battle_area_span"] = battle_area_span
+
+            missions[rel_no_ext] = entry
+
+    by_level: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for rel_no_ext, entry in missions.items():
+        stem_lower = rel_no_ext.rsplit("/", 1)[-1]
+        by_level.setdefault(entry["level_id"], []).append((stem_lower, entry))
+
+    for items in by_level.values():
+        std_spans = [
+            entry.get("battle_area_span", 0.0)
+            for stem_lower, entry in items
+            if entry.get("battle_area_span", 0.0) > 0
+            and entry["mode_kind"] in ("dom", "bttl", "conq")
+            and not stem_lower.startswith(("aaa_", "ctf_"))
+            and "dbttl" not in stem_lower
+            and "aslt" not in stem_lower
+        ]
+        base_span = min(std_spans) if std_spans else 0.0
+
+        for _stem_lower, entry in items:
+            span = entry.get("battle_area_span", 0.0)
+            sub_label = entry.get("submap_label", "")
+            is_large = (
+                (span >= 2800 and base_span > 0 and span >= base_span * 1.25)
+                or (sub_label != "" and span >= 3000)
+            )
+            if is_large:
+                entry["is_large_layout"] = True
 
     return missions
 
