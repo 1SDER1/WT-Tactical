@@ -50,11 +50,47 @@ export interface VehicleInstance3D {
   materials: VehicleMaterialSet;
 }
 
+type ProjectileArchetype = 'aam_ir' | 'aam_bvr' | 'agm' | 'sam' | 'atgm' | 'bomb_glide' | 'bomb';
+
+function classifyProjectileArchetype(kind: string, weapon?: string): ProjectileArchetype {
+  const w = (weapon || '').toLowerCase().replace(/-/g, '_');
+
+  if (kind === 'bomb') {
+    if (/gbu_39|ls_6|jsow|grom|sdb|agm_154/.test(w)) return 'bomb_glide';
+    return 'bomb';
+  }
+
+  if (w) {
+    if (/gbu|kab|jdam|paveway|hobos|walleye|bomb/.test(w)) {
+      return /gbu_39|ls_6|jsow|grom|sdb|agm_154/.test(w) ? 'bomb_glide' : 'bomb';
+    }
+    if (/aim9|aim_9|sidewinder|r_60|r_73|magic|pl5|pl_5|pl8|pl_8|python|ty_90|mistral|stinger|igla|strela|iris_t/.test(w)) {
+      return 'aam_ir';
+    }
+    if (/aim7|aim_7|sparrow|amraam|aim_120|aim_54|phoenix|r_24|r_27|r_77|r_33|r_37|mica|pl12|pl_12|sd_10|super_530|derby|skyflash|fakour|meteor|aam_4/.test(w)) {
+      return 'aam_bvr';
+    }
+    if (/agm_65|maverick|kh_29|kh_25|kh_38|agm_88|harm|bullpup|as_30|as_34|brimstone|pars|mokopa|agm_114|hellfire|grom_1|pgms/.test(w)) {
+      return 'agm';
+    }
+    if (/zur|95ya6|57e6|9m331|9m311|mim146|vt_1|vt1|roland|adats|fk_2000|patriot|buk|s_300|pantsir|samp|nasams|hawk|osa|tor|crotale|aps_03/.test(w)) {
+      return 'sam';
+    }
+    if (/9m120|9m127|9m133|kornet|hj9|hj_9|9m_119|9m119|spike|tow|hot|milan|konkurs|fagot|shturm|ataka|vikhr|swingfire|eryx|atgm/.test(w)) {
+      return 'atgm';
+    }
+  }
+
+  return kind === 'sam_atgm' ? 'sam' : 'aam_bvr';
+}
+
 interface ProjectileInstance3D {
   root: THREE.Group;
-  kind: string;
+  archetype: ProjectileArchetype;
   colorHex: string;
   material: THREE.MeshStandardMaterial;
+  plume: THREE.Object3D | null;
+  basePlumeScale: number;
 }
 
 function getBaseLengthForClass(vc: VehicleClass): number {
@@ -175,6 +211,12 @@ export class VehicleModelPool {
   private readonly navRedMat: THREE.MeshBasicMaterial;
   private readonly navGreenMat: THREE.MeshBasicMaterial;
   private readonly projGlowMat: THREE.MeshBasicMaterial;
+  private readonly projPlumeOuterMat: THREE.MeshBasicMaterial;
+  private readonly projBodyLightMat: THREE.MeshStandardMaterial;
+  private readonly projBodyTacticalMat: THREE.MeshStandardMaterial;
+  private readonly projSeekerGlassMat: THREE.MeshStandardMaterial;
+  private readonly projRadomeMat: THREE.MeshStandardMaterial;
+  private readonly projMetalMat: THREE.MeshStandardMaterial;
   private readonly darkTailMat: THREE.MeshStandardMaterial;
   private readonly emberMat: THREE.MeshBasicMaterial;
 
@@ -193,14 +235,49 @@ export class VehicleModelPool {
     this.navRedMat = new THREE.MeshBasicMaterial({ color: 0xf87171 });
     this.navGreenMat = new THREE.MeshBasicMaterial({ color: 0x4ade80 });
     this.projGlowMat = new THREE.MeshBasicMaterial({
-      color: 0xfef08a,
+      color: 0xfffbeb,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.96,
+      depthWrite: false,
+    });
+    this.projPlumeOuterMat = new THREE.MeshBasicMaterial({
+      color: 0xfb923c,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.projBodyLightMat = new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      roughness: 0.34,
+      metalness: 0.28,
+    });
+    this.projBodyTacticalMat = new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      roughness: 0.44,
+      metalness: 0.42,
+    });
+    this.projSeekerGlassMat = new THREE.MeshStandardMaterial({
+      color: 0x0f172a,
+      emissive: 0x38bdf8,
+      emissiveIntensity: 0.28,
+      roughness: 0.08,
+      metalness: 0.92,
+    });
+    this.projRadomeMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.42,
+      metalness: 0.16,
+    });
+    this.projMetalMat = new THREE.MeshStandardMaterial({
+      color: 0x64748b,
+      roughness: 0.28,
+      metalness: 0.82,
     });
     this.darkTailMat = new THREE.MeshStandardMaterial({
-      color: 0x334155,
-      roughness: 0.55,
-      metalness: 0.42,
+      color: 0x1e293b,
+      roughness: 0.5,
+      metalness: 0.48,
     });
     this.emberMat = new THREE.MeshBasicMaterial({
       color: 0xf97316,
@@ -1575,66 +1652,519 @@ export class VehicleModelPool {
     };
   }
 
-  private buildProjectileInstance(kind: string, colorHex: string): ProjectileInstance3D {
+  /**
+   * Builds a swept trapezoidal/delta fin geometry lying in the +X/Z plane,
+   * extruded symmetrically in Y for crisp multi-angle specular highlights.
+   * Leading edge points toward -Z (missile nose).
+   */
+  private getSweptFinGeo(
+    key: string,
+    rootChord: number,
+    tipChord: number,
+    span: number,
+    sweepBack: number,
+    thickness = 0.045
+  ): THREE.BufferGeometry {
+    return this.getGeo(key, () => {
+      const shape = new THREE.Shape();
+      // Shape is in XY; rotateX(-PI/2) maps +X -> +X, +Y -> -Z (forward)
+      // Root chord spans y in [0, -rootChord] (leading edge at 0, trailing at -rootChord)
+      shape.moveTo(0, 0);
+      shape.lineTo(span, -sweepBack);
+      shape.lineTo(span, -(sweepBack + tipChord));
+      shape.lineTo(0, -rootChord);
+      shape.closePath();
+      const g = new THREE.ExtrudeGeometry(shape, {
+        depth: thickness,
+        bevelEnabled: false,
+      });
+      g.translate(0, 0, -thickness * 0.5);
+      g.rotateX(-Math.PI / 2);
+      g.computeVertexNormals();
+      return g;
+    });
+  }
+
+  /**
+   * Attaches 4 cruciform fins mounted at 45° (X-wing layout) so all fins remain
+   * clearly visible from both top-down tactical and side chase camera angles.
+   */
+  private addCruciformFins(
+    parent: THREE.Group,
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    mountRadius: number,
+    zPos: number,
+    angleOffset = Math.PI / 4
+  ): void {
+    const finGroup = new THREE.Group();
+    finGroup.position.z = zPos;
+    finGroup.rotation.z = angleOffset;
+    for (let i = 0; i < 4; i++) {
+      const holder = new THREE.Group();
+      holder.rotation.z = (i * Math.PI) / 2;
+      const fin = new THREE.Mesh(geo, mat);
+      fin.position.x = mountRadius;
+      holder.add(fin);
+      finGroup.add(holder);
+    }
+    parent.add(finGroup);
+  }
+
+  /**
+   * Builds a smooth axisymmetric body/nose/bomb silhouette revolved around the Z axis
+   * (with local nose pointing toward -Z).
+   */
+  private getLatheZGeo(key: string, points: [number, number][], segments = 14): THREE.BufferGeometry {
+    return this.getGeo(key, () => {
+      const pts = points.map(([r, z]) => new THREE.Vector2(Math.max(0.002, r), z));
+      const g = new THREE.LatheGeometry(pts, segments);
+      // LatheGeometry revolves around +Y; rotateX(+PI/2) maps (x, y, z) -> (x, -z, +y),
+      // so negative profile z stays at -Z (missile nose) and positive profile z stays at +Z (tail).
+      g.rotateX(Math.PI / 2);
+      g.computeVertexNormals();
+      return g;
+    });
+  }
+
+  private addExhaustPlume(
+    parent: THREE.Group,
+    nozzleZ: number,
+    coreRadius: number,
+    length: number
+  ): THREE.Group {
+    const plume = new THREE.Group();
+    plume.position.z = nozzleZ;
+
+    // ConeGeometry has base at y=-h/2 and apex at y=+h/2.
+    // Translate +h/2 then rotateX(+PI/2) puts wide flame base at z=0 (nozzle) and sharp tip at z=+h (trailing aft).
+    const inner = new THREE.Mesh(
+      this.getGeo(`plm_i:${coreRadius.toFixed(2)}:${length.toFixed(2)}`, () => {
+        const len = length * 0.68;
+        const g = new THREE.ConeGeometry(coreRadius * 0.68, len, 8);
+        g.translate(0, len * 0.5, 0);
+        g.rotateX(Math.PI / 2);
+        return g;
+      }),
+      this.projGlowMat
+    );
+    inner.renderOrder = 8;
+    plume.add(inner);
+
+    const outer = new THREE.Mesh(
+      this.getGeo(`plm_o:${coreRadius.toFixed(2)}:${length.toFixed(2)}`, () => {
+        const g = new THREE.ConeGeometry(coreRadius * 1.18, length, 10);
+        g.translate(0, length * 0.5, 0);
+        g.rotateX(Math.PI / 2);
+        return g;
+      }),
+      this.projPlumeOuterMat
+    );
+    outer.renderOrder = 7;
+    plume.add(outer);
+
+    parent.add(plume);
+    return plume;
+  }
+
+  private buildProjectileInstance(
+    archetype: ProjectileArchetype,
+    colorHex: string
+  ): ProjectileInstance3D {
     const root = new THREE.Group();
-    const mat = this.getProjMaterial(colorHex);
+    const bandMat = this.getProjMaterial(colorHex);
+    let plume: THREE.Object3D | null = null;
+    let basePlumeScale = 1.0;
 
-    if (kind === 'bomb') {
-      const body = new THREE.Mesh(
-        this.getGeo('proj_bomb_body', () => {
-          const g = new THREE.CapsuleGeometry(0.55, 1.5, 4, 8);
+    switch (archetype) {
+      case 'bomb':
+      case 'bomb_glide': {
+        const isGlide = archetype === 'bomb_glide';
+        // Smooth ogive bomb casing (total length ~3.3m, diameter ~0.78m)
+        const casing = new THREE.Mesh(
+          this.getLatheZGeo('bomb_casing_v2', [
+            [0.01, -1.65],
+            [0.18, -1.52],
+            [0.34, -1.18],
+            [0.42, -0.68],
+            [0.43, 0.25],
+            [0.36, 0.85],
+            [0.24, 1.32],
+            [0.15, 1.56],
+          ], 14),
+          this.projBodyTacticalMat
+        );
+        root.add(casing);
+
+        // Optical / laser seeker dome in nose bezel
+        const seeker = new THREE.Mesh(
+          this.getGeo('bomb_seeker', () => new THREE.SphereGeometry(0.19, 10, 8)),
+          this.projSeekerGlassMat
+        );
+        seeker.position.z = -1.58;
+        root.add(seeker);
+
+        // Team-colored nose & mid guidance bands
+        const bandGeo = this.getGeo('bomb_band', () => {
+          const g = new THREE.CylinderGeometry(0.435, 0.435, 0.22, 14);
           g.rotateX(Math.PI / 2);
           return g;
-        }),
-        mat
-      );
-      root.add(body);
+        });
+        const bandF = new THREE.Mesh(bandGeo, bandMat);
+        bandF.position.z = -0.58;
+        root.add(bandF);
+        const bandR = new THREE.Mesh(bandGeo, bandMat);
+        bandR.position.z = 0.22;
+        bandR.scale.setScalar(0.99);
+        root.add(bandR);
 
-      const fins = new THREE.Mesh(
-        this.getGeo('proj_bomb_fins', () => new THREE.BoxGeometry(1.7, 1.7, 0.22)),
-        this.darkTailMat
-      );
-      fins.position.z = 1.25;
-      root.add(fins);
-    } else {
-      const len = kind === 'sam_atgm' ? 3.8 : 3.2;
-      const body = new THREE.Mesh(
-        this.getGeo(`proj_msl_${len}`, () => {
-          const g = new THREE.CylinderGeometry(0.22, 0.28, len, 8);
+        // Top suspension lugs
+        const lugGeo = this.getGeo('bomb_lug', () => new THREE.BoxGeometry(0.08, 0.16, 0.22));
+        for (const lz of [-0.35, 0.2]) {
+          const lug = new THREE.Mesh(lugGeo, this.projMetalMat);
+          lug.position.set(0, 0.48, lz);
+          root.add(lug);
+        }
+
+        // Front seeker canards (Paveway / KAB style)
+        const canardGeo = this.getSweptFinGeo('bomb_canard', 0.42, 0.14, 0.46, 0.26, 0.04);
+        this.addCruciformFins(root, canardGeo, this.darkTailMat, 0.34, -0.98);
+
+        if (isGlide) {
+          // High-aspect swept glide wings (GBU-39 / LS-6 / JSOW)
+          const glideWingGeo = this.getSweptFinGeo('bomb_glide_wing', 0.62, 0.24, 1.55, 0.72, 0.05);
+          const wingGroup = new THREE.Group();
+          wingGroup.position.set(0, 0.28, -0.15);
+          const wR = new THREE.Mesh(glideWingGeo, this.projBodyLightMat);
+          wingGroup.add(wR);
+          const wL = new THREE.Mesh(glideWingGeo, this.projBodyLightMat);
+          wL.rotation.z = Math.PI;
+          wingGroup.add(wL);
+          root.add(wingGroup);
+
+          const tailGeo = this.getSweptFinGeo('bomb_glide_tail', 0.48, 0.2, 0.62, 0.26, 0.04);
+          this.addCruciformFins(root, tailGeo, this.darkTailMat, 0.18, 1.15);
+        } else {
+          // Cruciform tail fins + iconic circular tail shroud ring
+          const tailGeo = this.getSweptFinGeo('bomb_tail_fin', 0.78, 0.44, 0.68, 0.24, 0.045);
+          this.addCruciformFins(root, tailGeo, this.darkTailMat, 0.2, 0.92);
+
+          const shroud = new THREE.Mesh(
+            this.getLatheZGeo('bomb_shroud_solid', [
+              [0.80, -0.22],
+              [0.86, -0.22],
+              [0.86, 0.22],
+              [0.80, 0.22],
+              [0.80, -0.22],
+            ], 18),
+            this.projBodyTacticalMat
+          );
+          shroud.position.z = 1.38;
+          root.add(shroud);
+        }
+        break;
+      }
+
+      case 'aam_ir': {
+        // Slender IR dogfight missile (AIM-9 / R-73 / R-60 / Magic 2 / PL-5)
+        const body = new THREE.Mesh(
+          this.getLatheZGeo('aam_ir_body', [
+            [0.08, -1.62],
+            [0.14, -1.48],
+            [0.145, 1.38],
+            [0.125, 1.62],
+          ], 12),
+          this.projBodyLightMat
+        );
+        root.add(body);
+
+        // Dark anodized guidance section + glossy IR seeker dome
+        const collar = new THREE.Mesh(
+          this.getGeo('aam_ir_collar', () => {
+            const g = new THREE.CylinderGeometry(0.148, 0.148, 0.34, 12);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          this.darkTailMat
+        );
+        collar.position.z = -1.42;
+        root.add(collar);
+
+        const dome = new THREE.Mesh(
+          this.getGeo('aam_ir_dome', () => new THREE.SphereGeometry(0.132, 10, 8)),
+          this.projSeekerGlassMat
+        );
+        dome.position.z = -1.6;
+        root.add(dome);
+
+        // Team-colored warhead & motor bands
+        const bandGeo = this.getGeo('aam_ir_band', () => {
+          const g = new THREE.CylinderGeometry(0.152, 0.152, 0.22, 12);
           g.rotateX(Math.PI / 2);
           return g;
-        }),
-        mat
-      );
-      root.add(body);
+        });
+        const b1 = new THREE.Mesh(bandGeo, bandMat);
+        b1.position.z = -0.82;
+        root.add(b1);
+        const b2 = new THREE.Mesh(bandGeo, bandMat);
+        b2.position.z = 0.26;
+        root.add(b2);
 
-      const nose = new THREE.Mesh(
-        this.getGeo('proj_msl_nose', () => {
-          const g = new THREE.ConeGeometry(0.24, 0.9, 8);
-          g.rotateX(-Math.PI / 2);
+        // Forward cruciform swept canards + wide rear delta stabilizers
+        const canardGeo = this.getSweptFinGeo('aam_ir_canard', 0.42, 0.1, 0.44, 0.28, 0.032);
+        this.addCruciformFins(root, canardGeo, this.darkTailMat, 0.13, -1.25);
+        const tailGeo = this.getSweptFinGeo('aam_ir_tail', 0.68, 0.16, 0.64, 0.46, 0.036);
+        this.addCruciformFins(root, tailGeo, this.darkTailMat, 0.13, 0.94);
+
+        const nozzle = new THREE.Mesh(
+          this.getGeo('aam_ir_noz', () => {
+            const g = new THREE.CylinderGeometry(0.1, 0.13, 0.22, 10);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          this.projMetalMat
+        );
+        nozzle.position.z = 1.66;
+        root.add(nozzle);
+
+        plume = this.addExhaustPlume(root, 1.72, 0.18, 2.2);
+        basePlumeScale = 1.0;
+        break;
+      }
+
+      case 'agm': {
+        // Heavy tactical air-to-ground missile (AGM-65 / Kh-29 / Kh-25 / AGM-88 / Hellfire)
+        const body = new THREE.Mesh(
+          this.getLatheZGeo('agm_body', [
+            [0.02, -1.85],
+            [0.16, -1.68],
+            [0.24, -1.18],
+            [0.25, 1.28],
+            [0.2, 1.62],
+          ], 14),
+          this.projBodyTacticalMat
+        );
+        root.add(body);
+
+        const dome = new THREE.Mesh(
+          this.getGeo('agm_seeker', () => new THREE.SphereGeometry(0.175, 10, 8)),
+          this.projSeekerGlassMat
+        );
+        dome.position.z = -1.72;
+        root.add(dome);
+
+        const bandGeo = this.getGeo('agm_band', () => {
+          const g = new THREE.CylinderGeometry(0.258, 0.258, 0.24, 14);
+          g.rotateX(Math.PI / 2);
           return g;
-        }),
-        mat
-      );
-      nose.position.z = -len * 0.5 - 0.42;
-      root.add(nose);
+        });
+        const b1 = new THREE.Mesh(bandGeo, bandMat);
+        b1.position.z = -0.82;
+        root.add(b1);
+        const b2 = new THREE.Mesh(bandGeo, bandMat);
+        b2.position.z = 0.54;
+        root.add(b2);
 
-      const fins = new THREE.Mesh(
-        this.getGeo('proj_msl_fins', () => new THREE.BoxGeometry(1.4, 0.14, 0.7)),
-        this.darkTailMat
-      );
-      fins.position.z = len * 0.36;
-      root.add(fins);
+        // Long mid-body delta wings + rear control fins
+        const wingGeo = this.getSweptFinGeo('agm_wing', 1.62, 0.34, 0.72, 1.22, 0.045);
+        this.addCruciformFins(root, wingGeo, this.projBodyLightMat, 0.22, -0.58);
+        const tailGeo = this.getSweptFinGeo('agm_tail', 0.44, 0.22, 0.62, 0.16, 0.042);
+        this.addCruciformFins(root, tailGeo, this.darkTailMat, 0.2, 1.12);
 
-      const exhaust = new THREE.Mesh(
-        this.getGeo('proj_msl_glow', () => new THREE.SphereGeometry(0.42, 6, 6)),
-        this.projGlowMat
-      );
-      exhaust.position.z = len * 0.52;
-      root.add(exhaust);
+        const nozzle = new THREE.Mesh(
+          this.getGeo('agm_noz', () => {
+            const g = new THREE.CylinderGeometry(0.16, 0.21, 0.24, 12);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          this.projMetalMat
+        );
+        nozzle.position.z = 1.68;
+        root.add(nozzle);
+
+        plume = this.addExhaustPlume(root, 1.76, 0.24, 2.4);
+        basePlumeScale = 1.0;
+        break;
+      }
+
+      case 'atgm': {
+        // Sleek tube-launched ATGM (9M120 / 9M133 Kornet / HJ-9 / 9M119 / Spike)
+        const body = new THREE.Mesh(
+          this.getLatheZGeo('atgm_body', [
+            [0.015, -1.65],
+            [0.08, -1.48],
+            [0.145, -1.12],
+            [0.15, 1.32],
+            [0.12, 1.54],
+          ], 12),
+          this.projBodyTacticalMat
+        );
+        root.add(body);
+
+        // Stand-off tandem probe tip
+        const probe = new THREE.Mesh(
+          this.getGeo('atgm_probe', () => {
+            const g = new THREE.CylinderGeometry(0.025, 0.045, 0.46, 8);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          this.projMetalMat
+        );
+        probe.position.z = -1.78;
+        root.add(probe);
+
+        const bandGeo = this.getGeo('atgm_band', () => {
+          const g = new THREE.CylinderGeometry(0.156, 0.156, 0.24, 12);
+          g.rotateX(Math.PI / 2);
+          return g;
+        });
+        const b1 = new THREE.Mesh(bandGeo, bandMat);
+        b1.position.z = -0.65;
+        root.add(b1);
+
+        const canardGeo = this.getSweptFinGeo('atgm_canard', 0.26, 0.1, 0.34, 0.14, 0.032);
+        this.addCruciformFins(root, canardGeo, this.projBodyLightMat, 0.13, -1.05);
+        const tailGeo = this.getSweptFinGeo('atgm_tail', 0.46, 0.18, 0.48, 0.22, 0.036);
+        this.addCruciformFins(root, tailGeo, this.darkTailMat, 0.13, 0.98);
+
+        plume = this.addExhaustPlume(root, 1.55, 0.15, 1.65);
+        basePlumeScale = 0.92;
+        break;
+      }
+
+      case 'sam': {
+        // Two-stage high-speed SAM (57E6 / 95Ya6 / VT-1 / MIM-146 / 9M331 / FK-2000)
+        const sustainer = new THREE.Mesh(
+          this.getLatheZGeo('sam_sustainer', [
+            [0.015, -2.15],
+            [0.12, -1.72],
+            [0.16, -1.18],
+            [0.165, 0.72],
+            [0.24, 0.88],
+            [0.245, 1.98],
+            [0.20, 2.15],
+          ], 14),
+          this.projBodyLightMat
+        );
+        root.add(sustainer);
+
+        const nose = new THREE.Mesh(
+          this.getLatheZGeo('sam_nose', [
+            [0.01, -2.22],
+            [0.08, -1.96],
+            [0.158, -1.24],
+          ], 12),
+          this.darkTailMat
+        );
+        root.add(nose);
+
+        const band1 = new THREE.Mesh(
+          this.getGeo('sam_band1', () => {
+            const g = new THREE.CylinderGeometry(0.17, 0.17, 0.24, 12);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          bandMat
+        );
+        band1.position.z = -0.58;
+        root.add(band1);
+
+        const band2 = new THREE.Mesh(
+          this.getGeo('sam_band2', () => {
+            const g = new THREE.CylinderGeometry(0.252, 0.252, 0.28, 12);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          bandMat
+        );
+        band2.position.z = 1.24;
+        root.add(band2);
+
+        const foreFins = this.getSweptFinGeo('sam_fore', 0.48, 0.12, 0.48, 0.34, 0.036);
+        this.addCruciformFins(root, foreFins, this.darkTailMat, 0.15, -0.95);
+        const midFins = this.getSweptFinGeo('sam_mid', 0.56, 0.16, 0.56, 0.34, 0.038);
+        this.addCruciformFins(root, midFins, this.darkTailMat, 0.16, 0.12);
+        const tailFins = this.getSweptFinGeo('sam_tail', 0.68, 0.2, 0.78, 0.42, 0.044);
+        this.addCruciformFins(root, tailFins, this.darkTailMat, 0.22, 1.38);
+
+        const nozzle = new THREE.Mesh(
+          this.getGeo('sam_noz', () => {
+            const g = new THREE.CylinderGeometry(0.15, 0.2, 0.24, 12);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          this.projMetalMat
+        );
+        nozzle.position.z = 2.2;
+        root.add(nozzle);
+
+        plume = this.addExhaustPlume(root, 2.26, 0.26, 3.1);
+        basePlumeScale = 1.1;
+        break;
+      }
+
+      case 'aam_bvr':
+      default: {
+        // Medium/long-range radar BVR missile (AIM-7 / AMRAAM / R-27 / R-24 / R-77 / AIM-54)
+        const fuselage = new THREE.Mesh(
+          this.getLatheZGeo('bvr_body', [
+            [0.18, -1.2],
+            [0.185, 1.72],
+            [0.145, 1.98],
+          ], 14),
+          this.projBodyLightMat
+        );
+        root.add(fuselage);
+
+        // Smooth pointed ogive radome nosecone
+        const radome = new THREE.Mesh(
+          this.getLatheZGeo('bvr_radome', [
+            [0.01, -2.18],
+            [0.07, -1.98],
+            [0.14, -1.62],
+            [0.182, -1.2],
+          ], 14),
+          this.projRadomeMat
+        );
+        root.add(radome);
+
+        // Team-colored identification bands
+        const bandGeo = this.getGeo('bvr_band', () => {
+          const g = new THREE.CylinderGeometry(0.192, 0.192, 0.24, 14);
+          g.rotateX(Math.PI / 2);
+          return g;
+        });
+        const b1 = new THREE.Mesh(bandGeo, bandMat);
+        b1.position.z = -0.82;
+        root.add(b1);
+        const b2 = new THREE.Mesh(bandGeo, bandMat);
+        b2.position.z = 0.72;
+        root.add(b2);
+
+        // Classic BVR cruciform mid-body steering wings + rear stabilizer fins
+        const midWingGeo = this.getSweptFinGeo('bvr_mid_wing', 0.86, 0.22, 0.76, 0.56, 0.04);
+        this.addCruciformFins(root, midWingGeo, this.darkTailMat, 0.17, -0.35);
+        const tailFinGeo = this.getSweptFinGeo('bvr_tail_fin', 0.62, 0.18, 0.64, 0.36, 0.04);
+        this.addCruciformFins(root, tailFinGeo, this.darkTailMat, 0.16, 1.24);
+
+        const nozzle = new THREE.Mesh(
+          this.getGeo('bvr_noz', () => {
+            const g = new THREE.CylinderGeometry(0.125, 0.16, 0.22, 12);
+            g.rotateX(Math.PI / 2);
+            return g;
+          }),
+          this.projMetalMat
+        );
+        nozzle.position.z = 2.02;
+        root.add(nozzle);
+
+        plume = this.addExhaustPlume(root, 2.08, 0.22, 2.8);
+        basePlumeScale = 1.05;
+        break;
+      }
     }
 
-    return { root, kind, colorHex, material: mat };
+    return { root, archetype, colorHex, material: bandMat, plume, basePlumeScale };
   }
 
   public beginFrame(): void {
@@ -1798,6 +2328,7 @@ export class VehicleModelPool {
   public upsertProjectile(params: {
     key: string;
     kind: string;
+    weapon?: string;
     colorHex: string;
     x3: number;
     y3: number;
@@ -1807,16 +2338,31 @@ export class VehicleModelPool {
     dirZ3: number;
     camDistance: number;
     pixelToWorldFactor: number;
+    timeSec?: number;
   }): void {
-    const { key, kind, colorHex, x3, y3, z3, dirX3, dirY3, dirZ3, camDistance, pixelToWorldFactor } =
-      params;
+    const {
+      key,
+      kind,
+      weapon,
+      colorHex,
+      x3,
+      y3,
+      z3,
+      dirX3,
+      dirY3,
+      dirZ3,
+      camDistance,
+      pixelToWorldFactor,
+      timeSec = 0,
+    } = params;
 
+    const archetype = classifyProjectileArchetype(kind, weapon);
     let inst = this.projPool.get(key);
-    if (!inst || inst.kind !== kind || inst.colorHex !== colorHex) {
+    if (!inst || inst.archetype !== archetype || inst.colorHex !== colorHex) {
       if (inst) {
         this.projectileGroup.remove(inst.root);
       }
-      inst = this.buildProjectileInstance(kind, colorHex);
+      inst = this.buildProjectileInstance(archetype, colorHex);
       this.projPool.set(key, inst);
       this.projectileGroup.add(inst.root);
     }
@@ -1831,10 +2377,16 @@ export class VehicleModelPool {
       inst.root.lookAt(this.scratchTarget);
     }
 
+    if (inst.plume) {
+      const flicker = 0.85 + 0.25 * Math.sin(timeSec * 38.0 + x3 * 0.13 + z3 * 0.17);
+      const radial = 0.92 + 0.12 * Math.cos(timeSec * 46.0 + y3 * 0.21);
+      inst.plume.scale.set(radial, radial, inst.basePlumeScale * flicker);
+    }
+
     const worldPerPx = Math.max(0.05, camDistance * pixelToWorldFactor);
     const scale = this.realScale
-      ? clamp((10 * worldPerPx) / 3.4, 1.0, 10)
-      : clamp((15 * worldPerPx) / 3.4, 1.0, 20);
+      ? clamp((11 * worldPerPx) / 3.6, 1.0, 10)
+      : clamp((16 * worldPerPx) / 3.6, 1.0, 20);
     inst.root.scale.setScalar(scale);
   }
 
@@ -1879,6 +2431,12 @@ export class VehicleModelPool {
     this.navRedMat.dispose();
     this.navGreenMat.dispose();
     this.projGlowMat.dispose();
+    this.projPlumeOuterMat.dispose();
+    this.projBodyLightMat.dispose();
+    this.projBodyTacticalMat.dispose();
+    this.projSeekerGlassMat.dispose();
+    this.projRadomeMat.dispose();
+    this.projMetalMat.dispose();
     this.darkTailMat.dispose();
     this.emberMat.dispose();
     this.vehiclePool.clear();
