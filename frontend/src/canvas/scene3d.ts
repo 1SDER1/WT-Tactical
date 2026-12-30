@@ -1493,6 +1493,7 @@ export class TacticalScene3D {
   private activeTerrainDatumY = 0;
   private activeTerrainReplayOffsetY = 0;
   private activeTerrainReplayReliable = false;
+  private activeWorldDatumY = 0;
   private reliefEnabled = true;
   private models3dEnabled = true;
   private quality3d: Quality3D = 'high';
@@ -1517,6 +1518,7 @@ export class TacticalScene3D {
     object,
     { key: string; hf: TerrainHeightfield; datumY: number; replayOffsetY: number; reliable: boolean }
   >();
+  private readonly worldDatumCache = new WeakMap<object, { key: string; datumY: number }>();
 
   // Pooled dynamic batches
   private readonly areaBatch: DynamicTriangleBatch;
@@ -2054,7 +2056,9 @@ export class TacticalScene3D {
       hasRealAttitude,
       baseLength: metrics.baseLength,
       baseHeight: metrics.baseHeight,
-      altMeters: Number.isFinite(sampled.y) ? Math.max(0, sampled.y - groundBaseY) : 0,
+      altMeters: Number.isFinite(sampled.y)
+        ? Math.max(0, sampled.y - (isAir ? this.activeWorldDatumY : groundBaseY))
+        : 0,
       playerCam,
     };
   }
@@ -2239,8 +2243,123 @@ export class TacticalScene3D {
       }
       return surfaceY3;
     }
-    const rawY3 = toY3(yDagor, groundBaseY, altScale);
+    const rawY3 = isAir
+      ? this.toWorldY3(yDagor, this.activeWorldDatumY, altScale)
+      : toY3(yDagor, groundBaseY, altScale);
     return isAir ? Math.max(rawY3, surfaceY3 + 3.0) : Math.max(rawY3, surfaceY3);
+  }
+
+  private toWorldY3(yDagor: number | undefined, worldDatumY: number, altScale: number): number {
+    if (yDagor === undefined || !Number.isFinite(yDagor)) return 0;
+    const alt = clamp(yDagor - worldDatumY, -600, 25000);
+    if (this.reliefEnabled && this.activeHeightfield.hasRelief) {
+      return Math.max(this.activeHeightfield.minHeight - 2, alt) * altScale;
+    }
+    return Math.max(0, alt) * altScale;
+  }
+
+  /**
+   * Resolves the vertical datum Y for true Dagor world-space telemetry (projectiles & aircraft).
+   * On maps where GMSync ground vehicle tracks carry a constant vertical offset relative to the
+   * world coordinate frame (e.g. avg_northern_india +921m, avg_japan -1493m, avg_africa_desert -100m,
+   * avg_iberian_castle +25m, avg_greece +20m), groundBaseY is shifted while projectiles and hm2_game
+   * remain in true Dagor world Y. On coarse landmesh maps where the heightmap itself is shifted
+   * (e.g. avg_sweden, avg_tunisia_desert, avg_lazzaro_italy_new_city), ground projectiles match
+   * owner.y directly, so groundBaseY must be kept.
+   */
+  private resolveWorldDatumY(state: Render3DState, groundBaseY: number): number {
+    if (this.activeHeightfield.rawSource === 'hm2_game') {
+      return this.activeTerrainDatumY;
+    }
+
+    const sourceObj: object | null =
+      state.mode === 'single' ? state.battle : state.mode === 'overlay' ? state.overlay : null;
+    if (!sourceObj) return groundBaseY;
+
+    const cacheKey = `${this.activeHeightfield.rawSource}:${Math.round(groundBaseY * 10)}:${Math.round(this.activeTerrainDatumY * 10)}:${Math.round(this.activeTerrainReplayOffsetY * 10)}`;
+    const cached = this.worldDatumCache.get(sourceObj);
+    if (cached && cached.key === cacheKey) {
+      return cached.datumY;
+    }
+
+    const findNearestOwnerY = (pts: TrackPoint[], t: number): TrackPoint | null => {
+      const n = pts.length;
+      if (n === 0) return null;
+      let lo = 0;
+      let hi = n - 1;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (pts[mid].t <= t) lo = mid;
+        else hi = mid;
+      }
+      const a = pts[lo];
+      const b = pts[hi];
+      const best = Math.abs(a.t - t) <= Math.abs(b.t - t) ? a : b;
+      return Math.abs(best.t - t) <= 2.0 ? best : null;
+    };
+
+    // Estimate (p0.y - owner.y - turretHeight) for ground-launched projectiles.
+    const diffs: number[] = [];
+    const expectedTurretOffset = 2.6;
+    if (state.mode === 'single' && state.battle && state.battle.projectiles) {
+      const playerByUid = new Map<string, PlayerSummary>();
+      for (const p of state.battle.players) playerByUid.set(p.uid, p);
+      for (const proj of state.battle.projectiles) {
+        if (diffs.length >= 40) break;
+        if (!proj.owner_uid || !proj.points || proj.points.length === 0) continue;
+        const pts = state.battle.tracks[proj.owner_uid];
+        if (!pts || pts.length === 0) continue;
+        const p0 = proj.points[0];
+        const owner = findNearestOwnerY(pts, p0.t);
+        if (!owner || !Number.isFinite(owner.y) || !Number.isFinite(p0.y)) continue;
+        const player = playerByUid.get(proj.owner_uid);
+        const vcRaw = owner.vc || player?.vehicle_classes?.[owner.v] || player?.vehicle_class;
+        if (vcRaw && isAirVehicleClass(normalizeVehicleClass(vcRaw))) continue;
+        diffs.push(p0.y - owner.y - expectedTurretOffset);
+      }
+    } else if (state.mode === 'overlay' && state.overlay && state.overlay.projectiles) {
+      const tracksByKey = new Map<string, { pts: TrackPoint[]; classes?: (VehicleClass | string)[] }>();
+      for (const tr of state.overlay.player_tracks ?? []) {
+        if (tr.player_uid && tr.points && tr.points.length > 0) {
+          tracksByKey.set(`${tr.session_id}:${tr.player_uid}`, {
+            pts: tr.points,
+            classes: tr.vehicle_classes,
+          });
+        }
+      }
+      for (const proj of state.overlay.projectiles) {
+        if (diffs.length >= 40) break;
+        if (!proj.owner_uid || !proj.points || proj.points.length === 0) continue;
+        const tr = tracksByKey.get(`${proj.session_id}:${proj.owner_uid}`);
+        if (!tr) continue;
+        const p0 = proj.points[0];
+        const owner = findNearestOwnerY(tr.pts, p0.t);
+        if (!owner || !Number.isFinite(owner.y) || !Number.isFinite(p0.y)) continue;
+        const vcRaw = owner.vc || tr.classes?.[owner.v];
+        if (vcRaw && isAirVehicleClass(normalizeVehicleClass(vcRaw))) continue;
+        diffs.push(p0.y - owner.y - expectedTurretOffset);
+      }
+    }
+
+    let datumY = groundBaseY;
+    if (diffs.length > 0) {
+      const medProjOffset = computeMedian(diffs);
+      if (
+        Math.abs(medProjOffset) > 1.5 &&
+        Math.abs(medProjOffset - this.activeTerrainReplayOffsetY) < Math.abs(medProjOffset)
+      ) {
+        datumY = this.activeTerrainDatumY;
+      }
+    } else if (
+      this.activeHeightfield.sourceKind === 'map' &&
+      Math.abs(this.activeTerrainReplayOffsetY) > 100
+    ) {
+      // e.g. avg_northern_india with only air-launched ordnance present
+      datumY = this.activeTerrainDatumY;
+    }
+
+    this.worldDatumCache.set(sourceObj, { key: cacheKey, datumY });
+    return datumY;
   }
 
   private getOrBuildHeightfield(
@@ -3628,7 +3747,7 @@ export class TacticalScene3D {
   private emitProjectile3D(
     proj: ProjectileTrack,
     currentTime: number,
-    groundBaseY: number,
+    _groundBaseY: number,
     altScale: number,
     colorHex: string,
     drawables: ProjectedDrawable[],
@@ -3645,7 +3764,8 @@ export class TacticalScene3D {
     const rawPts = proj.points;
     if (!rawPts || rawPts.length < 2) return;
 
-    const validPts = sanitizeProjectilePoints(rawPts, groundBaseY);
+    const worldDatumY = this.activeWorldDatumY;
+    const validPts = sanitizeProjectilePoints(rawPts, worldDatumY);
     if (validPts.length < 2) return;
 
     const forceFull = Boolean(options.forceFull);
@@ -3696,8 +3816,8 @@ export class TacticalScene3D {
     lines.push(`Дистанция: ${Math.round(pathDist)} м`);
     lines.push(`Макс. высота: ${Math.round(maxY)} м`);
 
-    const y0 = toY3(p0.y, groundBaseY, altScale) + 0.8;
-    const yLast = toY3(pLast.y, groundBaseY, altScale) + 0.8;
+    const y0 = this.toWorldY3(p0.y, worldDatumY, altScale) + 0.8;
+    const yLast = this.toWorldY3(pLast.y, worldDatumY, altScale) + 0.8;
 
     if (isInFlight) {
       // Faint full preview
@@ -3706,21 +3826,21 @@ export class TacticalScene3D {
         for (let i = 1; i < validPts.length; i++) {
           const a = validPts[i - 1];
           const b = validPts[i];
-          const ya = toY3(a.y, groundBaseY, altScale) + 0.8;
-          const yb = toY3(b.y, groundBaseY, altScale) + 0.8;
+          const ya = this.toWorldY3(a.y, worldDatumY, altScale) + 0.8;
+          const yb = this.toWorldY3(b.y, worldDatumY, altScale) + 0.8;
           this.softLineBatch.addSegment(a.x, ya, -a.z, b.x, yb, -b.z, cr, cg, cb, previewAlpha);
         }
       }
 
       const head = sampleProjectileAtTime(validPts, currentTime);
-      const hy = toY3(head.y, groundBaseY, altScale) + 0.8;
+      const hy = this.toWorldY3(head.y, worldDatumY, altScale) + 0.8;
       const headAlpha = isDimmed ? 0.28 : 0.98;
 
       for (let i = 1; i <= head.lastIdx; i++) {
         const a = validPts[i - 1];
         const b = validPts[i];
-        const ya = toY3(a.y, groundBaseY, altScale) + 0.8;
-        const yb = toY3(b.y, groundBaseY, altScale) + 0.8;
+        const ya = this.toWorldY3(a.y, worldDatumY, altScale) + 0.8;
+        const yb = this.toWorldY3(b.y, worldDatumY, altScale) + 0.8;
         this.ribbonBatch.addBillboardSegment(
           a.x,
           ya,
@@ -3740,7 +3860,7 @@ export class TacticalScene3D {
         );
       }
       const prevPt = validPts[head.lastIdx];
-      const py = toY3(prevPt.y, groundBaseY, altScale) + 0.8;
+      const py = this.toWorldY3(prevPt.y, worldDatumY, altScale) + 0.8;
       this.ribbonBatch.addBillboardSegment(
         prevPt.x,
         py,
@@ -3759,15 +3879,21 @@ export class TacticalScene3D {
         headAlpha
       );
 
-      // Vertical drop-line & ground shadow dot under flying ordnance
-      const headAlt = Math.max(0, head.y - groundBaseY);
+      // Vertical drop-line & ground shadow dot under flying ordnance (draped onto real terrain)
+      const headSurfaceY3 = this.getSurfaceY3(head.x, head.z, altScale);
+      const headSurfaceAlt =
+        this.reliefEnabled && this.activeHeightfield.hasRelief
+          ? this.activeHeightfield.sampleHeight(head.x, head.z)
+          : 0;
+      const headAlt = Math.max(0, head.y - worldDatumY - headSurfaceAlt);
       if (headAlt > 5) {
+        const dropY3 = headSurfaceY3 + Y_SHADOW;
         this.softLineBatch.addSegment(
           head.x,
           hy,
           -head.z,
           head.x,
-          Y_SHADOW,
+          dropY3,
           -head.z,
           cr,
           cg,
@@ -3776,7 +3902,7 @@ export class TacticalScene3D {
         );
         this.shadowPointBatch.addPoint(
           head.x,
-          Y_SHADOW + 0.2,
+          dropY3 + 0.2,
           -head.z,
           cr,
           cg,
@@ -3811,6 +3937,7 @@ export class TacticalScene3D {
           this.modelPool.upsertProjectile({
             key: `proj:${proj.id}:${options.battleLabel ?? ''}`,
             kind: proj.kind,
+            weapon: proj.weapon,
             colorHex,
             x3: head.x,
             y3: hy,
@@ -3820,6 +3947,7 @@ export class TacticalScene3D {
             dirZ3: -head.vz,
             camDistance: this.camState.distance,
             pixelToWorldFactor: this.pixelToWorldFactor,
+            timeSec: currentTime,
           });
         }
 
@@ -3863,8 +3991,8 @@ export class TacticalScene3D {
       for (let i = 1; i < validPts.length; i++) {
         const a = validPts[i - 1];
         const b = validPts[i];
-        const ya = toY3(a.y, groundBaseY, altScale) + 0.8;
-        const yb = toY3(b.y, groundBaseY, altScale) + 0.8;
+        const ya = this.toWorldY3(a.y, worldDatumY, altScale) + 0.8;
+        const yb = this.toWorldY3(b.y, worldDatumY, altScale) + 0.8;
         if (useThick) {
           this.ribbonBatch.addBillboardSegment(
             a.x,
@@ -4259,7 +4387,9 @@ export class TacticalScene3D {
         if (!unitIsAir && !filters.showGround) continue;
       }
       const isAir = unitIsAir;
-      const altMeters = Number.isFinite(sampled.y) ? Math.max(0, sampled.y - groundBaseY) : 0;
+      const altMeters = Number.isFinite(sampled.y)
+        ? Math.max(0, sampled.y - (isAir ? this.activeWorldDatumY : groundBaseY))
+        : 0;
 
       // 3D Trail
       this.emitUnitTrail3D({
@@ -5147,7 +5277,9 @@ export class TacticalScene3D {
           'medium_tank';
         const vc = normalizeVehicleClass(rawClass);
         const isAir = isAirVehicleClass(vc);
-        const altMeters = Number.isFinite(sampled.y) ? Math.max(0, sampled.y - groundBaseY) : 0;
+        const altMeters = Number.isFinite(sampled.y)
+          ? Math.max(0, sampled.y - (isAir ? this.activeWorldDatumY : groundBaseY))
+          : 0;
         const sy3 = this.getEntityY3(
           sampled.x,
           sampled.y,
@@ -6580,6 +6712,7 @@ export class TacticalScene3D {
       fitSunShadowToBounds(this.lights, tankBounds, this.quality3d);
     }
     this.activeHeightfield = this.getOrBuildHeightfield(state, tankBounds, groundBaseY);
+    this.activeWorldDatumY = this.resolveWorldDatumY(state, groundBaseY);
 
     // Resolve followed player pose BEFORE syncing camera so 3rd/1st/player modes have ZERO 1-frame lag!
     this.activeFollowedPose =
